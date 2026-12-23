@@ -163,7 +163,54 @@ diff --git a/osfmk/vm/vm_dyld_pager.c b/osfmk/vm/vm_dyld_pager.c
 diff --git a/osfmk/vm/vm_kern.c b/osfmk/vm/vm_kern.c
 --- a/osfmk/vm/vm_kern.c
 +++ b/osfmk/vm/vm_kern.c
-@@ -3134,6 +3134,16 @@ kmem_add_extra_claims(struct mach_vm_range km_range)
+@@ -831,6 +831,36 @@ kmem_find_space(
+ 	return KERN_SUCCESS;
+ }
+ 
++/*
++ * Boot-arg vm_ungobble=1: the pages of a contiguous allocation that fails after it got them (no room in the kernel's
++ * map) go back as ordinary ones. cpm_allocate() hands them out "gobbled" and counted as wired;
++ * kernel_memory_populate_object_and_unlock() undoes that when all goes well, but vm_page_free_list(, FALSE) does not
++ * look: the next owner gets a page with the mark still on it, vm_page_unwire() stops at assert(!mem->vmp_gobbled)
++ * much later, and both counts keep the pages for good. From yzddmr6/onepluspad-2pro-macos @f28ed30
++ * (kernel/patches/xnu-12377.121.6/sm8750/k27/0065, by UniXNU-piano), its check of the size before the search left out.
++ */
++static TUNABLE(bool, vm_ungobble, "vm_ungobble", false);
++
++static void
++kmem_ungobble_page_list(vm_page_t page_list)
++{
++	unsigned int gobbled = 0;
++
++	for (vm_page_t mem = page_list; mem != VM_PAGE_NULL; mem = mem->vmp_snext) {
++		if (mem->vmp_gobbled) {         /* (not the guard pages at the list's head) */
++			mem->vmp_gobbled = false;
++			gobbled++;
++		}
++	}
++	if (gobbled != 0) {
++		vm_page_lockspin_queues();
++		vm_page_gobble_count -= gobbled;
++		vm_page_wire_count -= gobbled;
++		vm_page_unlock_queues();
++		printf("vm_ungobble: a contiguous allocation of %u pages failed after it got them: given back\n", gobbled);
++	}
++}
++
+ static kmem_return_t
+ kmem_alloc_guard_internal(
+ 	vm_map_t                map,
+@@ -1162,6 +1192,9 @@ out_error:
+ 		wired_page_list = guard_right;
+ 	}
+ 	if (wired_page_list) {
++		if (vm_ungobble) {
++			kmem_ungobble_page_list(wired_page_list);
++		}
+ 		vm_page_free_list(wired_page_list, FALSE);
+ 	}
+ 
+@@ -3134,6 +3167,16 @@ kmem_add_extra_claims(struct mach_vm_range km_range)
  		.kc_size  = shared_data_range_size,
  		.kc_flags = KC_NO_ENTRY,
  	};
