@@ -56,6 +56,7 @@ outdated phone_ready_test || { python3 "$HERE/phone_ready_test.py" 2>&1 | tail -
 outdated release_test || { python3 "$HERE/release_test.py" 2>&1 | tail -3 || failed=1; }
 outdated kconfig_test || { python3 "$HERE/kconfig_test.py" 2>&1 | tail -3 || failed=1; }
 outdated bench_test || { python3 "$HERE/bench_test.py" 2>&1 | tail -3 || failed=1; }
+outdated bootargs_sets_test || { python3 "$HERE/bootargs_sets_test.py" 2>&1 | tail -3 || failed=1; }
 
 echo "== boards (arch/arm64/boot/dts/, tools/boards.py)"
 outdated boards_test || { python3 "$HERE/boards_test.py" 2>&1 | tail -3 || failed=1; }

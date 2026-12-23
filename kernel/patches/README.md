@@ -37,7 +37,7 @@ a comment beside it in the code. This page is the map.
 - The console: `/dev/console` is every daemon's standard error and is copied to the loader's log; the
   text console does not scroll by reading the framebuffer back.
 
-- Boot-arg defaults a board (`pe_bootargs.c`), and sets of them: `set=main` is everything ready for a day's use. What only
+- Boot-arg defaults a board (`pe_bootargs.c`), and sets of them (`set=A,B` takes both): `set=main` is everything ready for a day's use. What only
   the kernel reads is not shown in the sysctl `kern.bootargs`: its readers have 1024 bytes.
 - Boot-arg `user-ssbs=1`: user code may let loads pass older stores (FEAT_SSBS); an `isb` before PAR_EL1 is read; no
   hang where there is no panic region. From UniXNU.
