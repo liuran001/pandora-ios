@@ -68,6 +68,13 @@ struct hakios_sta_channel {
 	uint16_t flags;
 };
 
+/* More of the link and the radio, for the requests answered with boot-arg wifi_ioc_more: only what is known, 0 for what is not. */
+struct hakios_sta_link {
+	uint32_t tx_kbps;                       /* the rate the radio last said it sends with; 0: none said since the join */
+	uint32_t phy_supported, phy_active;     /* APPLE80211_MODE_...: what is offered, and what the network joined is used with */
+	char country[2];                        /* whose rules the radio keeps to */
+};
+
 /*
  * What the station side supplies. All but state() are called on one thread, one at a time, and
  * may take as long as the thing takes: scan() returns when the scan is over, join() when frames
@@ -82,6 +89,10 @@ struct hakios_sta_ops {
 	void (*state)(struct hakios_sta_state *state);         /* on any thread; does not sleep */
 	unsigned (*channels)(struct hakios_sta_channel *channels, unsigned most);      /* what the radio may tune to */
 	uint8_t address[6];
+	/* may be left out; on any thread, and they do not wait */
+	void (*stop_scan)(void);                /* the scan under way ends early (scan() returns then, with what was heard) */
+	bool (*forget)(void);                   /* what scans heard is forgotten; false: it stays (a network is joined) */
+	bool (*link)(struct hakios_sta_link *link);     /* false: the radio is not up */
 };
 
 /* What happens, said to whoever listens (the Apple80211 side). */
@@ -103,6 +114,10 @@ void     hakios_sta_lost(int error);                                   /* the ne
 bool     hakios_sta_present(void);
 int      hakios_sta_ask_power(bool on);
 int      hakios_sta_ask_scan(const struct hakios_sta_scan *what);
+/* the scan asked for or under way is to end now: SCAN_DONE comes as ever, with what was heard until then (0 with no scan, too) */
+int      hakios_sta_stop_scan(void);
+int      hakios_sta_forget(void);                                      /* what the scans so far heard, unless a network is joined */
+int      hakios_sta_link(struct hakios_sta_link *link);               /* ENXIO: no radio that is up; EOPNOTSUPP: it does not say */
 int      hakios_sta_ask_join(const struct hakios_sta_join *what);     /* Darwin's (Apple80211) */
 /* ... and joined again whenever the radio is turned on, until some other network is asked for (the kernel's) */
 int      hakios_sta_ask_join_standing(const struct hakios_sta_join *what);

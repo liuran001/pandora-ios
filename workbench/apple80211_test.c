@@ -71,6 +71,14 @@ hakios_sta_ask_scan(const struct hakios_sta_scan *what)
 	return 0;
 }
 
+static struct hakios_sta_link link_is;
+static int link_error;
+static unsigned scans_stopped, forgotten;
+
+int hakios_sta_link(struct hakios_sta_link *out) { *out = link_is; return link_error; }
+int hakios_sta_stop_scan(void) { scans_stopped++; return 0; }
+int hakios_sta_forget(void) { forgotten++; return 0; }
+
 /* ---- the other two interfaces the radio can have: AirDrop's, which is not here, and Personal Hotspot's ---- */
 
 #include "../drivers/board/awdl_link.h"
@@ -876,11 +884,76 @@ event_filter_given(void)
 	boot_args = "";
 }
 
+/* what wifid asks and tells at every start (wifi_ioc_more): refused as ever without the switch; with it only what is true */
+static void
+more_requests(void)
+{
+	static const int32_t gets[] = { 5, 8, 14, 51 }, never_got[] = { 17, 57, 96, 97, 423 };
+	static const int32_t taken[] = { 471, 473, 483, 485, 489, 512, 572, 582 }, never_set[] = { 470, 560, 25, 5, 14, 51 };
+	struct apple80211req answered;
+	uint8_t buffer[64];
+	uint32_t phy[3];
+
+	link_is = (struct hakios_sta_link){ .tx_kbps = 866700, .phy_supported = 0x19f, .phy_active = 0x80, .country = { 'C', 'H' } };
+	for (unsigned i = 0; i < 4; i++) {
+		CHECK(request(false, gets[i], buffer, sizeof(buffer), NULL) == EOPNOTSUPP, "get %d without the switch", gets[i]);
+	}
+	for (unsigned i = 0; i < 8; i++) {
+		CHECK(request(true, taken[i], buffer, 1, NULL) == EOPNOTSUPP, "set %d without the switch", taken[i]);
+	}
+	CHECK(request(true, 382, NULL, 0, NULL) == EOPNOTSUPP && request(true, 90, NULL, 0, NULL) == EOPNOTSUPP && scans_stopped == 0 &&
+	    forgotten == 0, "nor these two");
+
+	boot_args = "wifi_ioc_more=1";
+	CHECK(request(false, 5, NULL, 4, &answered) == 0 && answered.req_val == 0, "no power saving: %d", answered.req_val);
+	CHECK(request(false, 8, NULL, 4, &answered) == 0 && answered.req_val == 866, "Mbit/s: %d", answered.req_val);
+	memset(buffer, FILL, sizeof(buffer));
+	CHECK(request(false, 14, buffer, sizeof(buffer), NULL) == 0 && untouched(buffer, 12, sizeof(buffer)), "12 bytes");
+	memcpy(phy, buffer, sizeof(phy));
+	CHECK(phy[0] == 1 && phy[1] == 0x19f && phy[2] == 0x80, "offered and in use: %#x %#x", phy[1], phy[2]);
+	memset(buffer, FILL, sizeof(buffer));
+	CHECK(request(false, 51, buffer, sizeof(buffer), NULL) == 0 && memcmp(buffer, "CH", 3) == 0 && untouched(buffer, 3, sizeof(buffer)),
+	    "two letters and a 0");
+	for (unsigned i = 0; i < 5; i++) {
+		CHECK(request(false, never_got[i], buffer, sizeof(buffer), NULL) == EOPNOTSUPP, "nothing true to say to %d", never_got[i]);
+	}
+
+	/* what is not known is not made up */
+	link_is.phy_active = 0;
+	CHECK(request(false, 8, NULL, 4, NULL) == ENXIO, "no network joined: no rate");
+	CHECK(request(false, 14, buffer, sizeof(buffer), NULL) == 0 && buffer[8] == 0, "and no kind in use");
+	link_is.phy_active = 0x10;
+	link_is.tx_kbps = 0;
+	CHECK(request(false, 8, NULL, 4, NULL) == ENXIO, "joined, but the radio has not said yet");
+	link_is.country[0] = 0;
+	CHECK(request(false, 51, buffer, sizeof(buffer), NULL) == ENXIO, "no rules yet");
+	memcpy(link_is.country, "00", 2);
+	CHECK(request(false, 51, buffer, sizeof(buffer), NULL) == ENXIO, "the world's rules are no country");
+	link_error = ENXIO;
+	CHECK(request(false, 5, NULL, 4, NULL) == ENXIO && request(false, 14, buffer, sizeof(buffer), NULL) == ENXIO, "no radio up");
+	link_error = 0;
+
+	/* the sets: two are done, eight are heard out, the rest are refused; root's alone */
+	fake_uid = 501;
+	CHECK(request(true, 382, NULL, 0, NULL) == EPERM && request(true, 471, buffer, 1, NULL) == EPERM && scans_stopped == 0, "root's");
+	fake_uid = 0;
+	CHECK(request(true, 382, NULL, 0, NULL) == 0 && scans_stopped == 1, "the scan stopped");
+	CHECK(request(true, 90, NULL, 0, NULL) == 0 && forgotten == 1, "the networks forgotten");
+	for (unsigned i = 0; i < 8; i++) {
+		CHECK(request(true, taken[i], buffer, 1, NULL) == 0, "set %d heard out", taken[i]);
+	}
+	for (unsigned i = 0; i < 6; i++) {
+		CHECK(request(true, never_set[i], buffer, 4, NULL) == EOPNOTSUPP, "set %d refused", never_set[i]);
+	}
+	CHECK(scans == 0 && joins == 0 && leaves == 0 && power_asked == -1 && fake_events == 0, "and nothing else came of any of it");
+	boot_args = "";
+}
+
 int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
-		{ "hotspot", hotspot }, { "event_filter_given", event_filter_given },
+		{ "more_requests", more_requests }, { "hotspot", hotspot }, { "event_filter_given", event_filter_given },
 		{ "scan_results", scan_results }, { "radio_says_too_much", radio_says_too_much }, { "caller_room", caller_room },
 		{ "short_buffer", short_buffer }, { "join", join }, { "scan_request", scan_request }, { "channels_by_number", channels_by_number },
 		{ "rates_in_two_elements", rates_in_two_elements }, { "a_cut_off_element", a_cut_off_element }, { "refusals", refusals },

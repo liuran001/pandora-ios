@@ -98,6 +98,8 @@ static struct { unsigned char ap; unsigned heard; int rssi; unsigned channel, si
 static unsigned air_count;
 static struct { unsigned count, mhz[64], flags, dwell, names, name_bytes; char name[33]; } scans[8];  /* as commanded */
 static unsigned scan_count, scan_answered, fail_scan;
+static volatile unsigned stop;          /* the scan is to end: set by the model as the pass stop_at begins (from 1; 0: never) */
+static unsigned stop_at, stops_sent, stop_reason;
 static unsigned list_active[64], list_active_count, list_count;         /* the channel list: those not marked passive */
 
 static void
@@ -147,6 +149,9 @@ model_send(const unsigned char *p, size_t n)
 		}
 		CHECK(u32(t + 4 + 36 * scans[scan_count].names) == (19u << 16 | 8) && t[8 + 36 * scans[scan_count].names] == 0xff);
 		scan_count++;
+	} else if (id == 0x3002) {
+		CHECK(n == 28 && u32(p) == (78u << 16 | 20) && u32(p + 4) == w.scan_requestor && u32(p + 8) == w.scan_id && u32(p + 12) == 0);
+		stops_sent++;
 	} else {
 		CHECK(!"a command not expected");
 	}
@@ -156,13 +161,28 @@ model_send(const unsigned char *p, size_t n)
 static int
 model_poll(void)
 {
+	static unsigned under_way;
 	unsigned at = scan_answered;
 
+	if (under_way && stops_sent) {          /* the pass that was to end: its last event */
+		under_way = 0;
+		scan_says(2, stop_reason);
+		return 0;
+	}
 	if (at == scan_count || !w.scan_sent) {
 		return 0;
 	}
 	scan_answered++;
 	scan_says(1, 0);
+	if (stop_at == at + 1) {                /* the first of its channels alone is heard */
+		for (unsigned i = 0; i < air_count; i++) {
+			if (air[i].heard == scans[at].mhz[0]) {
+				beacon(air[i].ap, air[i].heard, air[i].rssi, 0, air[i].channel);
+			}
+		}
+		stop = under_way = 1;
+		return 0;
+	}
 	clock_us += scans[at].count * scans[at].dwell * 1000ull;
 	for (unsigned i = 0; i < air_count; i++) {
 		for (unsigned k = 0; k < scans[at].count; k++) {
@@ -211,7 +231,7 @@ radio(void)
 	for (unsigned i = 0; i < 6; i++) {
 		r->rules[i] = (PeachWmiRegRule){ rules[i].low | rules[i].high << 16, 80 | 20u << 16, rules[i].flags };
 	}
-	air_count = scan_count = scan_answered = fail_scan = 0;
+	air_count = scan_count = scan_answered = fail_scan = stop_at = stops_sent = stop = 0;
 	clock_us += 100000000;
 }
 
@@ -355,6 +375,43 @@ scans_that_ask(void)
 	CHECK(peach_wmi_passive_scan(&w) == 0 && list_active_count == 0 && (scans[scan_count - 1].flags & 1));
 }
 
+/* a scan that is to end (wifi_ioc_more): the firmware is told once, its last event waited for, and nothing held is lost */
+static void
+scans_stopped_early(void)
+{
+	PeachWmiScanAsk ask = { NULL, 0, 0, 0, "" };
+	PeachWmiScanDone done;
+
+	radio();
+	hears(1, 2412, -50, 1);
+	hears(2, 2437, -50, 6);
+	hears(3, 5180, -50, 36);
+	CHECK(peach_wmi_scan(&w, &ask, &done) == 0 && w.bss_count == 3 && !w.scan_stopped);
+	/* nobody may stop it: the word is not looked at */
+	stop = 1;
+	CHECK(peach_wmi_scan(&w, &ask, &done) == 0 && stops_sent == 0 && !w.scan_stopped);
+	stop = 0;
+	w.scan_stop = &stop;
+	air_count = 0;
+	hears(4, 2412, -45, 1);
+	for (unsigned i = 0; i < 2; i++) {
+		scan_count = scan_answered = stops_sent = stop = 0;
+		stop_at = 1;
+		stop_reason = !i;               /* (1: cancelled; 0: it was over just then) */
+		CHECK(peach_wmi_scan(&w, &ask, &done) == 0 && scan_count == 1 && stops_sent == 1 && w.scan_stopped);
+		CHECK(w.scan_done && w.scan_finished && !w.scan_active && !w.error && w.bss_count == 4 && held(1) && held(3) && held(4));
+	}
+	/* in the second of its passes; and before the first, when nothing is sent */
+	scan_count = scan_answered = stops_sent = stop = 0;
+	stop_at = 2;
+	CHECK(peach_wmi_scan(&w, &ask, &done) == 0 && scan_count == 2 && stops_sent == 1 && w.scan_done);
+	scan_count = scan_answered = stops_sent = stop_at = 0;
+	CHECK(peach_wmi_scan(&w, &ask, &done) == 0 && scan_count == 0 && stops_sent == 0 && w.scan_done && held(3));
+	/* the next is whole again */
+	stop = 0;
+	CHECK(peach_wmi_scan(&w, &ask, &done) == 0 && scan_count == 2 && !w.scan_stopped && w.bss_count == 1 && held(4));
+}
+
 /* which requests are answered without a scan */
 static void
 which_go_on_the_air(void)
@@ -434,6 +491,7 @@ main(void)
 	scans_of_some_channels();
 	leaks_and_older_entries();
 	scans_that_ask();
+	scans_stopped_early();
 	which_go_on_the_air();
 
 	printf("wifi_scan_test: %s\n", failures ? "FAILED" : "ok");

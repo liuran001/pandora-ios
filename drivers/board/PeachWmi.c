@@ -1127,7 +1127,9 @@ static int create_scan_vdev(PeachWmi *w)
 static int run_scan_pass(PeachWmi *w, const PeachWmiRegDomain *r, unsigned band_filter, unsigned want_stats)
 {
     uint32_t freqs[PEACH_WMI_SCAN_CHANNELS];
-    unsigned count = 0;
+    unsigned count = 0, stopping = 0;
+    if (w->scan_stop && *w->scan_stop) w->scan_stopped = 1;
+    if (w->scan_stopped) return 0; /* the passes after the one that was stopped */
     for (unsigned i = 0; i < w->channel_count; i++) {
         unsigned f = w->channels[i].frequency;
         if (band_filter == 1 && f >= 4000) continue;
@@ -1177,11 +1179,20 @@ static int run_scan_pass(PeachWmi *w, const PeachWmiRegDomain *r, unsigned band_
     while (!err && !w->scan_finished) {
         err = progress(w);
         if (!err && (!r->valid || r->generation != w->scan_reg_generation)) err = bad(w);
+        if (!err && !stopping && !w->scan_finished && w->scan_stop && *w->scan_stop) {
+            /* WMI_STOP_SCAN_CMDID as ath12k's (wmi.c, ath12k_wmi_send_scan_stop_cmd; tag 78): requestor, scan, STOP_ONE, vdev,
+             * pdev. The scan's own last event is waited for as ever: the firmware holds the request until then. */
+            memset(w->command, 0, 28); tlv(w->command + 4, 78, 20);
+            p32(w->command + 8, w->scan_requestor); p32(w->command + 12, w->scan_id);
+            p32(w->command + 24, w->radio.pdev);
+            stopping = 1; err = send_command(w, 0x3002, 28);
+        }
         if (!err && !w->scan_finished && w->htc->ops.now_us(w->htc->ops.context) >= end)
             err = w->error = PeachMhiTimeout;
         if (!err && !w->scan_finished) w->htc->ops.sleep_us(w->htc->ops.context, 1000);
     }
     w->scan_active = w->scan_sent = 0;
+    if (stopping && !err) { w->scan_stopped = w->scan_done = 1; report(w, "WMI scan stopped, event/reason", w->scan_event, w->scan_reason); }
     if (err || !w->scan_done) {
         w->scan_done = 0;
         return err ? err : PeachWmiScanFailed;
@@ -1191,6 +1202,7 @@ static int run_scan_pass(PeachWmi *w, const PeachWmiRegDomain *r, unsigned band_
 /* everything before a scan's first pass: the rules, the channel list, the vdev */
 static int scan_begin(PeachWmi *w)
 {
+    if (w) w->scan_stopped = 0;
     if (!w || w->phase != 2 || !w->ready || !w->radio.valid || w->radio.phy >= 3 ||
         w->scan_active || w->vdev_stop_sent || (w->vdev_start_sent && !w->vdev_up_sent))
         return PeachMhiInvalid;
@@ -1212,8 +1224,8 @@ static int scan_begin(PeachWmi *w)
 }
 /*
  * (wifi_scan_fast) After a scan: of the channels scanned only what was heard since it began is there; of the others what was heard
- * within PEACH_WMI_HELD_US (fuxi's SHENG_WIFI_HELD_MS, a minute), and nothing of a channel the rules no longer have. Returns
- * how many were kept from before.
+ * within PEACH_WMI_HELD_US (fuxi's SHENG_WIFI_HELD_MS, a minute), and nothing of a channel the rules no longer have. A scan that
+ * was stopped did not get to all of its channels: they count as not scanned. Returns how many were kept from before.
  */
 static unsigned forget_unheard(PeachWmi *w)
 {
@@ -1224,7 +1236,7 @@ static unsigned forget_unheard(PeachWmi *w)
         unsigned i;
         if (b->seen_us < w->scan_began_us) {
             for (i = 0; i < w->channel_count && w->channels[i].frequency != b->frequency; i++) {}
-            if (i == w->channel_count || ((w->scan_wanted >> i) & 1) || now - b->seen_us > PEACH_WMI_HELD_US) continue;
+            if (i == w->channel_count || (((w->scan_wanted >> i) & 1) && !w->scan_stopped) || now - b->seen_us > PEACH_WMI_HELD_US) continue;
             kept++;
         }
         if (left != j) w->bss[left] = *b;

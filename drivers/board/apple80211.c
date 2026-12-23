@@ -422,7 +422,63 @@ give_network(const struct apple80211req *request, const struct hakios_sta_bss *b
 	return error;
 }
 
+/* A switch of this file's: off unless its boot-arg says otherwise. */
+static uint32_t
+switched(const char *name)
+{
+	uint32_t value = 0;
+
+	return PE_parse_boot_argn(name, &value, sizeof(value)) ? value : 0;
+}
+
 /* ---- get ---------------------------------------------------------------------------------------------- */
+
+/*
+ * (boot-arg wifi_ioc_more=1, default 0) What wifid asks at every start and was refused, where the driver knows the answer. How each
+ * comes back was read out of IO80211.framework of 24A437 (Apple80211GetWithIOCTL): 5 and 8 in req_val, 14 in 12 bytes, 51 as
+ * two letters and a 0. Left refused, because there is nothing true to say: 17 (noise: nothing measures it, NOISE_FLOOR is
+ * assumed), 57 (the MCS: the radio tells a rate), 96 and 97 (a virtual interface's role and parent: en0 is none), 423 (the bands
+ * the country allows, "WiFiDeviceManagerGetCountryBandSupport": which number says what is not known).
+ */
+static int
+get_more(struct apple80211req *request)
+{
+	struct hakios_sta_link link;
+	int error;
+
+	if (switched("wifi_ioc_more") == 0) {
+		return EOPNOTSUPP;
+	}
+	if ((error = hakios_sta_link(&link)) != 0) {
+		return error;
+	}
+	switch (request->req_type) {
+	case 5:                                 /* power saving: 0, none -- the radio is never asked to (PeachWmi.c has no such command) */
+		request->req_val = 0;
+		return 0;
+	case 8:                                 /* the rate, Mbit/s: of a network joined, once the radio has said one */
+		if (link.phy_active == 0 || link.tx_kbps < 1000) {
+			return ENXIO;
+		}
+		request->req_val = (int32_t)(link.tx_kbps / 1000);
+		return 0;
+	case 14: {                              /* the kinds of 802.11 offered, and the one in use (0: no network joined) */
+		uint32_t answer[3] = { 1, link.phy_supported, link.phy_active };
+
+		return give(request, answer, sizeof(answer));
+	}
+	case 51: {                              /* the country whose rules the radio keeps to */
+		char answer[3] = { link.country[0], link.country[1], 0 };
+
+		if (answer[0] < 'A' || answer[0] > 'Z' || answer[1] < 'A' || answer[1] > 'Z') {
+			return ENXIO;           /* (no rules yet, or a region without letters: "00") */
+		}
+		return give(request, answer, sizeof(answer));
+	}
+	default:
+		return EOPNOTSUPP;
+	}
+}
 
 static int
 get(struct apple80211req *request)
@@ -557,6 +613,11 @@ get(struct apple80211req *request)
 		kfree_data(bss, sizeof(*bss));
 		return error;
 	}
+	case 5:
+	case 8:
+	case 14:
+	case 51:
+		return get_more(request);
 	default:
 		break;
 	}
@@ -945,15 +1006,6 @@ set_host_ap(const struct apple80211req *request, char *said, size_t said_size)
 	return error;
 }
 
-/* A switch of this file's: off unless its boot-arg says otherwise. */
-static uint32_t
-switched(const char *name)
-{
-	uint32_t value = 0;
-
-	return PE_parse_boot_argn(name, &value, sizeof(value)) ? value : 0;
-}
-
 static int
 set_event_filter(const struct apple80211req *request, char *said, size_t said_size)
 {
@@ -1001,6 +1053,38 @@ event_filter_note(uint32_t code)
 	}
 }
 
+/*
+ * (boot-arg wifi_ioc_more=1, default 0) What wifid tells the driver. Done: 382, the scan is to end now (nothing comes with it), and
+ * 90, what scans heard is to be forgotten. Taken with nothing done about it: news and wishes whose outcome wifid does not
+ * look at (read out of 24A437's wifid: its helper's result is dropped), so that it cannot take anything for done -- 471 on a
+ * moving network, 473 saving power with one stream, 485 the home screen or a latency-sensitive app in front, 572 an accessory --
+ * and 483, 512 and 582, whose meaning is not known but whose result is dropped as well; and 489, the phone's and the router's
+ * IPv4 addresses, whose refusal wifid only logs. Left refused: 470 (to wake the phone when its address runs out: it would be
+ * believed), 560 (not found in wifid: what is made of its result is not known), and 25 without Personal Hotspot.
+ * Never EBUSY: wifid tries such a request again six times, half a second apart.
+ */
+static int
+set_more(const struct apple80211req *request, char *said, size_t said_size)
+{
+	int error;
+
+	if (switched("wifi_ioc_more") == 0) {
+		return EOPNOTSUPP;
+	}
+	switch (request->req_type) {
+	case 382:
+		snprintf(said, said_size, " (the scan is to end now)");
+		return hakios_sta_stop_scan();
+	case 90:
+		error = hakios_sta_forget();
+		snprintf(said, said_size, " (what the scans heard is to be forgotten)");
+		return error;
+	default:
+		snprintf(said, said_size, " (taken: nothing is done about it)");
+		return 0;
+	}
+}
+
 static int
 set(const struct apple80211req *request, char *said, size_t said_size)
 {
@@ -1030,6 +1114,17 @@ set(const struct apple80211req *request, char *said, size_t said_size)
 	}
 	case 10:
 		return set_scan(request, said, said_size);
+	case 90:
+	case 382:
+	case 471:
+	case 473:
+	case 483:
+	case 485:
+	case 489:
+	case 512:
+	case 572:
+	case 582:
+		return set_more(request, said, said_size);
 	case 564:                               /* the events wanted */
 		return switched("wifi_evfilter") != 0 ? set_event_filter(request, said, said_size) : EOPNOTSUPP;
 	default:

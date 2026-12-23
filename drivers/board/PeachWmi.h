@@ -155,6 +155,9 @@ typedef struct {
      * whether it asks (probe requests) or only listens; when the scan began (0: one that forgot everything first) */
     uint64_t scan_mask, scan_wanted, scan_began_us; /* (scan_wanted: of all its passes) */
     unsigned scan_asks, scan_name_bytes;
+    /* (HakiOS, wifi_ioc_more) not 0 there: the scan under way ends early, as a good one; scan_stopped: it did. NULL: no scan may */
+    const volatile unsigned *scan_stop;
+    unsigned scan_stopped;
     unsigned char scan_name[32];
 } PeachWmi;
 /* (HakiOS, wifi_scan_fast) a scan of the channels asked for alone */

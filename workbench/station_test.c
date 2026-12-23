@@ -136,9 +136,21 @@ radio_channels_of(struct hakios_sta_channel *out, unsigned most)
 	return radio_channels;          /* (how many it has: more, some day, than it was given room for) */
 }
 
+/* what may be left out: asked on the asker's own thread */
+static volatile unsigned stops, forgets;
+static volatile bool forgets_nothing, link_down;
+static void radio_stop_scan(void) { stops++; scan_takes_ms = 0; }
+static bool radio_forget(void) { forgets++; return !forgets_nothing; }
+static bool radio_link(struct hakios_sta_link *link) { link->tx_kbps = 866700; link->country[0] = 'C'; return !link_down; }
+
 static const struct hakios_sta_ops radio = {
 	.power = radio_power, .scan = radio_scan, .heard = radio_heard, .join = radio_join, .leave = radio_leave,
 	.state = radio_state, .channels = radio_channels_of, .address = { 2, 0, 0, 0, 0, 1 },
+};
+static const struct hakios_sta_ops radio_that_says_more = {
+	.power = radio_power, .scan = radio_scan, .heard = radio_heard, .join = radio_join, .leave = radio_leave,
+	.state = radio_state, .channels = radio_channels_of, .address = { 2, 0, 0, 0, 0, 1 },
+	.stop_scan = radio_stop_scan, .forget = radio_forget, .link = radio_link,
 };
 
 /*
@@ -509,10 +521,75 @@ standing_set_with_its_join(void)
 	CHECK(strstr(calls, "on join:home ") != NULL, "home is the one joined: %s", calls);
 }
 
+/* a scan that is to end: one waiting is never begun, and its end is told all the same; the one under way is the radio's to end */
+static void
+scan_called_off_early(void)
+{
+	struct hakios_sta_scan what = { 0 };
+	struct hakios_sta_join join = network("home");
+	struct hakios_sta_bss bss;
+
+	CHECK(hakios_sta_stop_scan() == ENXIO, "no radio");
+	hakios_sta_attach(&radio_that_says_more);
+	CHECK(hakios_sta_stop_scan() == 0 && stops == 1, "no scan: nothing to end, and no error");
+	CHECK(hakios_sta_ask_scan(&what) == 0, "a scan after that");
+	WAIT_FOR(had(HAKIOS_STA_SCAN_DONE, 0), 3000);
+	CHECK(called("scan ") && had(HAKIOS_STA_SCAN_DONE, 0), "it is not taken for the one called off");
+
+	/* behind a join that takes a while, a scan waits; called off there, it is not begun */
+	calls[0] = 0;
+	join_takes_ms = 300;
+	CHECK(hakios_sta_ask_join(&join) == 0, "a join");
+	WAIT_FOR(called("join:home "), 3000);
+	CHECK(hakios_sta_ask_scan(&what) == 0 && hakios_sta_stop_scan() == 0, "a scan asked for and called off");
+	WAIT_FOR(had(HAKIOS_STA_SCAN_DONE, ECANCELED), 3000);
+	CHECK(had(HAKIOS_STA_SCAN_DONE, ECANCELED) && !called("scan "), "its end told, the radio not asked: %s", calls);
+	CHECK(hakios_sta_heard(2, &bss), "what the scan before heard stands");
+
+	/* called off and asked for again before it began: that one is done */
+	calls[0] = 0;
+	events_n = 0;
+	CHECK(hakios_sta_ask_join(&join) == 0, "a join");
+	WAIT_FOR(called("join:home "), 3000);
+	CHECK(hakios_sta_ask_scan(&what) == 0 && hakios_sta_stop_scan() == 0 && hakios_sta_ask_scan(&what) == 0, "again");
+	WAIT_FOR(had(HAKIOS_STA_SCAN_DONE, 0), 3000);
+	CHECK(had(HAKIOS_STA_SCAN_DONE, 0) && called("scan "), "the second is done: %s", calls);
+
+	/* and with a radio that cannot end one, it goes on to its end */
+	hakios_sta_attach(NULL);
+	hakios_sta_attach(&radio);
+	CHECK(hakios_sta_stop_scan() == 0, "nothing to ask of it");
+}
+
+/* what scans heard forgotten, unless the radio keeps it; what the link is like, if the radio says */
+static void
+forget_and_link(void)
+{
+	struct hakios_sta_scan what = { 0 };
+	struct hakios_sta_link link;
+	struct hakios_sta_bss bss;
+
+	CHECK(hakios_sta_forget() == ENXIO && hakios_sta_link(&link) == ENXIO, "no radio");
+	hakios_sta_attach(&radio_that_says_more);
+	hakios_sta_ask_scan(&what);
+	WAIT_FOR(had(HAKIOS_STA_SCAN_DONE, 0), 3000);
+	forgets_nothing = true;
+	CHECK(hakios_sta_forget() == 0 && forgets == 1 && hakios_sta_heard(0, &bss), "kept (a network is joined)");
+	forgets_nothing = false;
+	CHECK(hakios_sta_forget() == 0 && !hakios_sta_heard(0, &bss), "forgotten");
+	CHECK(hakios_sta_link(&link) == 0 && link.tx_kbps == 866700 && link.phy_active == 0, "what it says, and 0 for the rest");
+	link_down = true;
+	CHECK(hakios_sta_link(&link) == ENXIO, "the radio is not up");
+	hakios_sta_attach(NULL);
+	hakios_sta_attach(&radio);
+	CHECK(hakios_sta_forget() == EOPNOTSUPP && hakios_sta_link(&link) == EOPNOTSUPP, "a radio that has neither");
+}
+
 int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
+		{ "scan_called_off_early", scan_called_off_early }, { "forget_and_link", forget_and_link },
 		{ "scan", scan }, { "too_many_heard", too_many_heard }, { "too_many_channels", too_many_channels },
 		{ "join_and_leave", join_and_leave }, { "standing_network", standing_network }, { "wrong_passphrase", wrong_passphrase },
 		{ "lost", lost }, { "lost_and_joined_again", lost_and_joined_again },

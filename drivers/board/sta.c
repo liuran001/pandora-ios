@@ -51,6 +51,7 @@ static uint64_t cycled_at;                      /* ... the last one's time (one 
 /* what has been asked for and not begun */
 static bool asked_power, asked_power_on, asked_scan, asked_join, asked_leave;
 static struct hakios_sta_scan asked_scan_what;
+static bool scan_called_off;                    /* asked_scan was, before it began: only its end is told */
 static struct hakios_sta_join asked_join_what;
 static bool asked_join_by_darwin;               /* ... asked for with hakios_sta_ask_join(), not by this file itself */
 static struct hakios_sta_join standing;        /* the network joined whenever the radio comes on (ssid_length 0: none) */
@@ -101,7 +102,7 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 
 	for (;;) {
 		const struct hakios_sta_ops *ops;
-		bool power = false, power_on = false, leave = false, do_join = false, do_rejoin = false, do_scan = false, cycle = false;
+		bool power = false, power_on = false, leave = false, do_join = false, do_rejoin = false, do_scan = false, cycle = false, called_off = false;
 		int error = 0;
 
 		lck_mtx_lock(&sta_lock);
@@ -147,7 +148,8 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 		} else {
 			do_scan = true;
 			scan = asked_scan_what;
-			asked_scan = false;
+			called_off = scan_called_off;
+			asked_scan = scan_called_off = false;
 		}
 		sta_calls = true;
 		lck_mtx_unlock(&sta_lock);
@@ -224,6 +226,9 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 				hakios_wifi_tell("wifi: the network of the file was lost and is not joined again yet (%d): it is tried "
 				    "again later\n", error);
 			}
+		} else if (do_scan && called_off) {
+			/* (stopped before it began: whoever asked still waits for its end; what the last scan heard stands) */
+			hakios_apple80211_event(HAKIOS_STA_SCAN_DONE, ECANCELED);
 		} else if (do_scan) {
 			error = ops->scan(&scan);
 			lck_mtx_lock(&sta_lock);
@@ -261,6 +266,7 @@ hakios_sta_attach(const struct hakios_sta_ops *ops)
 		 * once the radio is on), and the next station is not to act on any of that. A rejoin of the station gone is
 		 * not tried by the next either.
 		 */
+		scan_called_off = false;
 		asked_power = asked_scan = asked_join = asked_leave = asked_cycle = sta_cycling = false;
 		bzero(&asked_join_what, sizeof(asked_join_what));
 		rejoin_at = 0;
@@ -390,9 +396,86 @@ hakios_sta_ask_scan(const struct hakios_sta_scan *what)
 	}
 	asked_scan_what = *what;
 	asked_scan = true;
+	scan_called_off = false;
 	lck_mtx_unlock(&sta_lock);
 	thread_wakeup((event_t)&sta_ops);
 	return 0;
+}
+
+/* The station side, held until sta_let_go() so that it does not go away meanwhile, for a call that any thread may make. */
+static const struct hakios_sta_ops *
+sta_hold(void)
+{
+	const struct hakios_sta_ops *ops;
+
+	lck_mtx_lock(&sta_lock);
+	if ((ops = sta_ops) != NULL) {
+		sta_reads++;
+	}
+	lck_mtx_unlock(&sta_lock);
+	return ops;
+}
+
+static void
+sta_let_go(void)
+{
+	lck_mtx_lock(&sta_lock);
+	sta_reads--;
+	lck_mtx_unlock(&sta_lock);
+	thread_wakeup((event_t)&sta_calls);
+}
+
+int
+hakios_sta_stop_scan(void)
+{
+	const struct hakios_sta_ops *ops = sta_hold();
+
+	if (ops == NULL) {
+		return ENXIO;
+	}
+	lck_mtx_lock(&sta_lock);
+	scan_called_off = asked_scan;
+	lck_mtx_unlock(&sta_lock);
+	if (ops->stop_scan != NULL) {
+		ops->stop_scan();
+	}
+	sta_let_go();
+	return 0;
+}
+
+int
+hakios_sta_forget(void)
+{
+	const struct hakios_sta_ops *ops = sta_hold();
+	int error = 0;
+
+	if (ops == NULL) {
+		return ENXIO;
+	}
+	if (ops->forget == NULL) {
+		error = EOPNOTSUPP;
+	} else if (ops->forget()) {
+		lck_mtx_lock(&sta_lock);
+		heard_count = 0;
+		lck_mtx_unlock(&sta_lock);
+	}
+	sta_let_go();
+	return error;
+}
+
+int
+hakios_sta_link(struct hakios_sta_link *link)
+{
+	const struct hakios_sta_ops *ops = sta_hold();
+	int error;
+
+	bzero(link, sizeof(*link));
+	if (ops == NULL) {
+		return ENXIO;
+	}
+	error = ops->link == NULL ? EOPNOTSUPP : ops->link(link) ? 0 : ENXIO;
+	sta_let_go();
+	return error;
 }
 
 /* A join asked for (sta_lock held). */

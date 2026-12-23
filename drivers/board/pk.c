@@ -2193,6 +2193,10 @@ static int wifi_restart_mission(PeachMhiDma calibration);
 
 #include "pk_hotspot.h"                          /* (Personal Hotspot, boot-arg hotspot) */
 
+static volatile unsigned pk_scan_stop;  /* (wifi_ioc_more; pk_lock) the scan iOS asked for is to end now */
+static bool pk_forgotten;               /* ... and (pk_lock) what the scans before this moment heard is to be forgotten */
+static bool pk_forget_now(void);
+
 /* the scan asked for, of its channels alone (wifi_scan_fast) */
 static int
 wifi_scan_fast(const PeachNetRequest *asked)
@@ -2310,10 +2314,17 @@ wifi_connection_request(void)
 		peach_net_status(&wifi_wmi, wifi_net_state, wifi_request.action == PeachControlScan ? EAGAIN : EBUSY);
 		goto clear_request;
 	}
+	if (pk_forgotten && pk_forget_now() && wifi_request.action == PeachControlScan) {
+		wifi_wmi.bss_count = 0;
+	}
 	if (wifi_request.action == PeachControlScan) {
 		wifi_step = "requested passive scan";
+		wifi_wmi.scan_stop = &pk_scan_stop;
 		err = wifi_request.scan_fast ? wifi_scan_fast(&wifi_request) : peach_wmi_passive_scan(&wifi_wmi);
-		pk_air_say(!err, wifi_request.scan_frequencies, wifi_request.scan_count);
+		wifi_wmi.scan_stop = NULL;
+		if (err || !wifi_wmi.scan_stopped) {    /* (one that was stopped does not count: the next goes on the air) */
+			pk_air_say(!err, wifi_request.scan_frequencies, wifi_request.scan_count);
+		}
 		if (err == PeachWmiScanFailed) {
 			peach_net_status(&wifi_wmi, wifi_net_state, EAGAIN);
 			return 0;
@@ -2916,6 +2927,19 @@ static uint64_t pk_tx_frames, pk_rx_frames, pk_tx_full;
 #include "pk_scan.h"                             /* (boot-arg wifi_scan_fast) which scans go on the air */
 static struct pk_air pk_air;            /* (pk_lock) */
 
+/* (wifi_ioc_more) whether that was asked for since the last time */
+static bool
+pk_forget_now(void)
+{
+	bool now;
+
+	lck_mtx_lock(&pk_lock);
+	now = pk_forgotten;
+	pk_forgotten = false;
+	lck_mtx_unlock(&pk_lock);
+	return now;
+}
+
 /* What was scanned (count 0: every channel), or, not `heard`, that nothing heard before counts any more. */
 static void
 pk_air_say(bool heard, const uint16_t *mhz, unsigned count)
@@ -2952,6 +2976,7 @@ peach_net_request(const PeachNetRequest *request)
 		pk_request = *request;
 		if (request->action == PeachControlScan) {
 			pk_scan_pending = 1;
+			pk_scan_stop = 0;
 		} else if (request->action == PeachControlJoin) {
 			pk_join_pending = 1;
 		} else {
@@ -3024,10 +3049,10 @@ peach_net_status(const PeachWmi *w, unsigned state, int error)
 	if (w != NULL) {
 		pk_channel_count = w->channel_count < PEACH_WMI_SCAN_CHANNELS ? w->channel_count : PEACH_WMI_SCAN_CHANNELS;
 		memcpy(pk_channels, w->channels, pk_channel_count * sizeof(pk_channels[0]));
-		if (w->scan_finished && !w->scan_active && w->scan_done) {
+		if (w->scan_finished && !w->scan_active && w->scan_done && !pk_forgotten) {
 			pk_bss_count = w->bss_count < PEACH_WMI_BSS_ENTRIES ? w->bss_count : PEACH_WMI_BSS_ENTRIES;
 			memcpy(pk_bss, w->bss, pk_bss_count * sizeof(pk_bss[0]));
-			pk_bss_at_us = wifi_now(NULL);
+			pk_bss_at_us = w->scan_stopped ? 0 : wifi_now(NULL);
 		}
 	}
 	if (scan_done) {
@@ -3318,13 +3343,16 @@ sta_scan(const struct hakios_sta_scan *what)
 	}
 	bzero(&r, sizeof(r));
 	r.action = PeachControlScan;
+	if (pk_arg("wifi_ioc_more", 0) != 0) {
+		r.scan_fast = 1;        /* (every channel, but nothing forgotten if it is stopped half way) */
+	}
 	if (fast != 0) {
 		r.scan_active = fast >= 2 && !what->passive;
 		r.scan_count = what->frequency_count <= 64 ? what->frequency_count : 0;
 		memcpy(r.scan_frequencies, what->frequencies, r.scan_count * sizeof(r.scan_frequencies[0]));
 		r.scan_ssid_bytes = what->ssid_length <= 32 ? what->ssid_length : 0;
 		memcpy(r.scan_ssid, what->ssid, r.scan_ssid_bytes);
-		r.scan_fast = r.scan_count != 0 || r.scan_active;       /* (else it is the scan there always was) */
+		r.scan_fast |= r.scan_count != 0 || r.scan_active;       /* (else it is the scan there always was) */
 	}
 	err = pk_ask(&r, &pk_scan_gen, 40);
 	return err == EBUSY && pk_bss_count ? 0 : err;
@@ -3467,6 +3495,71 @@ sta_channels(struct hakios_sta_channel *channels, unsigned most)
 	return n;
 }
 
+/* ---- (boot-arg wifi_ioc_more) asked on any thread ---- */
+
+/* the scan iOS asked for is to end now: dropped if the Wi-Fi thread has not taken it, else that thread stops it. A join's is not. */
+static void
+sta_stop_scan(void)
+{
+	lck_mtx_lock(&pk_lock);
+	if (pk_scan_pending && pk_request.action == PeachControlScan) {
+		bzero(&pk_request, sizeof(pk_request));
+		pk_scan_pending = 0;
+		pk_scan_gen++;
+		wakeup(&pk_request);
+	} else if (pk_scan_pending) {
+		pk_scan_stop = 1;
+	}
+	lck_mtx_unlock(&pk_lock);
+}
+
+/* (while a network is joined every scan is answered with what was heard before: that is all there is to show, and it stays) */
+static bool
+sta_forget(void)
+{
+	bool forgets;
+
+	lck_mtx_lock(&pk_lock);
+	forgets = !pk_online && !pk_join_pending;
+	if (forgets) {
+		pk_forgotten = !pk_scan_pending;        /* (a scan under way brings the new list itself) */
+		pk_bss_count = 0;
+		pk_bss_at_us = 0;
+		bzero(&pk_air, sizeof(pk_air));
+	}
+	lck_mtx_unlock(&pk_lock);
+	return forgets;
+}
+
+/*
+ * APPLE80211_MODE_... as UniXNU's fuxi port has them (package/WifiLink.h at 4310b1b) and OneiOS reads them (runtime/ikernel/src/wifi.rs
+ * at 3a000d4). The Wi-Fi thread's own words are read as they are: each is one aligned load, and zero while the radio starts.
+ */
+static bool
+sta_link(struct hakios_sta_link *link)
+{
+	enum { AUTO = 1, A = 2, B = 4, G = 8, N = 0x10, AC = 0x80, AX = 0x100 };
+	const PeachWmiAssociation *with = &wifi_station.association;
+	unsigned phy = wifi_wmi.radio.phy;
+
+	if (!pk_radio_up) {
+		return false;
+	}
+	link->phy_supported = AUTO | A | B | G | (peach_station_ht_enable ? N : 0) | (peach_station_ht_enable && peach_station_wide_enable ?
+	    AC : 0) | (peach_station_ht_enable && peach_station_he_enable ? AX : 0);
+	if (pk_online) {
+		link->phy_active = with->he ? AX : with->vht ? AC : with->ht ? N : wifi_wmi.vdev_frequency > 4900 ? A : G;
+		link->tx_kbps = wifi_wmi.peer_stats != 0 ? wifi_wmi.peer_tx_kbps : 0;
+	}
+	if (phy < 3 && wifi_wmi.regulatory[phy].valid) {
+		uint32_t letters = wifi_wmi.regulatory[phy].alpha2;
+
+		link->country[0] = (char)letters;
+		link->country[1] = (char)(letters >> 8);
+	}
+	return true;
+}
+
 static struct hakios_sta_ops pk_station = {
 	.power = sta_power,
 	.scan = sta_scan,
@@ -3475,6 +3568,9 @@ static struct hakios_sta_ops pk_station = {
 	.leave = sta_leave,
 	.state = sta_state,
 	.channels = sta_channels,
+	.stop_scan = sta_stop_scan,
+	.forget = sta_forget,
+	.link = sta_link,
 };
 
 /* nw.c's hakios_peach_init, with nw_pk=1: en0 and iOS's station now (iOS looks for its interface once, early) */
