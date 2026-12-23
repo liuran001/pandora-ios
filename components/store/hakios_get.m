@@ -25,6 +25,7 @@
 #import <objc/message.h>
 #import <mach-o/dyld.h>
 #import <sys/socket.h>
+#import <sys/stat.h>
 #import <sys/sysctl.h>
 #import <sys/un.h>
 #import <dlfcn.h>
@@ -1916,10 +1917,50 @@ install_arcade(void)
 #define OWNED_DSID_KEY @"HakiosOwnedDSID"
 
 static BOOL
+apple_auth_active(void)
+{
+	static int cached = -1;
+
+	if (cached < 0) {
+		struct stat st;
+		char args[1024] = { 0 };
+		size_t len = sizeof(args) - 1;
+
+		cached = 0;
+		if (lstat("/private/var/db/hakios-auth/disable_auth_compat", &st) == 0) {
+			cached = 0;
+		} else if (lstat("/private/var/db/hakios-auth/enable_auth_compat", &st) == 0) {
+			cached = 1;
+		} else if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) == 0) {
+			const char *keys[2] = { "apple_auth", "apple_icloud" };
+
+			args[len] = '\0';
+			for (int i = 0; i < 2; i++) {
+				size_t klen = strlen(keys[i]);
+				for (const char *p = args; (p = strstr(p, keys[i])) != NULL; p += klen) {
+					if ((p == args || p[-1] == ' ' || p[-1] == '\t') && p[klen] == '=' && p[klen + 1] == '1' &&
+					    (p[klen + 2] == '\0' || p[klen + 2] == ' ' || p[klen + 2] == '\t')) {
+						cached = 1;
+						break;
+					}
+				}
+				if (cached == 1) {
+					break;
+				}
+			}
+		}
+	}
+	return cached == 1;
+}
+
+static BOOL
 owned_enabled(void)
 {
 	static int cached = -1;
 
+	if (apple_auth_active()) {
+		return NO;
+	}
 	if (cached < 0) {
 		char args[1024] = { 0 };
 		size_t len = sizeof(args) - 1;
@@ -2453,5 +2494,9 @@ hakios_get_install(void)
 	if (!installed) {
 		_dyld_register_func_for_add_image(image_added);
 	}
-	hakios_account_install();
+	if (apple_auth_active()) {
+		say_get(@"account: apple_auth active, leaving native AppStore Account button & PurchaseHistory untouched");
+	} else {
+		hakios_account_install();
+	}
 }

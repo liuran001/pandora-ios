@@ -132,6 +132,7 @@
 #include <sys/un.h>
 #include <notify.h>
 #include <errno.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <dispatch/dispatch.h>
@@ -171,6 +172,9 @@ static bool g_absinthe_only;    /* amsaccountsd: install only the ISAMSBagShim a
 static bool g_opt_store_account; /* boot-arg store_account=1: bridge owner's ipatool iTunes account into AMS/storekitd */
 static bool g_opt_store_session; /* boot-arg store_session=1 (needs store_account=1): see "THE SESSION" */
 static bool g_opt_store_owned;   /* boot-arg store_owned=1: expose owner's DSID in AppStore for PurchaseHistory */
+static bool g_opt_apple_auth;    /* boot-arg apple_auth=1 / apple_icloud=1: prefer real Accounts3 iTunes account */
+static id made_account;
+static id g_signed_account;
 static long long g_owned_dsid;   /* AppStore owned-apps DSID, set by libhakios-storeget.dylib */
 static CFStringRef storefront;
 
@@ -1248,6 +1252,10 @@ static void *(*old_addCookiesBlocking)(id, SEL, void *, void *, void *, void *);
 static void *
 new_addCookiesBlocking(id self, SEL cmd, void *account, void *client, void *bag, void *cleanup)
 {
+	if (g_opt_apple_auth && old_addCookiesBlocking != NULL && account != NULL &&
+	    (id)account != made_account && (id)account != g_signed_account) {
+		return old_addCookiesBlocking(self, cmd, account, client, bag, cleanup);
+	}
 	(void)self;
 	(void)cmd;
 	(void)account;
@@ -2812,6 +2820,18 @@ the_storefront(id was)
 }
 
 static id
+the_storefront_for(id acct, id was)
+{
+	if (g_opt_apple_auth && was != NULL && acct != NULL && acct != made_account && acct != g_signed_account) {
+		char b[32];
+		if (text_of(was, b, sizeof(b))[0] != '\0') {
+			return was;
+		}
+	}
+	return the_storefront(was);
+}
+
+static id
 new_ams_storefront(id self, SEL _cmd)
 {
 	CFStringRef acct_sf = g_opt_store_account ? signed_account_storefront_if_match(self) : NULL;
@@ -2821,6 +2841,7 @@ new_ams_storefront(id self, SEL _cmd)
 	}
 	entered[COUNT_ams_storefront]++;
 	id was = old_ams_storefront != NULL ? old_ams_storefront(self, _cmd) : NULL;
+	id ans = the_storefront_for(self, was);
 	static bool said;
 
 	if (!said) {
@@ -2828,10 +2849,10 @@ new_ams_storefront(id self, SEL _cmd)
 
 		said = true;
 		say("hakios: store: ams_storefront was %s, now %s\n", text_of(was, buffer, sizeof(buffer)),
-		    text_of(the_storefront(was), now, sizeof(now)));
+		    text_of(ans, now, sizeof(now)));
 	}
 	returned[COUNT_ams_storefront]++;
-	return the_storefront(was);
+	return ans;
 }
 
 /*
@@ -2853,6 +2874,7 @@ new_ams_storefront_media(id self, SEL _cmd, id media_type)
 	}
 	entered[COUNT_storefrontMedia]++;
 	id was = old_ams_storefront_media != NULL ? old_ams_storefront_media(self, _cmd, media_type) : NULL;
+	id ans = the_storefront_for(self, was);
 	static bool said;
 
 	if (!said) {
@@ -2860,10 +2882,10 @@ new_ams_storefront_media(id self, SEL _cmd, id media_type)
 
 		said = true;
 		say("hakios: store: ams_storefrontForMediaType:%s was %s, now %s\n", text_of(media_type, one, sizeof(one)),
-		    text_of(was, two, sizeof(two)), text_of(the_storefront(was), now, sizeof(now)));
+		    text_of(was, two, sizeof(two)), text_of(ans, now, sizeof(now)));
 	}
 	returned[COUNT_storefrontMedia]++;
-	return the_storefront(was);
+	return ans;
 }
 
 static id
@@ -8442,17 +8464,39 @@ local_account_of(id store, const char *who)
 }
 
 static id
+real_signed_account_of(id store)
+{
+	static int said;
+
+	if (!g_opt_apple_auth || old_active_account == NULL || store == NULL) {
+		return NULL;
+	}
+	id real = old_active_account(store, sel_registerName("ams_activeiTunesAccount"));
+	if (real == NULL || real == made_account || real == g_signed_account) {
+		return NULL;
+	}
+	BOOL is_local = old_is_local_account != NULL
+	    ? old_is_local_account(real, sel_registerName("ams_isLocalAccount"))
+	    : ((BOOL (*)(id, SEL))objc_msgSend)(real, sel_registerName("ams_isLocalAccount"));
+	if (is_local) {
+		return NULL;
+	}
+	if (__sync_fetch_and_add(&said, 1) == 0) {
+		say("hakios: store(%s): using real signed-in iTunes account from Accounts3 (skipping ipatool bridge)\n",
+		    who_i_am());
+	}
+	return real;
+}
+
+static id
 new_active_account(id self, SEL cmd)
 {
+	id native_real = real_signed_account_of(self);
+	if (native_real != NULL) {
+		return native_real;
+	}
 	if (g_opt_store_account && is_store_daemon_proc()) {
 		id real = signed_account_of(self);
-
-		if (real != NULL) {
-			return real;
-		}
-	}
-	if ((boot_arg_one("apple_auth") || boot_arg_one("apple_icloud")) && old_active_account != NULL) {
-		id real = old_active_account(self, cmd);
 
 		if (real != NULL) {
 			return real;
@@ -8464,13 +8508,12 @@ new_active_account(id self, SEL cmd)
 static id
 new_active_account_type(id self, SEL cmd, void *media_type)
 {
-	id account = (g_opt_store_account && is_store_daemon_proc()) ? signed_account_of(self) : NULL;
+	id account = real_signed_account_of(self);
 	Class promise_class;
 	const char *bare;
 
-	if (account == NULL && (boot_arg_one("apple_auth") || boot_arg_one("apple_icloud")) &&
-	    old_active_account != NULL) {
-		account = old_active_account(self, sel_registerName("ams_activeiTunesAccount"));
+	if (account == NULL && g_opt_store_account && is_store_daemon_proc()) {
+		account = signed_account_of(self);
 	}
 	if (account == NULL) {
 		account = local_account_of(self, "ams_activeiTunesAccountForMediaType:");
@@ -8580,7 +8623,8 @@ new_cached_accounts_ids(id self, SEL cmd, void *ids, void *completion)
 static void
 new_accounts_type_options(id self, SEL cmd, void *type, void *options, void *completion)
 {
-	if (g_opt_store_account && is_store_daemon_proc() && type != NULL && completion != NULL) {
+	if (g_opt_store_account && is_store_daemon_proc() && type != NULL && completion != NULL &&
+	    real_signed_account_of(self) == NULL) {
 		id tid = ((id (*)(id, SEL))objc_msgSend)((id)type, sel_registerName("identifier"));
 
 		if (is_itunes_type_id(tid)) {
@@ -10750,6 +10794,12 @@ hakios_store_init(void)
 	 * served there, and its AMS bag load hung exactly as appstored's did before these answers ("Awaiting bag
 	 * load", never loaded): Jetpack Joyride waited for its prices for ever at 40% of its loading screen.
 	 */
+	{
+		struct stat auth_st;
+		bool auth_disabled = lstat("/private/var/db/hakios-auth/disable_auth_compat", &auth_st) == 0;
+		bool auth_enabled_file = lstat("/private/var/db/hakios-auth/enable_auth_compat", &auth_st) == 0;
+		g_opt_apple_auth = !auth_disabled && (auth_enabled_file || boot_arg_one("apple_auth") || boot_arg_one("apple_icloud"));
+	}
 	g_opt_store_account = boot_arg_one("store_account");
 	g_opt_store_owned = boot_arg_one("store_owned");
 	g_opt_store_session = g_opt_store_account && boot_arg_one("store_session") && is_store_daemon_proc();

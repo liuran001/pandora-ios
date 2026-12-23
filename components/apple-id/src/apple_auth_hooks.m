@@ -3411,12 +3411,13 @@ hakios_log_ams_auth_result(const char *path, id result, id error)
 		id dsid = d[@"dsPersonId"] ?: ([d[@"accountInfo"] isKindOfClass:[NSDictionary class]] ? d[@"accountInfo"][@"dsPersonId"] : nil);
 		id dlg = d[@"dialog"];
 		id ptk = d[@"passwordToken"];
-		hakios_say("AMSURLDone %s http=%ld err=%s:%ld failureType=%s status=%s m_allowed=%s hasDsid=%d hasPwdTok=%d hasDialog=%d keys=%lu",
+		id rcpt = d[@"receipt"] ?: d[@"appReceipt"];
+		hakios_say("AMSURLDone %s http=%ld err=%s:%ld failureType=%s status=%s m_allowed=%s hasDsid=%d hasPwdTok=%d hasRcpt=%d hasDialog=%d keys=%lu",
 		    path ? path : "", httpStatus, errDom, errCode,
 		    ft != nil ? [[ft description] UTF8String] : "-",
 		    st != nil ? [[st description] UTF8String] : "-",
 		    ma != nil ? [[ma description] UTF8String] : "-",
-		    dsid != nil ? 1 : 0, ptk != nil ? 1 : 0, dlg != nil ? 1 : 0,
+		    dsid != nil ? 1 : 0, ptk != nil ? 1 : 0, rcpt != nil ? 1 : 0, dlg != nil ? 1 : 0,
 		    (unsigned long)[d count]);
 	} else {
 		hakios_say("AMSURLDone %s http=%ld err=%s:%ld dict=0",
@@ -3424,16 +3425,19 @@ hakios_log_ams_auth_result(const char *path, id result, id error)
 	}
 }
 
-/* accountsd AMSURLSession diagnostics + legacy SAP v200 /auth/v1/native/fast rewrite */
+/* accountsd / storekitd AMSURLSession diagnostics + accountsd legacy SAP v200 /auth/v1/native/fast rewrite */
 static void (*orig_ams_sess_create)(id, SEL, id, unsigned long long, id, id, id);
 static void
 hook_ams_sess_create(id self, SEL _cmd, id req, unsigned long long sp, id activity, id h1, id h2)
 {
 	id effReq = req;
 	id effH2 = h2;
-	if (g_is_accountsd && [req isKindOfClass:[NSURLRequest class]]) {
+	bool is_storekitd = (strcmp(g_proc, "storekitd") == 0);
+	if ((g_is_accountsd || is_storekitd) && [req isKindOfClass:[NSURLRequest class]]) {
 		bool rewrote = false;
-		effReq = hakios_rewrite_accountsd_auth_request(req, &rewrote);
+		if (g_is_accountsd) {
+			effReq = hakios_rewrite_accountsd_auth_request(req, &rewrote);
+		}
 		NSURLRequest *urlReq = (NSURLRequest *)effReq;
 		NSURL *url = urlReq.URL;
 		NSString *host = url.host;
@@ -3443,11 +3447,19 @@ hook_ams_sess_create(id self, SEL _cmd, id req, unsigned long long sp, id activi
 			bool hasMd = [urlReq valueForHTTPHeaderField:@"X-Apple-MD"] != nil;
 			bool hasSig = [urlReq valueForHTTPHeaderField:@"X-Apple-ActionSignature"] != nil;
 			bool hasGs = [urlReq valueForHTTPHeaderField:@"X-Apple-GS-Token"] != nil;
-			hakios_say("AMSURLSession %s %s%s (amd=%d md=%d sig=%d gs=%d)",
+			bool hasXtok = [urlReq valueForHTTPHeaderField:@"X-Token"] != nil;
+			bool hasDsid = [urlReq valueForHTTPHeaderField:@"X-DSID"] != nil ||
+			               [urlReq valueForHTTPHeaderField:@"X-Dsid"] != nil;
+			hakios_say("AMSURLSession %s %s%s (amd=%d md=%d sig=%d gs=%d xtok=%d dsid=%d)",
 			    urlReq.HTTPMethod ? urlReq.HTTPMethod.UTF8String : "?",
 			    host.UTF8String, path ? path.UTF8String : "",
-			    hasAmd ? 1 : 0, hasMd ? 1 : 0, hasSig ? 1 : 0, hasGs ? 1 : 0);
-			if ([host isEqualToString:@"auth.itunes.apple.com"] && h2 != nil) {
+			    hasAmd ? 1 : 0, hasMd ? 1 : 0, hasSig ? 1 : 0, hasGs ? 1 : 0,
+			    hasXtok ? 1 : 0, hasDsid ? 1 : 0);
+			bool trace_done = (g_is_accountsd && [host isEqualToString:@"auth.itunes.apple.com"]) ||
+			                  (is_storekitd && ([host isEqualToString:@"mzstorekit.itunes.apple.com"] ||
+			                                    [host isEqualToString:@"inappcheck.itunes.apple.com"] ||
+			                                    [host hasSuffix:@"buy.itunes.apple.com"]));
+			if (trace_done && h2 != nil) {
 				NSString *pathCopy = [path copy];
 				void (^origDone)(id, id) = [(void (^)(id, id))h2 copy];
 				effH2 = [^(id result, id error) {
@@ -3640,15 +3652,17 @@ install_ams_store_hooks(void)
 		cnt += hakios_swizzle_method("AMSUserAgent", "_sharedComponentFairPlayDeviceType",
 		    false, (IMP)hook_ams_ua_fp_devtype, (IMP *)&orig_ams_ua_fp_devtype) ? 1 : 0;
 	}
-	if (g_is_accountsd && objc_getClass("AMSURLSession") != Nil) {
+	if ((g_is_accountsd || strcmp(g_proc, "storekitd") == 0) && objc_getClass("AMSURLSession") != Nil) {
 		cnt += hakios_swizzle_method("AMSURLSession",
 		    "createDataTaskWithRequest:signpostID:activity:dataTaskCreationCompletionHandler:requestCompletionHandler:",
 		    false, (IMP)hook_ams_sess_create, (IMP *)&orig_ams_sess_create) ? 1 : 0;
-		cnt += hakios_swizzle_method("AMSURLSession",
-		    "URLSession:dataTask:didReceiveResponse:completionHandler:",
-		    false, (IMP)hook_ams_sess_resp, (IMP *)&orig_ams_sess_resp) ? 1 : 0;
-		cnt += hakios_swizzle_method("AMSURLResult", "object",
-		    false, (IMP)hook_ams_res_object, (IMP *)&orig_ams_res_object) ? 1 : 0;
+		if (g_is_accountsd) {
+			cnt += hakios_swizzle_method("AMSURLSession",
+			    "URLSession:dataTask:didReceiveResponse:completionHandler:",
+			    false, (IMP)hook_ams_sess_resp, (IMP *)&orig_ams_sess_resp) ? 1 : 0;
+			cnt += hakios_swizzle_method("AMSURLResult", "object",
+			    false, (IMP)hook_ams_res_object, (IMP *)&orig_ams_res_object) ? 1 : 0;
+		}
 	}
 	if (cnt > 0 && !s_logged_ams) {
 		s_logged_ams = true;
