@@ -167,6 +167,7 @@ run shutdown_guard_test -I"$SRC" "$HERE/shutdown_guard_test.c"
 run cputop_tame_test -I"$SRC" "$HERE/cputop_tame_test.c"
 run synaptics_report_test -I"$SRC" "$HERE/synaptics_report_test.c"
 run frame_test -I"$SRC" "$HERE/frame_test.c"
+run swap_test -std=gnu11 -I"$SRC" "$HERE/swap_test.c"
 run touch_hold_test -I"$SRC" "$HERE/touch_hold_test.c"
 run fusion_report_test -std=gnu11 "$HERE/fusion_report_test.c" -lm
 run apfs_devref_test -I"$SRC/.." "$HERE/apfs_devref_test.c"

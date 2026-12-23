@@ -42,6 +42,7 @@ extern struct vc_info vinfo;            /* the boot framebuffer, as the text con
 
 #include "MiniIOSurface.h"
 #include "../../bsd/dev/board/half_core.h"
+#include "../../bsd/dev/board/swap_core.h"
 #include "../../bsd/dev/board/comp_core.h"
 #include "../../bsd/dev/board/frame_core.h"
 
@@ -305,6 +306,13 @@ bindDrawer(unsigned index, const char * who)
 		IOLog("MiniIOMobileFramebuffer: %s anywhere: no slower core up for it\n", who);
 	}
 }
+/*
+ * Boot-arg fb_swapwait=1 (OFF by default, 2026-12-24): SwapWait says whether a swap is on the panel, or its surface free again
+ * (board/swap_core.h), instead of yes at once. No question is answered with no, and no thread kept waiting, for longer than
+ * SWAP_WAIT_MS from when it was first asked; after that yes, as without this, counted and said once.
+ */
+static TUNABLE(uint32_t, gSwapWait, "fb_swapwait", 0);
+#define SWAP_WAIT_MS            50
 #define SWAP_QUEUE              2                       /* frames that may wait for the panel at most (fb_queue) */
 static TUNABLE(uint32_t, gQueue, "fb_queue", 2);
 static inline unsigned
@@ -344,7 +352,7 @@ refreshHz(void)
 	return gRefreshHz >= 1 && gRefreshHz <= 240 ? gRefreshHz : kFBRefreshHz;
 }
 /*
- * Boot-arg fb_frameinfo=1 (2026-12-24; OFF by default): CoreAnimation is told when each picture was shown, by the panel's own clock
+ * Boot-arg fb_frameinfo=1 (OFF by default, 2026-12-24): CoreAnimation is told when each picture was shown, by the panel's own clock
  * (board/frame_core.h says why and from where). fb_frameinfo_lead_us=N (0 to 8000, default 5000): the time told is so much before
  * the refresh that took the picture; the window server's heartbeat falls there. Off: no field is offered, as before.
  */
@@ -583,6 +591,8 @@ public:
 		uint32_t        sid, enabled;
 		uint8_t         source[16], dest[16];
 	}               fKept[SWAP_LAYERS];             /* each layer as the last swap that gave it left it (fb_keep; under fSwapLock) */
+	struct swap_book fBook;                         /* fb_swapwait: the swaps on their way and the one the panel reads (under fSwapLock) */
+	uint32_t        fStatAsked, fStatBusy, fStatSlept, fStatOverdue; /* ... questions, those answered no, waited for, past the limit */
 	int             fKeptPid;                       /* ... and whose swap that was: another window server starts without any */
 	uint32_t        fStatVideo, fStatVideoKept;     /* frames with a video layer, and those of them whose swap did not give it */
 	uint32_t        fStatLaid;                      /* fb_over: frames with a four-byte layer laid over another */
@@ -667,6 +677,8 @@ public:
 	void publishModes(void);
 	MiniIOSurface * defaultSurface(void);
 	void present(const uint8_t * swap);
+	void swapDone(uint32_t swap, enum swap_end how);
+	IOReturn swapWait(uint32_t swap, uint32_t flags, uint64_t milliseconds);
 	void show(const uint8_t * swap, MiniIOSurface ** surfaces);
 	void presenter(void);
 	static void presenterMain(void * self, wait_result_t result);
@@ -2935,6 +2947,9 @@ IOMobileFramebuffer::present(const uint8_t * swap)
 			memcpy(fKept[layer].dest, swap + SWAP_DEST(layer), sizeof(fKept[layer].dest));
 		}
 	}
+	if (gSwapWait != 0) {
+		swap_given(&fBook, swapWord(swap, SWAP_ID));
+	}
 	fStatSwapsLate += fSwapTime != 0 && now - fSwapTime > period && now - fSwapTime < pause;
 	fSwapTime = now;
 	fStatHeld += fSwapsWaiting >= swapQueue();
@@ -2942,6 +2957,7 @@ IOMobileFramebuffer::present(const uint8_t * swap)
 		if (IOLockSleepDeadline(fSwapLock, &fSwapsWaiting, deadline, THREAD_UNINT) == THREAD_TIMED_OUT &&
 		    fSwapsWaiting >= swapQueue()) {
 			fStatLost++;                    /* (the GPU has stopped answering: the frame before is waiting for it) */
+			swapDone(swapWord(swap, SWAP_ID), SWAP_END_LOST);
 			IOLockUnlock(fSwapLock);
 			for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
 				MiniIOSurfaceDrop(replaced[layer]);
@@ -2976,6 +2992,65 @@ IOMobileFramebuffer::present(const uint8_t * swap)
 	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
 		MiniIOSurfaceDrop(replaced[layer]);
 	}
+}
+
+/* fb_swapwait: a swap is on the panel, or never will be: whoever waits for one looks again. With fSwapLock held. */
+void
+IOMobileFramebuffer::swapDone(uint32_t swap, enum swap_end how)
+{
+	if (gSwapWait != 0) {
+		swap_ended(&fBook, swap, how);
+		IOLockWakeup(fSwapLock, &fBook, false);
+	}
+}
+
+/* fb_swapwait: SwapWait. MILLISECONDS: how long the client would wait (0: it does not say); never more than SWAP_WAIT_MS. */
+IOReturn
+IOMobileFramebuffer::swapWait(uint32_t swap, uint32_t flags, uint64_t milliseconds)
+{
+	const uint64_t limit = usToAbs(1000 * (milliseconds != 0 && milliseconds < SWAP_WAIT_MS ? milliseconds : SWAP_WAIT_MS));
+	const uint64_t came = mach_absolute_time();
+	IOReturn result = kIOReturnSuccess;
+	enum swap_answer answer;
+	uint64_t now, until;
+	bool slept = false, first = false;
+
+	IOLockLock(fSwapLock);
+	for (;;) {
+		now = mach_absolute_time();
+		answer = swap_ask(&fBook, swap, flags, now, limit, &until);
+		if (answer != SWAP_BUSY) {
+			break;
+		}
+		if (flags & SWAP_WAIT_POLL) {
+			result = kIOReturnBusy;
+			break;
+		}
+		if (now - came >= limit) {
+			answer = SWAP_OVERDUE;          /* (whatever else came meanwhile: this thread has waited enough) */
+			break;
+		}
+		slept = true;
+		(void) IOLockSleepDeadline(fSwapLock, &fBook, until, THREAD_UNINT);
+	}
+	fStatAsked++;
+	fStatBusy += result == kIOReturnBusy;
+	fStatSlept += slept;
+	if (answer == SWAP_OVERDUE) {
+		first = fStatOverdue++ == 0;
+	}
+	const uint32_t glass = fBook.glass.swap, count = fBook.count, oldest = count != 0 ? fBook.flight[0].swap : 0;
+	const uint32_t asked = fStatAsked, busy = fStatBusy, waited = fStatSlept, overdue = fStatOverdue;
+	IOLockUnlock(fSwapLock);
+	if (first) {
+		IOLog("MiniIOMobileFramebuffer: fb_swapwait: swap %u flags %#x still not so after %u ms: answered yes, as without fb_swapwait "
+		    "(on the panel: %u; on their way: %u, the oldest %u); not said again\n", swap, flags, SWAP_WAIT_MS, glass, count, oldest);
+	}
+	if (asked == 100 || asked % 10000 == 0) {
+		IOLog("MiniIOMobileFramebuffer: fb_swapwait: %u questions: %u answered no, %u waited for, %u past %u ms\n", asked, busy, waited,
+		    overdue, SWAP_WAIT_MS);
+	}
+	return result;
 }
 
 void
@@ -3073,6 +3148,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			fSwapFirst = (fSwapFirst + 1) % SWAP_QUEUE;
 			fSwapsWaiting--;
 			fStatLost++;
+			swapDone(swapWord(swap, SWAP_ID), SWAP_END_LOST);
 			IOLockWakeup(fSwapLock, &fSwapsWaiting, true);
 			IOLockUnlock(fSwapLock);
 			if (fInfoLock != NULL) {
@@ -3473,6 +3549,8 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	IOLockLock(fSwapLock);
 	fSwapFirst = (fSwapFirst + 1) % SWAP_QUEUE;
 	fSwapsWaiting--;
+	/* (read by the display itself: its own surface, or with fb_keep that of the swap before; fb_comp's picture is a copy) */
+	swapDone(swapWord(swap, SWAP_ID), !direct || fDirect == NULL ? SWAP_END_COPIED : gKeepLayers != 0 && (set & 1) == 0 ? SWAP_END_KEPT : SWAP_END_READ);
 	IOLockWakeup(fSwapLock, &fSwapsWaiting, true);
 	IOLockUnlock(fSwapLock);
 	drawn = mach_absolute_time();
@@ -4118,6 +4196,9 @@ IOMobileFramebufferUserClient::method(uint32_t selector, IOExternalMethodArgumen
 		if (gTouchLat) {
 			hakios_tl("tl: w %llu %#llx %#llx at %llu\n", args->scalarInputCount > 0 ? in[0] : 0,
 			    args->scalarInputCount > 1 ? in[1] : 0, args->scalarInputCount > 2 ? in[2] : 0, micros(mach_absolute_time()));
+		}
+		if (gSwapWait != 0 && args->scalarInputCount >= 2) {
+			return fOwner->swapWait((uint32_t) in[0], (uint32_t) in[1], args->scalarInputCount > 2 ? in[2] : 0);
 		}
 		return kIOReturnSuccess;
 	case kFBMethodSwapSignal:
