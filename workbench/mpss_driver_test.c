@@ -22,6 +22,7 @@ extern char log_text[];
 
 #define IPCC_AT         0x00408000u
 #define SMEM_BYTES      0x200000u
+static uint32_t ipcc_at = IPCC_AT;              /* (irq_ipcc=1 is the SM8850's: 0x01106000) */
 
 /* IPCC: the doorbells recorded, the one at the front named until it is cleared */
 static uint32_t pending[16];
@@ -44,7 +45,7 @@ hakios_test_rd(vm_offset_t address)
 		memcpy(&value, (const void *)address, 4);
 		return value;
 	}
-	if (address == IPCC_AT + 0x10) {                                /* (IPCC_RECEIVED) */
+	if (address == ipcc_at + 0x10) {                                /* (IPCC_RECEIVED) */
 		return pending_count ? pending[0] : 0xffffffffu;
 	}
 	return 0;
@@ -57,7 +58,7 @@ hakios_test_wr(vm_offset_t address, uint32_t value)
 		memcpy((void *)address, &value, 4);
 		return;
 	}
-	if (address == IPCC_AT + 0x1c) {                                /* (IPCC_CLEAR): that one heard, the next named */
+	if (address == ipcc_at + 0x1c) {                                /* (IPCC_CLEAR): that one heard, the next named */
 		for (unsigned i = 0; i < pending_count; i++) {
 			if (pending[i] == value) {
 				memmove(&pending[i], &pending[i + 1], (pending_count - i - 1) * sizeof(pending[0]));
@@ -180,6 +181,8 @@ host_strnstr(const char *s, const char *find, size_t slen)
 
 #define KERNEL 1
 #define HAKIOS_MMIO_TEST 1
+#include "board/irq_wait.c"
+#include "board/ipcc_irq.c"
 #include "board/nas.c"
 #define get mpss_get
 #include "board/mpss.c"
@@ -432,6 +435,133 @@ qrtr_hello_again(void)
 	}
 	CHECK(answered == 2, "both hellos answered: %u", answered);
 	CHECK(qrtr_hellos == 2, "two hellos heard: %u", qrtr_hellos);
+	link_stop();
+	CHECK(!link_runs, "the link's thread ended");
+}
+
+/* ---- irq_ipcc=1: the modem's rings as an interrupt ---- */
+
+static void (*ipcc_handler)(void *context, uint32_t intid);
+static bool rings_lost;
+
+kern_return_t
+gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context __unused)
+{
+	CHECK(intid == 278 && !edge, "%u", intid);
+	ipcc_handler = handler;
+	return KERN_SUCCESS;
+}
+void gic_v3_spi_mask(uint32_t intid __unused) { ipcc_handler = NULL; }
+void gic_v3_spi_route_boot(uint32_t intid __unused) { }
+
+static void
+modem_rings(void)
+{
+	if (ipcc_handler != NULL && !rings_lost) {
+		pending[pending_count++] = IPCC_MPSS << 16 | IPCC_GLINK;
+		ipcc_handler(NULL, 278);
+		CHECK(pending_count == 0, "heard and cleared");
+	}
+}
+
+/* the modem's hello answered `times' times over, the channel closed and opened between; how long the slowest answer took, in ms */
+static uint32_t
+hellos_answered(unsigned times)
+{
+	uint32_t intent[2] = { 0x800, 9 }, slowest = 0;
+	unsigned counts[16] = { 0 };
+
+	for (uint16_t session = 0; session < times; session++) {
+		uint16_t theirs = (uint16_t)(5 + session);
+		uint64_t began;
+
+		channel_opened(theirs);
+		modem_says(GLINK_INTENT, theirs, 1, intent, sizeof(intent));
+		modem_rings();
+		usleep(20000);                  /* (asleep again) */
+		began = mach_absolute_time();
+		modem_hello(theirs);
+		modem_rings();
+		for (counts[GLINK_DATA] = 0; counts[GLINK_DATA] == 0 && irq_ms_since(began) < 5000;) {
+			usleep(1000);
+			modem_reads(counts);
+		}
+		CHECK(counts[GLINK_DATA] == 1, "session %u: answered: %u data", session, counts[GLINK_DATA]);
+		slowest = MAX(slowest, irq_ms_since(began));
+		modem_says(GLINK_CLOSE, theirs, 0, NULL, 0);
+		modem_rings();
+		WAIT_FOR(!glink.channel[CHANNEL_QRTR].open, 5000);
+		modem_reads(counts);
+		modem_says(GLINK_CLOSE_ACK, (uint16_t)glink.channel[CHANNEL_QRTR].ours, 0, NULL, 0);
+	}
+	return slowest;
+}
+
+static void
+link_by_interrupt(const char *arguments)
+{
+	thread_t thread;
+
+	phone();
+	boot_args = arguments;
+	ipcc.phys = ipcc.base = ipcc_at = 0x01106000;
+	shared_memory();
+	glink_queues();
+	link_taken_up();
+	CHECK(hakios_ipcc_listen(&link_ring), "listened for");
+	link_wanted = link_runs = true;
+	CHECK(kernel_thread_start(link_thread, NULL, &thread) == KERN_SUCCESS, "the link's thread");
+}
+
+/* the link's thread woken by the rings alone: everything is answered long before the slow look, and between it sleeps */
+static void
+irq_link(void)
+{
+	uint32_t slowest, wakes, bells;
+
+	link_by_interrupt("irq_ipcc=1 irq_slow_ms=1000");
+	slowest = hellos_answered(3);
+	CHECK(slowest < 500, "by the ring, not by the slow look: %u ms", slowest);
+	CHECK(link_ring.irq.n.by_poll == 0, "no short looks: %u", link_ring.irq.n.by_poll);
+	usleep(20000);
+	wakes = link_ring.irq.turn;
+	usleep(200000);
+	CHECK(link_ring.irq.turn == wakes && link_ring.irq.n.by_slow <= 1, "asleep on a still link: %u", link_ring.irq.n.by_slow);
+	bells = doorbell.glink;
+	CHECK(bells == link_ring.rung[IPCC_GLINK] && bells >= 6, "the link's count of the doorbells goes on: %u", bells);
+	link_stop();
+	CHECK(!link_runs, "the link's thread ended");
+}
+
+/* what found no room in our queue goes out once there is some, though the modem rings for nothing */
+static void
+irq_link_no_room(void)
+{
+	unsigned counts[16] = { 0 };
+
+	link_by_interrupt("irq_ipcc=1 irq_slow_ms=1000");
+	usleep(20000);
+	lck_mtx_lock(&glink_lock);
+	while (glink.pending_count == 0) {
+		glink_say(15, 1, 0, NULL, 0);
+	}
+	lck_mtx_unlock(&glink_lock);
+	modem_reads(counts);
+	WAIT_FOR(glink.pending_count == 0, 400);
+	CHECK(glink.pending_count == 0, "sent as soon as there was room");
+	link_stop();
+}
+
+/* the interrupt is dead: all is answered all the same, and after three slow looks the thread looks as it did before */
+static void
+irq_link_dead(void)
+{
+	link_by_interrupt("irq_ipcc=1 irq_slow_ms=30");
+	rings_lost = true;
+	(void)hellos_answered(3);
+	CHECK(!hakios_irq_live(&link_ring.irq) && link_ring.irq.n.misses >= 3, "fell back: %u missed", link_ring.irq.n.misses);
+	CHECK(hellos_answered(1) < 500, "and answers as before");
+	CHECK(link_ring.irq.n.by_poll != 0, "by looking");
 	link_stop();
 	CHECK(!link_runs, "the link's thread ended");
 }
@@ -937,6 +1067,9 @@ static const struct {
 	void (*run)(void);
 } scenarios[] = {
 	{ "crash_stays", crash_stays },
+	{ "irq_link", irq_link },
+	{ "irq_link_no_room", irq_link_no_room },
+	{ "irq_link_dead", irq_link_dead },
 	{ "crash_refused", crash_refused },
 	{ "crash_restarted", crash_restarted },
 	{ "crash_again_and_again", crash_again_and_again },

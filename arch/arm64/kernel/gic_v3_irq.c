@@ -84,6 +84,7 @@
 #define GIC_PRIORITY_DEFAULT    0xa0
 
 static vm_offset_t gicd_base, gicr_base;
+static uint64_t gic_boot_affinity;      /* the boot processor's, as GICD_IROUTER has it */
 #define GICD_TYPER              0x0004  /* [4:0] ITLinesNumber: SPIs up to 32 * (N + 1) - 1 */
 #define GICD_TYPER_ESPI         (1u << 8)   /* extended SPIs, up to 32 * (ESPI_range [31:27] + 1) + 4095 */
 static uint32_t gic_intid_most = 1019;  /* the last INTID the distributor has, from GICD_TYPER */
@@ -124,6 +125,7 @@ kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void 
 void gic_v3_spi_mask(uint32_t intid);
 void gic_v3_spi_unmask(uint32_t intid);
 void gic_v3_spi_detach(uint32_t intid);
+void gic_v3_spi_route_boot(uint32_t intid);
 uint64_t gic_v3_spi_count(uint32_t intid);
 void gic_v3_irq_cpu_shutdown(void);
 void gic_v3_irq_signal(uint32_t phys_id);
@@ -292,6 +294,22 @@ gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint
 	gic_distributor_settle();
 	gic_v3_spi_unmask(intid);
 	return KERN_SUCCESS;
+}
+
+/*
+ * An attached SPI routed to the boot processor, whichever one its driver's thread happened to run on: the boot processor is one
+ * of the small ones and is never switched off while the system runs, so an interrupt that comes often does not wake a big one.
+ */
+void
+gic_v3_spi_route_boot(uint32_t intid)
+{
+	if (gicd_base == 0 || intid < GIC_INTID_SPI_MIN || intid >= GIC_INTID_SPURIOUS_MIN || intid > gic_intid_most) {
+		return;
+	}
+	gic_v3_spi_mask(intid);
+	*(volatile uint64_t *)(gicd_base + GICD_IROUTER(intid)) = gic_boot_affinity;
+	gic_distributor_settle();
+	gic_v3_spi_unmask(intid);
 }
 
 /* ... and gives it back: disabled, nothing pending, and no handler of it running when this returns. */
@@ -493,6 +511,7 @@ gic_v3_irq_cpu_init(void)
 			    "redistributors 0x%llx size 0x%llx", reg[0], reg[1], reg[2], reg[3]);
 		}
 		simple_lock_init(&gic_spi_lock, 0);
+		gic_boot_affinity = __builtin_arm_rsr64("MPIDR_EL1") & 0xff00ffffffull;
 		gicd_base = ml_io_map(gicd_phys, reg[1]);
 		gicr_base = ml_io_map(gicr_phys, reg[3]);
 		gicr_size = reg[3];

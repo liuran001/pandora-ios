@@ -103,12 +103,14 @@ diff --git a/bsd/conf/Makefile.arm64 b/bsd/conf/Makefile.arm64
 diff --git a/bsd/conf/files b/bsd/conf/files
 --- a/bsd/conf/files
 +++ b/bsd/conf/files
-@@ -108,6 +108,106 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
+@@ -108,6 +108,108 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
  bsd/dev/unix_startup.c			standard
  
  bsd/dev/monotonic.c         optional config_cpu_counters
 +bsd/dev/board/soc.c	standard
 +bsd/dev/board/shutdown_guard.c	standard
++bsd/dev/board/irq_wait.c	standard
++bsd/dev/board/ipcc_irq.c	standard
 +bsd/dev/board/input.c	standard
 +bsd/dev/board/hid.c	standard
 +bsd/dev/board/drivers.c	standard

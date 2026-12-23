@@ -341,10 +341,37 @@ distributor_too_small(void)
 	CHECK(gicd_base == 0, "nothing mapped");
 }
 
+/* a shared interrupt attached from core 1 and routed to the boot processor, core 0: enabled there again, and still its driver's */
+static unsigned spi_taken;
+static void spi_handler(void *context, uint32_t intid) { (void)context; spi_taken += intid == 278; }
+
+static void
+routed_to_the_boot_processor(void)
+{
+	controller(0x1f);
+	mpidr = 0x81000000;                     /* (core 0, and MPIDR's bit 31 as the processors have it) */
+	this_cpu = 0;
+	CHECK(init(), "bring-up panicked: %s", panic_text);
+	mpidr = 0x81000100;
+	CHECK(gic_v3_spi_attach(278, false, spi_handler, NULL) == 0, "attached");
+	CHECK(gicd_mem[GICD_IROUTER(278) / 8] == 0x100, "to the core it was attached on: %#llx",
+	    (unsigned long long)gicd_mem[GICD_IROUTER(278) / 8]);
+	set32(gicd_mem, GICD_ISENABLER(278 / 32), 0);
+	gic_v3_spi_route_boot(278);
+	CHECK(gicd_mem[GICD_IROUTER(278) / 8] == 0, "to the boot processor: %#llx", (unsigned long long)gicd_mem[GICD_IROUTER(278) / 8]);
+	CHECK(reg32(gicd_mem, GICD_ISENABLER(278 / 32)) == 1u << 278 % 32, "enabled again");
+	gic_v3_spi_route_boot(5);
+	gic_v3_spi_route_boot(1023);            /* (no shared interrupts: nothing is written) */
+	iar_queue[iar_count++] = 278;
+	take_interrupts();
+	CHECK(spi_taken == 1 && gic_unhandled_count == 0, "and handled: %u", spi_taken);
+}
+
 int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
+		{ "routed_to_the_boot_processor", routed_to_the_boot_processor },
 		{ "espi_ended", espi_ended }, { "lpi_ended", lpi_ended }, { "special_not_ended", special_not_ended },
 		{ "restart_after_shutdown", restart_after_shutdown }, { "bad_stride_refused", bad_stride_refused },
 		{ "stride_past_the_end", stride_past_the_end }, { "distributor_too_small", distributor_too_small },

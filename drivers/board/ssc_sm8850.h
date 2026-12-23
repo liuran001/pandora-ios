@@ -96,6 +96,7 @@ static LCK_MTX_DECLARE(ssc_lock, &adsp_lock_group);
 static struct ssc_msg *ssc_first, *ssc_last;
 static volatile bool ssc_running;
 static uint32_t ssc_queued, ssc_dropped, ssc_level;
+static struct hakios_irq_source ssc_wake = { .name = "sensor hub (by the audio DSP's link)" };    /* irq_ipcc=1 */
 
 static void
 ssc_input(uint32_t port, const uint8_t *data, uint32_t length)
@@ -123,6 +124,13 @@ ssc_input(uint32_t port, const uint8_t *data, uint32_t length)
 	ssc_last = m;
 	ssc_queued++;
 	lck_mtx_unlock(&ssc_lock);
+	hakios_irq_kick(&ssc_wake);
+}
+
+static bool
+ssc_has_work(void)
+{
+	return ssc_first != NULL;
 }
 
 static struct ssc_msg *
@@ -1008,6 +1016,7 @@ hakios_ssc_idle_hold(bool on)
 	}
 	ssc_hold_wish = on;
 	ssc_hold_changed = true;                /* (ssc_pump() ends at once, and ssc_stream_test() does it) */
+	hakios_irq_kick(&ssc_wake);
 	return true;
 }
 
@@ -1031,7 +1040,11 @@ ssc_pump(uint32_t ms, volatile bool *done)
 		struct ssc_msg *m = ssc_pop();
 
 		if (m == NULL) {
-			sleep_ms(ssc_look_ms);
+			if (hakios_irq_live(&ssc_wake)) {       /* irq_ipcc=1: asleep until ssc_input() has put one there */
+				hakios_irq_wait(&ssc_wake, 0, ssc_has_work);
+			} else {
+				sleep_ms(ssc_look_ms);
+			}
 			continue;
 		}
 		ssc_handle(m);
@@ -1252,6 +1265,9 @@ ssc_thread(__unused void *parameter, __unused wait_result_t result)
 	if (ssc_node == 0) {
 		ssc_say("ssc: the DSP has told of no sensor service (QMI 400) in 30 s: nothing done\n");
 		goto again;
+	}
+	if (hakios_irq_live(&link_ring.irq)) {
+		hakios_irq_source_start(&ssc_wake);
 	}
 	ssc_say("ssc: ssc=%u: the sensor hub at node %u port %u\n", ssc_level, ssc_node, ssc_port);
 	bzero(&ssc_streams[95], sizeof(ssc_streams[95]));

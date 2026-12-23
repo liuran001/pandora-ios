@@ -114,6 +114,7 @@
 #include <sys/board/input.h>
 
 #include "board.h"
+#include "ipcc_irq.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
@@ -717,6 +718,11 @@ static struct {
 	uint64_t since;
 } doorbell;
 
+/* irq_ipcc=1 (ipcc_irq.h): IPCC's interrupt hears the rings and wakes the link's thread; without it this is never listened with */
+static struct hakios_ipcc_client link_ring = {
+	.irq = { .name = "audio DSP" }, .client = IPCC_LPASS, .signals = 1u << IPCC_GLINK | 1u << IPCC_SMP2P,
+};
+
 /*
  * The audio DSP's rings, counted and cleared. Another's ring (the Wi-Fi DSP's, the always-on
  * processor's) is left for whoever listens for it: IPCC names the same one until it is cleared,
@@ -725,6 +731,16 @@ static struct {
 static void
 doorbells(void)
 {
+	if (!leaving && hakios_ipcc_line_live()) {      /* irq_ipcc=1: the interrupt has heard and cleared them */
+		static uint32_t glink_was, smp2p_was;
+		uint32_t glink_now = link_ring.rung[IPCC_GLINK], smp2p_now = link_ring.rung[IPCC_SMP2P];
+
+		doorbell.glink += glink_now - glink_was;
+		doorbell.smp2p += smp2p_now - smp2p_was;
+		glink_was = glink_now;
+		smp2p_was = smp2p_now;
+		return;
+	}
 	for (unsigned i = 0; i < 8; i++) {
 		uint32_t who = rd(ipcc.base + IPCC_RECEIVED);
 
@@ -749,6 +765,15 @@ static uint32_t our_box;                /* where in the message memory our mailb
 static bool
 mailbox_wait(uint32_t offset, uint32_t value, uint32_t ms)
 {
+	if (!leaving && hakios_ipcc_line_live()) {      /* irq_ipcc=1: asleep until it rings, with a look every 2 ms */
+		const uint64_t end = now_us() + ms * 1000ull;
+
+		while (rd(aoss.base + offset) != value && hakios_ipcc_aop_wait(2)) {
+			if (now_us() >= end) {
+				return rd(aoss.base + offset) == value;
+			}
+		}
+	}
 	for (uint32_t i = 0; i < ms * 10; i++) {
 		if (rd(aoss.base + offset) == value) {
 			return true;
@@ -2134,6 +2159,7 @@ step_start(void)
 	for (unsigned i = 0; i < 8 && (rang = rd(ipcc.base + IPCC_RECEIVED)) != IPCC_NOBODY && rang >> 16 == IPCC_LPASS; i++) {
 		put(&ipcc, "heard", IPCC_CLEAR, rang);
 	}
+	(void)hakios_ipcc_listen(&link_ring);   /* irq_ipcc=1: the interrupt hears them, from here on */
 	put(&ipcc, "listened for", IPCC_ENABLE, IPCC_LPASS << 16 | IPCC_SMP2P);
 	put(&ipcc, "listened for", IPCC_ENABLE, IPCC_LPASS << 16 | IPCC_GLINK);
 	bzero(&doorbell, sizeof(doorbell));
@@ -2504,8 +2530,10 @@ glink_put(const void *first, uint32_t first_length, const void *second, uint32_t
 	settle();
 	wr(ipcc.base + IPCC_SEND, IPCC_LPASS << 16 | IPCC_GLINK);
 	glink.said++;
-	link_kick++;
-	thread_wakeup((event_t)&link_kick);
+	if (!hakios_irq_live(&link_ring.irq)) { /* (irq_ipcc=1: the answer rings, there is nothing to look for before) */
+		link_kick++;
+		thread_wakeup((event_t)&link_kick);
+	}
 	return true;
 }
 
@@ -3563,6 +3591,13 @@ battmgr_stop(void)
 
 static volatile bool link_wanted, link_runs;
 
+/* (irq_ipcc=1) is there anything in its queue that no ring has told of? */
+static bool
+link_has_work(void)
+{
+	return glink.up && !glink.broken && glink_waiting() != 0;
+}
+
 static void
 link_thread(__unused void *parameter, __unused wait_result_t result)
 {
@@ -3577,9 +3612,14 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 	dsp_words(&last);
 	(void)PE_parse_boot_argn("link_idle_us", &link_idle_us, sizeof(link_idle_us));
 	while (link_wanted) {
+		if (hakios_irq_live(&link_ring.irq)) {
+			/* irq_ipcc=1: asleep until it rings */
+			hakios_irq_wait(&link_ring.irq, 0, link_has_work);
+			idle = 0;
 		/* (12-07) every millisecond while busy, every link_idle_us when quiet, woken by a sender either way */
-		if (idle < LINK_IDLE_ROUNDS || link_idle_us <= 1000 || link_kick != kicked) {
+		} else if (idle < LINK_IDLE_ROUNDS || link_idle_us <= 1000 || link_kick != kicked) {
 			sleep_us(1000);
+			hakios_irq_looked(&link_ring.irq);
 		} else {
 			assert_wait_timeout((event_t)&link_kick, THREAD_UNINT, link_idle_us, NSEC_PER_USEC);
 			if (link_kick == kicked) {
@@ -3587,6 +3627,7 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 			} else {
 				clear_wait(current_thread(), THREAD_AWAKENED);
 			}
+			hakios_irq_looked(&link_ring.irq);
 		}
 		idle++;
 		if (link_kick != kicked) {
@@ -3653,6 +3694,7 @@ link_stop(void)
 
 	if (link_runs) {
 		link_wanted = false;
+		hakios_irq_kick(&link_ring.irq);
 		for (unsigned ms = 0; ms < 2000 && link_runs; ms++) {
 			sleep_ms(1);
 		}
@@ -3749,6 +3791,9 @@ step_link(void)
 	doorbell.since = began = now_us();
 	glink_say(GLINK_VERSION, GLINK_VERSION_1, glink.features, NULL, 0);
 	lck_mtx_unlock(&glink_lock);
+	/* irq_ipcc=1: its rings wake the thread; else, and when that cannot be, it looks as always */
+	(void)hakios_ipcc_listen(&link_ring);
+	hakios_irq_kick(&link_ring.irq);        /* (what came before the thread was there) */
 	link_wanted = link_runs = true;
 	if (kernel_thread_start(link_thread, NULL, &thread) != KERN_SUCCESS) {
 		link_wanted = link_runs = false;
