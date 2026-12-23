@@ -796,7 +796,7 @@ do_scan(int s, int ms)
  * scan too.
  */
 #define ENROLL_ANGLES   8
-#define MIN_TURN        0.12
+#define MIN_TURN        0.08
 #define ANGLE_WAIT      1500
 
 static void
@@ -819,7 +819,9 @@ do_enroll(int s, BOOL append, BOOL faces)
 	double yaws[ENROLL_ANGLES], pitches[ENROLL_ANGLES];
 	double cx0 = -1, cy0 = -1, last_print = 0;
 	BOOL said_noprint = NO;
+	int faces_seen = 0;
 	uint64_t t0 = mach_absolute_time();
+	say("enroll: start (append %d, faces %d)", append, faces);
 	while (got.count < ENROLL_ANGLES && ms_since(t0) < 45000 && !client_gone(s)) {
 		if (!camera_frame(&c, grey)) {
 			break;
@@ -828,6 +830,9 @@ do_enroll(int s, BOOL append, BOOL faces)
 			CVPixelBufferRef pb = upright_buffer(grey);
 			VNFaceObservation *face = pb ? find_face(pb) : nil;
 			face_seen(face != nil);
+			if (face) {
+				faces_seen++;
+			}
 			BOOL have_pose = face.yaw != nil;
 			double yaw = face.yaw ? face.yaw.doubleValue : 0, pitch = face.pitch ? face.pitch.doubleValue : 0;
 			double roll = face.roll ? face.roll.doubleValue : 0, width = face ? face.boundingBox.size.width : 0;
@@ -843,7 +848,7 @@ do_enroll(int s, BOOL append, BOOL faces)
 			if (faces) {
 				reply(s, "FACE %d %.3f %.3f %.3f %.3f", face != nil, yaw, pitch, roll, width);
 			}
-			if (face && width >= 0.2) {
+			if (face && width >= 0.15) {
 				remember_exposure(&c);
 				BOOL new_angle = YES;
 				for (NSUInteger i = 0; i < got.count; i++) {
@@ -851,7 +856,7 @@ do_enroll(int s, BOOL append, BOOL faces)
 						new_angle = NO;
 					}
 				}
-				if (!new_angle && !have_pose && ms_since(t0) - last_print >= ANGLE_WAIT) {
+				if (!new_angle && ms_since(t0) - last_print >= ANGLE_WAIT) {
 					new_angle = YES;
 				}
 				NSError *e = nil;
@@ -877,7 +882,8 @@ do_enroll(int s, BOOL append, BOOL faces)
 	}
 	camera_close(&c);
 	if (got.count < ENROLL_ANGLES) {
-		say("enroll: %lu of %d angles, not kept", (unsigned long)got.count, ENROLL_ANGLES);
+		say("enroll: %lu of %d angles (%d frames, %d faces), not kept", (unsigned long)got.count, ENROLL_ANGLES, c.frames,
+		    faces_seen);
 		reply(s, "ERROR %s", client_gone(s) ? "cancelled" : "not enough head angles");
 		return;
 	}

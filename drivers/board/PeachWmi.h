@@ -69,6 +69,8 @@ typedef struct {
      * operation (parameters + BSS color), the MCS maps met with ours, streams, its PPE thresholds (ath12k layout) */
     unsigned he, he_ops, he_rx_mcs, he_tx_mcs, he_nss, ppet_numss_m1, ppet_ru_mask, ppet_present;
     unsigned char he_mac[6], he_phy[11];
+    /* (HakiOS) VHT (Wi-Fi 5), on an 80 MHz channel: the AP's capabilities, its MCS maps met with ours, streams */
+    unsigned vht, vht_caps, vht_rx_mcs, vht_tx_mcs, vht_nss;
     uint32_t ppet[8];
 } PeachWmiAssociation;
 
@@ -105,6 +107,9 @@ typedef struct {
     unsigned rx_mgmt_5g, rx_mgmt_other_pdev, rx_mgmt_bad_status, rx_mgmt_no_chan, rx_mgmt_not_beacon;
     unsigned scan_stat_count;
     struct { uint16_t frequency; uint32_t rx_frames, clear; } scan_stats[PEACH_WMI_SCAN_CHANNELS];
+    /* (HakiOS) since the start, 2.4 GHz and 5 GHz apart: management frames told, not whole (a status), of a radio not ours, beacons
+     * and probe responses during a scan, those kept; and the pdev the last frame and the last vdev start answer came from */
+    unsigned heard[2][5], heard_pdev[2], vdev_pdev;
     unsigned scan_reg_generation;
     PeachWmiScanChannel channels[PEACH_WMI_SCAN_CHANNELS];
     PeachWmiBss bss[PEACH_WMI_BSS_ENTRIES];
@@ -141,6 +146,7 @@ typedef struct {
     unsigned vdev_ht; /* (HakiOS) set by the station before vdev start: the channel in HT20 mode */
     unsigned vdev_streams; /* (HakiOS 2026-12-06) set by the station before vdev start: 1 or 2 */
     unsigned vdev_he; /* (HakiOS 2026-12-06) set by the station before vdev start: the channel in HE20 mode */
+    unsigned vdev_center; /* (HakiOS) set by the station before vdev start: the centre (MHz) of an 80 MHz channel; 0: 20 MHz */
     /* (HakiOS 2026-12-06) the last peer stats answer: RSSI (dB over noise), TX/RX rate kb/s, answers so far */
     uint32_t peer_rssi, peer_tx_kbps, peer_rx_kbps, peer_stats, peer_stats_asked, peer_stats_raw;
     unsigned dual_lmac; /* the other MAC's, for its TX descriptors */
@@ -151,6 +157,10 @@ typedef struct {
 int peach_wmi_set_country(PeachWmi *, const char alpha2[2]);
 extern unsigned peach_wmi_chain_mask;
 extern unsigned peach_wmi_split_scan;
+/* (HakiOS) 1: join 5 GHz with 80 MHz when the AP has it and the country's rules allow it (boot-arg nw_pk_80, default 1) */
+extern unsigned peach_station_wide_enable;
+/* may this whole 80 MHz channel be used here? */
+int peach_wmi_wide_allowed(const PeachWmi *, unsigned center);
 int peach_wmi_init(PeachWmi *, PeachHtc *, const PeachWmiOps *);
 /* HTC service callback: validates/copies capabilities, never allocates/waits. */
 void peach_wmi_receive(PeachWmi *, const void *, size_t);

@@ -27,6 +27,7 @@
 #import <objc/runtime.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <mach-o/dyld.h>
 #include <notify.h>
 #include <stdarg.h>
 #include <string.h>
@@ -1605,6 +1606,48 @@ speaker_notes(void)
 	});
 }
 
+static bool calls_ids_unblock_done;
+static unsigned calls_ids_unblock_said;
+
+static void
+calls_ids_unblock_try(void)
+{
+	Class cls;
+	SEL sel;
+	Method method;
+	const char *types;
+
+	if (calls_ids_unblock_done) {
+		return;
+	}
+	cls = objc_getClass("IDSDaemonController");
+	if (cls == Nil) {
+		return;
+	}
+	sel = sel_registerName("blockUntilConnected");
+	method = class_getInstanceMethod(cls, sel);
+	types = method ? method_getTypeEncoding(method) : NULL;
+	if (method == NULL || types == NULL || types[0] != 'v') {
+		return;
+	}
+	calls_ids_unblock_done = true;
+	void (^nonblocking)(id) = ^void (__unused id self) {
+		if (calls_ids_unblock_said++ < 4) {
+			say("ids-unblock: skipped blocking -[IDSDaemonController blockUntilConnected]");
+		}
+	};
+	method_setImplementation(method, imp_implementationWithBlock(nonblocking));
+	say("ids-unblock: hooked -[IDSDaemonController blockUntilConnected] (%s)", types);
+}
+
+static void
+calls_image_added(__unused const struct mach_header *mh, __unused intptr_t slide)
+{
+	if (!calls_ids_unblock_done) {
+		calls_ids_unblock_try();
+	}
+}
+
 __attribute__((constructor)) static void
 calls_init(void)
 {
@@ -1619,6 +1662,8 @@ calls_init(void)
 	if (strcmp(getprogname(), "callservicesd") != 0) {
 		return;
 	}
+	calls_ids_unblock_try();
+	_dyld_register_func_for_add_image(calls_image_added);
 	queue = dispatch_queue_create("hakios.calls", DISPATCH_QUEUE_SERIAL);
 	class = objc_getClass("CXCallSourceManager");
 	m = class ? class_getInstanceMethod(class, sel_registerName("initWithDelegate:queue:")) : NULL;

@@ -174,23 +174,8 @@ host_strnstr(const char *s, const char *find, size_t slen)
 #define SYSCTL_STRING(parent, nbr, name, access, ptr, len, descr) extern int fake_unused_string_##name
 #define VM_WIMG_IO 2
 
-/* (what the settings' sysctls are made of: a number read or written, a string read, root asking) */
+/* (what the settings' sysctls are made of: the fake kernel's; root asks) */
 #define oid_name name
-static int
-sysctl_handle_int(struct sysctl_oid *oidp __unused, void *value, int arg2 __unused, struct sysctl_req *req)
-{
-	int error = SYSCTL_OUT(req, value, sizeof(int));
-
-	if (error == 0 && req->newptr != NULL) {
-		memcpy(value, req->newptr, sizeof(int));
-	}
-	return error;
-}
-static int
-sysctl_handle_string(struct sysctl_oid *oidp __unused, void *text, int size __unused, struct sysctl_req *req)
-{
-	return SYSCTL_OUT(req, text, strlen(text) + 1);
-}
 #define kauth_cred_issuser(cred) 1
 
 #define KERNEL 1

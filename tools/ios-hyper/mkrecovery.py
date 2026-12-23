@@ -14,7 +14,7 @@ Flashed with `fastboot flash recovery_a OUT.img` (Xiaomi's bootloader), it start
 recovery`; a normal start is HyperOS as before. The loader falls back to USB (as `fastboot boot` of BOOT.img) when the
 bundle is missing or damaged, or when Volume Down is held.
 """
-import argparse, gzip, struct, sys, zlib
+import argparse, gzip, os, struct, sys, zlib
 
 AUTOBOOT_OFFSET = 0x800000
 PAYLOAD_MAX = 0x04000000
@@ -91,7 +91,10 @@ def main():
 
     resident = open(a.resident, 'rb').read()
     run = xnup([('kernel', open(a.kernel, 'rb').read()), ('ramdisk', open(a.root, 'rb').read())], a.cmdline)
-    assert len(run) <= PAYLOAD_MAX, f'payload {len(run)} bytes > {PAYLOAD_MAX}'
+    if len(run) > PAYLOAD_MAX:
+        sys.exit(f'the kernel ({os.path.getsize(a.kernel)} bytes) and the root image ({os.path.getsize(a.root)}) are {len(run)} bytes '
+                 f'together, more than the {PAYLOAD_MAX} the loader takes: make the root image smaller (built with '
+                 f'BUNDLE_IPATOOL=1? ipatool is in the system image already)')
     res_off = ALIGN
     pay_off = res_off + len(pad(resident))
     label = (a.label or 'ios-hyper').encode()[:63]

@@ -866,7 +866,9 @@ static int pk_awdl_want;                /* awdl0 asks: 1 on, 0 off (pk_awdl_lock
 static bool pk_awdl_was_off;            /* it asked for off since the last beat, perhaps on again by now (pk_awdl_lock) */
 static uint8_t pk_awdl_asked_mac[6];    /* (pk_awdl_lock) */
 static unsigned pk_awdl_wanted;         /* boot-arg awdl */
-static unsigned pk_awdl_stage;          /* 0 nothing made, 1 access point made, 2 monitor made, 8 made and idle, 9 running, 99 failed */
+static unsigned pk_awdl_stage;          /* 0 nothing made, 1 access point made, 2 monitor made, 8 made and idle, 9 running,
+                                         * 98 refused beside Wi-Fi on 5 GHz, 99 failed */
+static uint64_t pk_awdl_refused_at;     /* when it was refused beside Wi-Fi on 5 GHz (us) */
 static unsigned pk_awdl_epoch;          /* firmware bring-ups since boot (wifi_restart_mission counts them) */
 static bool pk_awdl_crashed;            /* the last one was not asked for (leaving a network restarts the firmware too) */
 static unsigned pk_awdl_pass;           /* pk_awdl_epoch the vdevs were made in */
@@ -937,9 +939,23 @@ pk_awdl_tx(const uint8_t *frame, size_t length, int token, uint64_t for_us)
 	return r;
 }
 
+/*
+ * AirDrop's radio needs the second MAC. With Wi-Fi on 5 GHz the firmware goes back to one MAC and gives it Wi-Fi's: refused. Wi-Fi
+ * keeps 5 GHz and AirDrop waits for a join on 2.4 GHz (boot-arg nw_pk_5ghz=0: always there), where the two work together; with
+ * awdl_move=N Wi-Fi goes to 2.4 GHz for it after N seconds.
+ */
+static bool pk_5ghz_off;
 static void
 pk_awdl_fail(int error, const char *why)
 {
+	if (!wifi_wmi.error && wifi_wmi.vdev_frequency > 4900) {
+		pk_note("awdl: %s: error %d beside Wi-Fi on %u MHz (step %u, status %#x, pdev %u; Wi-Fi's pdev %u): off while Wi-Fi is there (awdl_move=%u)",
+		    why, error, wifi_wmi.vdev_frequency, wifi_wmi.pt_step, wifi_wmi.pt_status, wifi_wmi.pt_pdev, wifi_wmi.vdev_pdev,
+		    pk_arg("awdl_move", 0));
+		pk_awdl_stage = 98;
+		pk_awdl_refused_at = wifi_now(NULL);
+		return;
+	}
 	pk_note("awdl: %s: error %d (step %u, status %#x, pdev %u): AirDrop's radio is off until the next boot", why, error,
 	    wifi_wmi.pt_step, wifi_wmi.pt_status, wifi_wmi.pt_pdev);
 	pk_awdl_stage = 99;
@@ -1211,12 +1227,20 @@ wifi_awdl(void)
 		return 0;
 	}
 	switch (pk_awdl_stage) {
+	case 98:
+		if (pk_arg("awdl_move", 0) == 0 || t - pk_awdl_refused_at < pk_arg("awdl_move", 0) * 1000000ull) {
+			return 0;
+		}
+		pk_5ghz_off = true;
+		pk_awdl_stage = 0;
+		pk_note("awdl: Wi-Fi goes to 2.4 GHz, so that AirDrop's radio can start");
+		return wifi_wmi.error = PeachMhiTimeout;        /* (the firmware is started again, and iOS joins again) */
 	case 0:
 		memcpy(pk_awdl_mac, asked, 6);
 		pk_awdl_pass = pk_awdl_epoch;
 		err = peach_wmi_extra_start(&wifi_wmi, pk_awdl_mac, BOARD_AWDL_FREQ, PeachWmiAccessPoint, 1);
-		pk_note("awdl: silent access point, vdev 1 on %u MHz: error %d, TX streams %u, chains %#x", BOARD_AWDL_FREQ, err,
-		    wifi_wmi.pt_tx_streams, wifi_wmi.pt_chains);
+		pk_note("awdl: silent access point, vdev 1 on %u MHz: error %d, TX streams %u, chains %#x, pdev %u", BOARD_AWDL_FREQ, err,
+		    wifi_wmi.pt_tx_streams, wifi_wmi.pt_chains, wifi_wmi.pt_pdev);
 		if (err) {
 			pk_awdl_fail(err, "the access point");
 			return wifi_wmi.error;
@@ -1253,7 +1277,7 @@ wifi_awdl(void)
 		pk_note("awdl: monitor vdev 2 and its receive path: %d", err);
 		if (err) {
 			pk_awdl_fail(err, "the monitor");
-			return wifi_wmi.error ? wifi_wmi.error : (err == EXDEV ? 0 : (wifi_wmi.error = PeachMhiTimeout));
+			return wifi_wmi.error ? wifi_wmi.error : (err == EXDEV || pk_awdl_stage == 98 ? 0 : (wifi_wmi.error = PeachMhiTimeout));
 		}
 		pk_awdl_stage = 2;
 		pk_awdl_at = t;
@@ -2094,11 +2118,15 @@ wifi_start(void)
 static int wifi_restart_mission(PeachMhiDma calibration);
 
 #include "pk_hotspot.h"                          /* (Personal Hotspot, boot-arg hotspot) */
+static uint64_t pk_5ghz_since;          /* the last join on 5 GHz began (us); 0: none */
 
 static int
 pk_bss_score(const PeachWmiBss *b)
 {
-	return b->rssi + (b->frequency > 4900 && b->rssi >= -72 ? 15 : 0);
+	if (b->frequency > 4900 && pk_5ghz_off) {
+		return b->rssi - 100;           /* only when nothing else is there */
+	}
+	return b->rssi + (b->frequency > 4900 && b->rssi >= -75 ? 30 : 0);
 }
 
 static unsigned
@@ -2116,11 +2144,16 @@ wifi_select_bss(const PeachControlJoinData *j)
 		}
 		rejected = peach_station_candidate(b, j->security);
 		if (rejected) {
-			pk_note("candidate refused %d: %u MHz capability %#x DTIM %u IE bytes/cut %u/%u", rejected, b->frequency,
+			pk_note("band: candidate refused %d: %u MHz capability %#x DTIM %u IE bytes/cut %u/%u", rejected, b->frequency,
 			    b->capability, b->dtim_period, b->ie_bytes, b->ies_truncated);
 			continue;
 		}
-		/* (12-06) 5 GHz first while it is usable (-72 dBm or better): less crowded, room for faster rates */
+		pk_note("band: candidate at %u MHz, %d dBm", b->frequency, b->rssi);
+		/*
+		 * (12-06) 5 GHz first while it is usable: less crowded, room for faster rates. (12-23) from -75 dBm and for 30 dB,
+		 * not -72 and 15: a phone near its access point hears 2.4 GHz at -55 and 5 GHz at -67 to -71, and was left on
+		 * 2.4 GHz whenever 5 GHz was read a few dB low
+		 */
 		if (selected == PEACH_WMI_BSS_ENTRIES || pk_bss_score(b) > pk_bss_score(&wifi_wmi.bss[selected])) {
 			selected = i;
 		}
@@ -2219,6 +2252,22 @@ wifi_connection_request(void)
 	}
 	peach_net_status(&wifi_wmi, PeachNetAssociating, 0);
 	j = &wifi_request.join;
+	/* a join asked again within a minute of one on 5 GHz: that one failed, or was of no use. 2.4 GHz until the next start */
+	if (pk_5ghz_since != 0 && !pk_5ghz_off && wifi_now(NULL) - pk_5ghz_since < 60ull * 1000000) {
+		pk_5ghz_off = true;
+		pk_note("band: 5 GHz did not last a minute: 2.4 GHz from now on");
+	}
+	pk_note("band: frames told/bad/other radio/beacons/kept: 2.4 GHz %u/%u/%u/%u/%u (pdev %u), 5 GHz %u/%u/%u/%u/%u (pdev %u)",
+	    wifi_wmi.heard[0][0], wifi_wmi.heard[0][1], wifi_wmi.heard[0][2], wifi_wmi.heard[0][3], wifi_wmi.heard[0][4],
+	    wifi_wmi.heard_pdev[0], wifi_wmi.heard[1][0], wifi_wmi.heard[1][1], wifi_wmi.heard[1][2], wifi_wmi.heard[1][3],
+	    wifi_wmi.heard[1][4], wifi_wmi.heard_pdev[1]);
+	for (unsigned i = 0, said = 0; i < wifi_wmi.bss_count && said < 6; i++) {
+		if (wifi_wmi.bss[i].frequency > 4900) {
+			pk_note("band: heard on %u MHz, %d dBm, %u bytes%s", wifi_wmi.bss[i].frequency, wifi_wmi.bss[i].rssi,
+			    wifi_wmi.bss[i].ie_bytes, wifi_wmi.bss[i].ies_truncated ? " (cut)" : "");
+			said++;
+		}
+	}
 	selected = wifi_select_bss(j);
 	if (selected == PEACH_WMI_BSS_ENTRIES) {
 		wifi_step = "passive rescan for the network asked for";
@@ -2238,6 +2287,7 @@ wifi_connection_request(void)
 		const PeachWmiBss *b = &wifi_wmi.bss[selected];
 		volatile unsigned char *passphrase = wifi_request.passphrase;
 
+		pk_5ghz_since = b->frequency > 4900 ? wifi_now(NULL) : 0;
 		peach_net_selection(b, j->security);
 		pk_note("selected %02x:%02x:%02x:%02x:%02x:%02x at %u MHz, %d dBm", b->bssid[0], b->bssid[1], b->bssid[2],
 		    b->bssid[3], b->bssid[4], b->bssid[5], b->frequency, b->rssi);
@@ -2255,6 +2305,9 @@ wifi_connection_request(void)
 		if (!err) {
 			err = peach_station_associate(&wifi_station, selected, j->security);
 		}
+		pk_note("band: joined on pdev %u, %d; 80 MHz around %u (0: 20 MHz), VHT %u caps %#x, %u streams, HE %u", wifi_wmi.vdev_pdev,
+		    err, wifi_wmi.vdev_center, wifi_station.association.vht, wifi_station.association.vht_caps,
+		    wifi_station.association.vht_nss, wifi_station.association.he);
 		pk_note("association: %d (station phase %u, on-air status %u, HT %u: caps %#x, %u MCS, %u streams (vdev %u), "
 		    "density %u, A-MPDU %u; HE %u (vdev %u), %u streams)", err,
 		    wifi_station.phase, wifi_station.on_air_status, wifi_station.association.ht, wifi_station.association.ht_caps,
@@ -2427,6 +2480,8 @@ hakios_pk_start(void)
 	peach_station_ht_enable = pk_arg("nw_pk_ht", 1) != 0;
 	peach_station_nss = pk_arg("nw_pk_nss", 2) >= 2 ? 2 : 1;
 	peach_station_he_enable = pk_arg("nw_pk_he", 1) != 0;
+	peach_station_wide_enable = pk_arg("nw_pk_80", 1) != 0;
+	pk_5ghz_off = pk_arg("nw_pk_5ghz", 1) == 0;
 	peach_wmi_chain_mask = pk_arg("nw_pk_chains", 0);
 	peach_wmi_split_scan = pk_arg("nw_pk_split_scan", 1) != 0;
 	peach_station_ba_enable = pk_arg("nw_pk_ba", 1) != 0;
@@ -3071,7 +3126,7 @@ sta_power(bool on)
 static int
 sta_scan(const struct hakios_sta_scan *what)
 {
-	uint32_t min_s = pk_arg("nw_pk_scan_s", 30);
+	uint32_t min_s = pk_arg("nw_pk_scan_s", 10);
 	PeachNetRequest r;
 	int err;
 

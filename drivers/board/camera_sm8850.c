@@ -68,6 +68,7 @@ extern bool hakios_touch_smmu_share(uint64_t iova, uint64_t l3, uint32_t *bank);
 extern lck_mtx_t hakios_rsc_lock;            /* RPMh's sequencer, shared with the DSPs' drivers */
 extern lck_mtx_t hakios_mm_lock;             /* (board/soc.c) */
 extern struct hakios_mm_votes hakios_mm_votes;
+extern int proc_selfpid(void);
 
 #define TLMM_PHYS               0x0f100000UL
 #define TLMM_SIZE               0x100000UL
@@ -2486,8 +2487,33 @@ static lck_mtx_t *cam_mtx;
 static int cam_dev_major = -1;
 static volatile bool cam_want, cam_fault;
 static uint32_t buf_state[NBUF];
+static uint32_t buf_readers[NBUF];
 static int ready_idx = -1;
-static uint64_t ready_seq, reader_seq;
+static uint64_t ready_seq;
+#define CAM_READER_SLOTS 4
+static struct { int pid; uint64_t seq; } cam_readers[CAM_READER_SLOTS];
+
+static uint64_t *
+cam_reader_seq(int pid)
+{
+	int free_i = -1, oldest_i = 0;
+
+	for (int k = 0; k < CAM_READER_SLOTS; k++) {
+		if (cam_readers[k].pid == pid) {
+			return &cam_readers[k].seq;
+		}
+		if (cam_readers[k].pid == 0 && free_i < 0) {
+			free_i = k;
+		}
+		if (cam_readers[k].seq < cam_readers[oldest_i].seq) {
+			oldest_i = k;
+		}
+	}
+	int slot = free_i >= 0 ? free_i : oldest_i;
+	cam_readers[slot].pid = pid;
+	cam_readers[slot].seq = 0;
+	return &cam_readers[slot].seq;
+}
 static struct hakios_camera_frame buf_meta[NBUF];
 static volatile int cam_link_want = -1; /* SENSOR's camera (links[] index; -1: none asked for yet) */
 static bool cam_node_made;
@@ -2602,6 +2628,7 @@ cam_dev_close(__unused dev_t dev, __unused int flags, __unused int type, __unuse
 	lck_mtx_lock(cam_mtx);
 	cam_want = false;
 	cam_user_ae = false;
+	bzero(cam_readers, sizeof(cam_readers));
 	wakeup(&cam_want);
 	wakeup(&ready_seq);
 	lck_mtx_unlock(cam_mtx);
@@ -2615,19 +2642,23 @@ cam_dev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 	bool header_only = (size_t)uio_resid(uio) <= sizeof(struct hakios_camera_frame);
 	struct hakios_camera_frame head;
 	struct timespec ts = { 1, 0 };
-	int i, error = 0;
+	int i, error = 0, pid = proc_selfpid();
+	uint64_t *rseq;
 
 	lck_mtx_lock(cam_mtx);
-	while (!cam_fault && (ready_idx < 0 || (!header_only && ready_seq == reader_seq))) {
+	rseq = cam_reader_seq(pid);
+	while (!cam_fault && (ready_idx < 0 || (!header_only && ready_seq == *rseq))) {
 		if (msleep(&ready_seq, cam_mtx, PCATCH, "hakcam", &ts) != 0) {
 			break;
 		}
+		rseq = cam_reader_seq(pid);
 	}
 	if (cam_fault) {
 		lck_mtx_unlock(cam_mtx);
 		return EIO;
 	}
-	if (ready_idx < 0 || (!header_only && ready_seq == reader_seq)) {
+	rseq = cam_reader_seq(pid);
+	if (ready_idx < 0 || (!header_only && ready_seq == *rseq)) {
 		lck_mtx_unlock(cam_mtx);
 		return EAGAIN;
 	}
@@ -2635,8 +2666,9 @@ cam_dev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 	head = buf_meta[i];
 	head.focus = lens_at != HAKIOS_CAMERA_NO_FOCUS ? cam_focus : HAKIOS_CAMERA_NO_FOCUS;   /* no motor: no search */
 	if (!header_only) {
+		buf_readers[i]++;
 		buf_state[i] = B_HELD;
-		reader_seq = ready_seq;
+		*rseq = ready_seq;
 	}
 	lck_mtx_unlock(cam_mtx);
 	{
@@ -2654,7 +2686,12 @@ cam_dev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 	}
 	if (!header_only) {
 		lck_mtx_lock(cam_mtx);
-		buf_state[i] = ready_idx == i ? B_READY : B_FREE;
+		if (buf_readers[i] > 0) {
+			buf_readers[i]--;
+		}
+		if (buf_readers[i] == 0) {
+			buf_state[i] = ready_idx == i ? B_READY : B_FREE;
+		}
 		lck_mtx_unlock(cam_mtx);
 	}
 	return error;
@@ -2928,6 +2965,7 @@ sensor_stream(const struct sensor *s)
 	}
 	for (int i = 0; i < NBUF; i++) {
 		buf_state[i] = B_FREE;
+		buf_readers[i] = 0;
 	}
 	buf_state[0] = buf_state[1] = B_HW;     /* buffer 0 was queued when the path was armed */
 	ready_idx = -1;
@@ -3022,7 +3060,10 @@ sensor_stream(const struct sensor *s)
 					}
 				}
 				if (next < 0) {
-					next = done;            /* (cannot happen with 4: one in the hardware, ready, held, free) */
+					next = done;            /* (all other slots held: reclaim done and hide it from new readers) */
+					if (ready_idx == done) {
+						ready_idx = -1;
+					}
 				}
 				buf_state[next] = B_HW;
 				if (cam_mtx != NULL) {

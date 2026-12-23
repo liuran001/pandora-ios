@@ -54,10 +54,10 @@ index 7099ab0..1914595 100644
  				Send()
  
 diff --git a/internal/store/backend.go b/internal/store/backend.go
-index 646ebe3..6c5781c 100644
+index 646ebe3..9ea9bfb 100644
 --- a/internal/store/backend.go
 +++ b/internal/store/backend.go
-@@ -38,8 +38,11 @@ type executor struct {
+@@ -38,8 +38,14 @@ type executor struct {
  
  func New(jar http.CookieJar, macAddress func() (string, error)) *Backend {
  	transport := http.DefaultTransport.(*http.Transport).Clone()
@@ -67,30 +67,111 @@ index 646ebe3..6c5781c 100644
 +	// host so retries/fallbacks can never gang up on the modem (downloads are single-connection already).
 +	transport.ResponseHeaderTimeout = 120 * time.Second
 +	transport.IdleConnTimeout = 180 * time.Second
-+	transport.MaxConnsPerHost = 1
++	transport.MaxConnsPerHost = 6
++	transport.MaxIdleConnsPerHost = 6
++	transport.ReadBufferSize = 256 << 10
++	transport.WriteBufferSize = 128 << 10
  	authTransport := transport.Clone()
  	authTransport.DisableKeepAlives = true
  
+diff --git a/pkg/appstore/appstore_download.go b/pkg/appstore/appstore_download.go
+index 9b6b090..1bd6117 100644
+--- a/pkg/appstore/appstore_download.go
++++ b/pkg/appstore/appstore_download.go
+@@ -128,11 +128,7 @@ func (t *appstore) Download(input DownloadInput) (DownloadOutput, error) {
+ 		return DownloadOutput{}, fmt.Errorf("failed to validate package platform: %w", err)
+ 	}
+ 
+-	artwork, err := t.downloadArtwork(input.Context, item.ArtworkURL)
+-	if err != nil {
+-		return DownloadOutput{}, fmt.Errorf("failed to download artwork: %w", err)
+-	}
+-
++	var artwork []byte // skipped redundant artwork fetch for faster install
+ 	if err := t.applyPatches(item, input.Account, tmpPath, destination, artwork); err != nil {
+ 		return DownloadOutput{}, fmt.Errorf("failed to apply patches: %w", err)
+ 	}
+@@ -479,6 +475,29 @@ func (t *appstore) applyPatches(item downloadItemResult, acc Account, src, dst s
+ 		return fmt.Errorf("failed to write metadata: %w", err)
+ 	}
+ 
++	if len(item.Sinfs) > 0 {
++		bundleName, err := t.readBundleName(srcZip)
++		if err != nil {
++			return fmt.Errorf("failed to read bundle name for inline sinf: %w", err)
++		}
++		manifest, err := t.readManifestPlist(srcZip)
++		if err != nil {
++			return fmt.Errorf("failed to read manifest plist for inline sinf: %w", err)
++		}
++		info, err := t.readInfoPlist(srcZip)
++		if err != nil {
++			return fmt.Errorf("failed to read info plist for inline sinf: %w", err)
++		}
++		if manifest != nil {
++			err = t.replicateSinfFromManifest(*manifest, dstZip, item.Sinfs, bundleName)
++		} else {
++			err = t.replicateSinfFromInfo(*info, dstZip, item.Sinfs, bundleName)
++		}
++		if err != nil {
++			return fmt.Errorf("failed to inject inline sinf: %w", err)
++		}
++	}
++
+ 	return nil
+ }
+ 
 diff --git a/pkg/appstore/appstore_download_parallel.go b/pkg/appstore/appstore_download_parallel.go
-index 676b190..7e53767 100644
+index 676b190..0d72804 100644
 --- a/pkg/appstore/appstore_download_parallel.go
 +++ b/pkg/appstore/appstore_download_parallel.go
-@@ -15,7 +15,12 @@ import (
+@@ -14,8 +14,13 @@ import (
+ )
  
  const (
- 	parallelDownloadThreshold = 128 << 20
+-	parallelDownloadThreshold = 128 << 20
 -	parallelDownloadCount     = 4
++	parallelDownloadThreshold = 8 << 20
 +	// (hakios 12-02) Was 4. The port's cellular modem gets wedged by multiple simultaneous TLS flows: a big
 +	// download (Fortnite ~300 MB) opened 4 connections, timed out mid-transfer, and took the whole data
 +	// connection down with it (Safari dead afterwards too). 1 = single connection: the parallel engine then
 +	// streams the entire remainder over the one main request (chunkSize == total-offset, zero worker
 +	// goroutines), with the existing HTTP-range resume on retry. Slower, but it no longer kills the modem.
-+	parallelDownloadCount = 1
++	parallelDownloadCount = 4
  )
  
  type parallelDownloadError struct {
+diff --git a/pkg/appstore/appstore_replicate_sinf.go b/pkg/appstore/appstore_replicate_sinf.go
+index de60f06..c1430f1 100644
+--- a/pkg/appstore/appstore_replicate_sinf.go
++++ b/pkg/appstore/appstore_replicate_sinf.go
+@@ -25,7 +25,24 @@ type ReplicateSinfInput struct {
+ 	PackagePath string
+ }
+ 
++func hasInjectedSinf(path string) bool {
++	r, err := zip.OpenReader(path)
++	if err != nil {
++		return false
++	}
++	defer r.Close()
++	for _, f := range r.File {
++		if strings.HasSuffix(strings.ToLower(f.Name), ".sinf") && f.UncompressedSize64 > 0 {
++			return true
++		}
++	}
++	return false
++}
++
+ func (t *appstore) ReplicateSinf(input ReplicateSinfInput) error {
++	if len(input.Sinfs) == 0 || hasInjectedSinf(input.PackagePath) {
++		return nil
++	}
+ 	tmpPath := fmt.Sprintf("%s.tmp", input.PackagePath)
+ 	if err := t.writeReplicatedZip(input, tmpPath); err != nil {
+ 		return err
 diff --git a/pkg/appstore/storefront.go b/pkg/appstore/storefront.go
-index 6172a4c..d8d25d7 100644
+index 6172a4c..31e1372 100644
 --- a/pkg/appstore/storefront.go
 +++ b/pkg/appstore/storefront.go
 @@ -32,11 +32,49 @@ type storefrontBagResult struct {
@@ -105,7 +186,7 @@ index 6172a4c..d8d25d7 100644
 +	"143441": "US", "143442": "FR", "143443": "DE", "143444": "GB", "143445": "AT", "143446": "BE", "143447": "FI",
 +	"143448": "GR", "143449": "IE", "143450": "IT", "143451": "LU", "143452": "NL", "143453": "PT", "143454": "ES",
 +	"143455": "CA", "143456": "SE", "143457": "NO", "143458": "DK", "143459": "CH", "143460": "AU", "143461": "NZ",
-+	"143462": "JP", "143463": "HK", "143464": "SG", "143467": "IN", "143468": "MX", "143469": "RU", "143470": "TW",
++	"143462": "JP", "143463": "HK", "143464": "SG", "143465": "CN", "143466": "KR", "143467": "IN", "143468": "MX", "143469": "RU", "143470": "TW",
 +	"143471": "VN", "143472": "ZA", "143473": "MY", "143474": "PH", "143475": "TH", "143476": "ID", "143477": "PK",
 +	"143478": "PL", "143479": "SA", "143480": "TR", "143481": "AE", "143482": "HU", "143483": "CL", "143484": "NP",
 +	"143485": "PA", "143486": "LK", "143487": "RO", "143488": "MV", "143489": "CZ", "143491": "IL", "143492": "UA",

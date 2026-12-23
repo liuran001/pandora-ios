@@ -26,6 +26,7 @@ ext_file https://github.com/unicorn-engine/unicorn/archive/refs/tags/2.1.4.tar.g
 rm -rf "$W/unicorn-2.1.4" "$W/uc-build"
 tar -xzf "$EXT/unicorn-2.1.4.tar.gz" -C "$W"
 patch -s -d "$W/unicorn-2.1.4" -p1 < "$W/src/tools/patches/unicorn-ios.patch"
+patch -s -d "$W/unicorn-2.1.4" -p1 < "$EXT_DIR/unicorn-code-cache.patch"
 for cc in clang clang++; do
 	cat > "$W/$cc" <<EOF
 #!/bin/sh

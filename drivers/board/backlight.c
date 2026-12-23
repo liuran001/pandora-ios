@@ -410,11 +410,11 @@ dcs_dma_ready(void)
 	dma_packet_phys = low + (uint64_t)mb * 1024 * 1024 - PAGE_SIZE;
 	dma_packet = (volatile uint8_t *)ml_io_map_wcomb((vm_offset_t)dma_packet_phys, PAGE_SIZE);
 	if (dma_packet == NULL) {
-		say("backlight: dcs: the packet's page at %#llx could not be mapped: the FIFO way\n", dma_packet_phys);
+		say("backlight: dcs: the packet's page at %#llx could not be mapped: the FIFO way\n", (unsigned long long)dma_packet_phys);
 		return false;
 	}
 	wr(dsi + P_DSI_TRIG_CTRL, rd(dsi + P_DSI_TRIG_CTRL) | P_TRIG_BLOCK_IN_FRAME);
-	say("backlight: dcs: by command DMA from %#llx (as on 16.5), TRIG_CTRL %#x\n", dma_packet_phys, rd(dsi + P_DSI_TRIG_CTRL));
+	say("backlight: dcs: by command DMA from %#llx (as on 16.5), TRIG_CTRL %#x\n", (unsigned long long)dma_packet_phys, rd(dsi + P_DSI_TRIG_CTRL));
 	dma_way = 1;
 	return true;
 }
@@ -748,7 +748,7 @@ dpu_probe(void)
 				static const uint64_t look[] = { 0xfc800000ull, 0xfd3f0400ull, 0x80000000ull, 0x10000000ull };
 
 				say("dpu: smmu: bank %u: CBAR %#x, CBA2R %#x, SCTLR %#x, TCR %#x, TCR2 %#x, TTBR0 %#llx, MAIR0 %#x, FSR %#x\n", b,
-				    rd(smmu + 0x1000 + 4 * b), rd(smmu + 0x1800 + 4 * b), rd(cb + 0x0), tcr, rd(cb + 0x10), ttbr, rd(cb + 0x38),
+				    rd(smmu + 0x1000 + 4 * b), rd(smmu + 0x1800 + 4 * b), rd(cb + 0x0), tcr, rd(cb + 0x10), (unsigned long long)ttbr, rd(cb + 0x38),
 				    rd(cb + 0x58));
 				/* the walk, 4 KB granule, from level 1 (T0SZ 25..33: 39 to 31 bits of IOVA) */
 				for (unsigned k = 0; k < sizeof(look) / sizeof(look[0]) && (tcr & 0x3f) >= 25 && (tcr & 0x3f) <= 33 &&
@@ -766,7 +766,7 @@ dpu_probe(void)
 						}
 						table = entry & 0xfffffffff000ull;
 					}
-					say("dpu: smmu: IOVA %#llx: level %d entry %#llx (table at %#llx)\n", look[k], level, entry, table);
+					say("dpu: smmu: IOVA %#llx: level %d entry %#llx (table at %#llx)\n", (unsigned long long)look[k], level, (unsigned long long)entry, (unsigned long long)table);
 				}
 			}
 		}
@@ -1016,7 +1016,7 @@ dd_setup(void)
 	__asm__ volatile ("dsb sy" ::: "memory");
 	delay(40000);                           /* a few frames of the panel through the tables */
 	say("dd: bank %u on (SCTLR %#x was %#x), tables at %#llx; after 40 ms: FSR %#x FAR %#x%08x; INTF_1 frames go on: "
-	    "line %#x\n", dd.bank, rd(dd.cb + 0x0), sctlr, dd.table_pa[0], rd(dd.cb + 0x58), rd(dd.cb + 0x64), rd(dd.cb + 0x60),
+	    "line %#x\n", dd.bank, rd(dd.cb + 0x0), sctlr, (unsigned long long)dd.table_pa[0], rd(dd.cb + 0x58), rd(dd.cb + 0x64), rd(dd.cb + 0x60),
 	    rd(dd.mdp + 0x18e000 + 0xb0));
 	if ((rd(dd.cb + 0x0) & 1) == 0 || (rd(dd.cb + 0x58) & 0x1fe) != 0) {
 		wr(dd.cb + 0x0, sctlr);
@@ -1266,7 +1266,7 @@ dd_show(const void *pixels, uint32_t width, uint32_t height, uint32_t stride, bo
 	 */
 	if (dd_variant == ~0u) {
 		dd_variant = 7;         /* (2026-12-14: was 1) */
-		(void)PE_parse_boot_argn("dd_seam", &dd_variant, sizeof(dd_variant));
+		(void)PE_parse_boot_argn("dd_seam", (void *)&dd_variant, sizeof(dd_variant));
 		dd_variant = dd_variant > 9 || dd_variant == 2 || dd_variant == 3 ? 7 : dd_variant;     /* (2, 3: they hang it) */
 		say("dd: the middle: variant %u (dd_seam; dd_seam_keys=1: volume down steps)\n", dd_variant);
 	}
@@ -1380,7 +1380,7 @@ dd_show(const void *pixels, uint32_t width, uint32_t height, uint32_t stride, bo
 	dd.shown++;
 	if (!dd.showing || (dd.shown & 1023) == 1) {
 		say("dd: showing %ux%u (%u bytes a row) at IOVA %#llx; %u frames: %u taken, %u needed a start, %u not taken, %u slot "
-		    "changes; FSR %#x\n", width, height, stride, iova, dd.shown, dd.latched, dd.kicked, dd.unlatched, dd.remaps,
+		    "changes; FSR %#x\n", width, height, stride, (unsigned long long)iova, dd.shown, dd.latched, dd.kicked, dd.unlatched, dd.remaps,
 		    rd(dd.cb + 0x58));
 	}
 	dd.showing = true;

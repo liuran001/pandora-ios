@@ -43,6 +43,12 @@ main(void)
 	CHECK(apn_refused(3, 1042) && apn_refused(6, 27) && apn_refused(6, 33), "the APN's fault");
 	CHECK(!apn_refused(3, 2001) && !apn_refused(6, 38) && !apn_refused(0, 0) && !apn_refused(2, 33), "not the APN's fault");
 	CHECK(apn_same("3GNET", "3gnet") && !apn_same("3GNET", "3gnetx") && !apn_same("3gnetx", "3GNET"), "same");
+	/* whose customer it is, when the network is another's (upstream's issue #19) */
+	CHECK(strcmp(cn_operator_of_sim("898601", 460, 0) ?: "", "中国联通") == 0, "a China Unicom SIM on China Mobile's network");
+	CHECK(strcmp(cn_operator_of_sim("898615", 460, 0) ?: "", "中国广电") == 0, "a China Broadnet SIM on China Mobile's network");
+	CHECK(cn_operator_of_sim("898601", 460, 1) == NULL && cn_operator_of_sim("898611", 460, 12) == NULL, "at home: the network's own name");
+	CHECK(cn_operator_of_sim("898601", 454, 0) == NULL && cn_operator_of_sim("894101", 460, 0) == NULL, "abroad, or another country's SIM");
+	CHECK(cn_operator_of_sim("", 460, 0) == NULL && cn_operator_of_sim(NULL, 460, 0) == NULL && cn_operator_of_sim("8986", 460, 0) == NULL, "no ICCID, or cut short");
 	printf(failed ? "apn: FAILED\n" : "apn: ok\n");
 	return failed;
 }

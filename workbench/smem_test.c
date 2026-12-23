@@ -26,7 +26,7 @@ static unsigned partitions;
 static void
 empty(void)
 {
-	struct smem_table table = { .magic = "$TOC", .version = 1 };
+	struct smem_table table = { .magic = { '$', 'T', 'O', 'C' }, .version = 1 };
 
 	memset(bytes, 0, SIZE);
 	memset(bytes + SIZE, 0xee, 64);
@@ -39,7 +39,7 @@ static void
 partition(uint32_t offset, uint32_t size, uint16_t one, uint16_t other, uint32_t cacheline)
 {
 	struct smem_table_entry entry = { .offset = offset, .size = size, .host0 = one, .host1 = other, .cacheline = cacheline };
-	struct smem_partition header = { .magic = "$PRT", .host0 = one, .host1 = other, .size = size,
+	struct smem_partition header = { .magic = { '$', 'P', 'R', 'T' }, .host0 = one, .host1 = other, .size = size,
 		                         .free_uncached = sizeof(header), .free_cached = size };
 	struct smem_table table;
 

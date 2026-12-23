@@ -123,7 +123,7 @@ $DYN -fblocks -dynamiclib -install_name /hakios/lib/libhakios-appleaccount.dylib
 # (popsicle 2026-11-30) Preferences: drop the "Update Apple Account Settings" repair cell (a CFU from the
 # baked unverifiable iCloud account) from the Apple Account / iCloud settings pane.
 # components/apple-id/src/inject_accountpane.c; etc/inject.conf names it for Preferences.
-$DYN -dynamiclib -install_name /hakios/lib/libhakios-accountpane.dylib -framework CoreFoundation -lobjc -o "$O/libhakios-accountpane.dylib" "$RN/../components/apple-id/src/inject_accountpane.c"
+$DYN -fblocks -dynamiclib -install_name /hakios/lib/libhakios-accountpane.dylib -framework CoreFoundation -framework Foundation -framework UIKit -lobjc -o "$O/libhakios-accountpane.dylib" "$RN/../components/apple-id/src/inject_accountpane.c"
 # (12-01) the same cell is a FOLLOW-UP of followupd, in Settings' main list and its icon's badge: refused where it is posted,
 # filtered where it is read, cleared from followupd by SpringBoard (components/apple-id/src/followup.m)
 $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-followup.dylib -framework Foundation -lobjc -o "$O/libhakios-followup.dylib" "$RN/../components/apple-id/src/followup.m"

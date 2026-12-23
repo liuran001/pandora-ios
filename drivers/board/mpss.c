@@ -6621,6 +6621,9 @@ nas_changed(__unused void *context, const struct hakios_nas_state *state)
 			snprintf(cellular_operator, sizeof(cellular_operator), "%u %02u", state->mcc, state->mnc);
 		}
 	}
+	if (state->registered && cn_operator_of_sim(cellular_iccid, state->mcc, state->mnc) != NULL) {
+		snprintf(cellular_operator, sizeof(cellular_operator), "%s", cn_operator_of_sim(cellular_iccid, state->mcc, state->mnc));
+	}
 	cellular_bars = state->bars;
 	cellular_dbm = state->has_signal ? state->dbm : 0;
 	cellular_radio = state->has_signal ? state->radio_interface : 0;
@@ -6673,6 +6676,9 @@ nas_sim2_changed(__unused void *context, const struct hakios_nas_state *state)
 		snprintf(cellular2_operator, sizeof(cellular2_operator), "%s", state->plmn_name);
 	} else if (state->mcc != 0) {
 		snprintf(cellular2_operator, sizeof(cellular2_operator), "%u %02u", state->mcc, state->mnc);
+	}
+	if (state->registered && cn_operator_of_sim(cellular2_iccid, state->mcc, state->mnc) != NULL) {
+		snprintf(cellular2_operator, sizeof(cellular2_operator), "%s", cn_operator_of_sim(cellular2_iccid, state->mcc, state->mnc));
 	}
 	cellular2_bars = state->bars;
 	cellular2_dbm = state->has_signal ? state->dbm : 0;
@@ -7751,6 +7757,7 @@ uim_slot_status(const uint8_t *m, size_t length)
 	const uint8_t *v;
 	static unsigned without_eid;
 	static unsigned first_slot = ~0u;       /* where cellular_iccid was read */
+	const bool had = cellular_iccid[0] != 0, had2 = cellular2_iccid[0] != 0;
 
 	if ((v = qmi_tlv(m, length, 0x10, &size)) != NULL && size >= 1) {
 		unsigned at = 1;
@@ -7773,6 +7780,13 @@ uim_slot_status(const uint8_t *m, size_t length)
 				    slot + 1);
 			}
 			at += 10 + n;
+		}
+		/* (the operator's name again, now that the SIM's own is known) */
+		if (!had && cellular_iccid[0] != 0 && nas.state.registered) {
+			nas_changed(NULL, &nas.state);
+		}
+		if (!had2 && cellular2_iccid[0] != 0 && nas_sim2.state.registered) {
+			nas_sim2_changed(NULL, &nas_sim2.state);
 		}
 	}
 	if ((v = qmi_tlv(m, length, 0x12, &size)) != NULL && size >= 1) {

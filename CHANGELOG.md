@@ -103,6 +103,14 @@ What changed in HakiOS, for people who use it, build it or port it to a phone. C
 what a reader does with the project, not by commit: `git log` has the detail. There are no release
 tags yet, so the current work is one section.
 
+## 2026-12-23
+
+- Faster Wi-Fi: 5 GHz, with Wi-Fi 6 on 80 MHz
+- AirDrop does not work yet while Wi-Fi is on 5 GHz
+- App Store pages in the phone's language
+- No second row of signal bars with one SIM
+- The App Store's progress ring moves during the whole download
+
 ## Unreleased: one image for a phone, a phone's own repository, Bluetooth, the kernel's own UFS driver
 
 ### For whoever brings up a phone

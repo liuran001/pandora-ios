@@ -1826,6 +1826,11 @@ ramfs_readlink(struct vnop_readlink_args *ap)
 static int
 ramfs_ioctl(struct vnop_ioctl_args *ap)
 {
+	/* (2026-12-22) Support F_FULLFSYNC / F_BARRIERFSYNC natively on /private/var and /tmp
+	 * (ramfs uses nop_fsync) so Go tools (unfairplay, ipatool) do not fail with ENOTTY. */
+	if (ap->a_command == F_FULLFSYNC || ap->a_command == F_BARRIERFSYNC) {
+		return 0;
+	}
 	if (ap->a_command == RAMFS_APFSIOC_MARK_PURGEABLE) {
 		return 0;
 	}

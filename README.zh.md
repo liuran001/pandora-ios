@@ -61,7 +61,7 @@ echo "BOARD=pandora"                                 >> ios-hyper.conf   # pando
 | 背屏 | 手机背面的第二块屏幕（`pandora` 572 × 904，`popsicle` 596 × 976）：正在播放（音乐）、计时器、时钟、充电；控制中心中的按钮（轻点：开/关，长按：亮度）；背屏触控手势。可将主屏幕镜像到背屏用于游戏，默认关闭（`rear_mirror=2`） |
 | 低电量模式 | iOS 的开关（设置 > 电池）会降低处理器和 GPU 的速度，并让两个最快的核心休息 |
 | 图形 | Adreno 840 通过 Mesa 的 Turnip（Vulkan）驱动：iOS 的界面和 App 使用 Metal 绘制；OpenGL ES 的 App 和游戏通过 Mesa 的 zink 运行 |
-| Wi-Fi 与热点 | 手机的 WCN7880 通过 Linux 的 ath12k 驱动和 UniXNU 的 Peach 核心工作（支持 2.4/5 GHz 分频段扫描）；支持个人热点（`hotspot=1`） |
+| Wi-Fi 与热点 | 手机的 WCN7880 通过 Linux 的 ath12k 驱动和 UniXNU 的 Peach 核心工作（支持 2.4/5 GHz 分频段扫描，优先使用 5 GHz，Wi-Fi 6 80 MHz）；支持个人热点（`hotspot=1`） |
 | 蓝牙 | 配对；镜像；连接耳机和音箱播放音频；外接键盘与手柄 |
 | 通话 | VoLTE：呼入和呼出电话、接听、挂断、免提、通话录音 |
 | 蜂窝网络 | 移动数据（5G/LTE）、双卡支持、通过“信息”收发短信与彩信提示、“设置”中的“蜂窝网络”和“个人热点” |

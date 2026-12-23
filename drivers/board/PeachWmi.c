@@ -372,6 +372,12 @@ static int ap_event(PeachWmi *w, unsigned id, const unsigned char *p, unsigned l
     }
     return 0;
 }
+/*
+ * (HakiOS) The station's radio -- or, in the dual-MAC mode AirDrop needs, the chip's other one, which has 5 GHz alone: the firmware
+ * scans and may join 5 GHz there, and names that pdev in its events. They were thrown away.
+ */
+static int our_pdev(const PeachWmi *w, unsigned pdev)
+{ return pdev == w->radio.pdev || (peach_wmi_init_dual && w->dual_valid && pdev == w->dual_pdev); }
 static void management_event(PeachWmi *w, const unsigned char *p, size_t n)
 {
     unsigned len = u32(p) & 0xffff;
@@ -388,6 +394,10 @@ static void management_event(PeachWmi *w, const unsigned char *p, size_t n)
         report(w, "WMI RX mgmt frequency/bytes", frequency, bytes);
     }
     if (frequency >= 4900) w->rx_mgmt_5g++;
+    unsigned five = frequency > 4900;
+    w->heard[five][0]++; w->heard_pdev[five] = rx_pdev;
+    if (rx_status) w->heard[five][1]++;
+    else if (!our_pdev(w, rx_pdev)) w->heard[five][2]++;
     if (rx_status) { w->rx_mgmt_bad_status++; return; }
     if (bytes < 24) return;
     if (rx_pdev != w->radio.pdev) {
@@ -399,9 +409,26 @@ static void management_event(PeachWmi *w, const unsigned char *p, size_t n)
     }
     const unsigned char *frame = p + off + 4;
     unsigned fc = u16(frame);
+    if (w->vdev_started && !w->vdev_stop_sent) {
+        unsigned sub = fc & 0xfc;
+        if (sub != 0x80 && sub != 0x50 &&
+            (!memcmp(frame + 4, w->mac, 6) || !memcmp(frame + 10, w->vdev_bssid, 6) ||
+             !memcmp(frame + 16, w->vdev_bssid, 6))) {
+            static unsigned vdev_mgmt_logged;
+            if (vdev_mgmt_logged < 16) {
+                unsigned flags = (frequency == w->vdev_frequency ? 1u : 0u) |
+                    (!memcmp(frame + 4, w->mac, 6) ? 2u : 0u) |
+                    (!memcmp(frame + 10, w->vdev_bssid, 6) ? 4u : 0u) |
+                    (!memcmp(frame + 16, w->vdev_bssid, 6) ? 8u : 0u);
+                vdev_mgmt_logged++;
+                report(w, "WMI vdev RX mgmt fc/bytes", fc, bytes);
+                report(w, "WMI vdev RX mgmt freq/match", frequency, flags);
+            }
+        }
+    }
     if (fc & 0x030f) return;
     if (w->ap.running && frequency == w->ap.frequency && ap_wants(w, frame, fc, bytes)) return;
-    if (rx_pdev == w->radio.pdev && w->vdev_started && !w->vdev_stop_sent && frequency == w->vdev_frequency &&
+    if (our_pdev(w, rx_pdev) && w->vdev_started && !w->vdev_stop_sent && frequency == w->vdev_frequency &&
         !memcmp(frame + 16, w->vdev_bssid, 6) && !memcmp(frame + 10, w->vdev_bssid, 6) &&
         (!memcmp(frame + 4, w->mac, 6) || (frame[4] & 1))) {
         unsigned subtype = fc & 0xfc;
@@ -434,6 +461,7 @@ static void management_event(PeachWmi *w, const unsigned char *p, size_t n)
         if (frequency >= 4900) w->rx_mgmt_not_beacon++;
         return;
     }
+    w->heard[five][3]++;
     const unsigned char *ssid = NULL;
     unsigned ssid_bytes = 0, dtim_period = 0;
     for (size_t pos = 36; pos < bytes;) {
@@ -452,6 +480,7 @@ static void management_event(PeachWmi *w, const unsigned char *p, size_t n)
         (w->scan_target_bssid_valid && memcmp(frame + 16, w->scan_target_bssid, 6)))) return;
     int rssi = (int32_t)u32(p + 48);
     if (rssi < -127 || rssi > 0) rssi = -128;
+    /* (upstream drops such a beacon on 2.4 GHz; here it counts for the channel it names, on both bands) */
     unsigned heard = frequency, home = beacon_home(frame, bytes, frequency), leaked = home && home != heard;
     if (leaked) {
         /* heard beside its own channel: a join on this one is never answered (3@305_5G: on 5180, taken for 5240) */
@@ -473,6 +502,9 @@ static void management_event(PeachWmi *w, const unsigned char *p, size_t n)
             i = weakest;
         } else w->bss_count++;
         memset(&w->bss[i], 0, sizeof(w->bss[i]));
+    } else if (w->bss[i].frequency != frequency && rssi <= w->bss[i].rssi) {
+        /* Never let a weaker off-channel duplicate overwrite a stronger entry. */
+        return;
     }
     PeachWmiBss *b = &w->bss[i];
     b->seen_us = w->htc->ops.now_us(w->htc->ops.context);
@@ -486,6 +518,7 @@ static void management_event(PeachWmi *w, const unsigned char *p, size_t n)
     b->ies_truncated = bytes - 36 > sizeof(b->ies);
     b->ie_bytes = b->ies_truncated ? sizeof(b->ies) : bytes - 36;
     memcpy(b->ies, frame + 36, b->ie_bytes);
+    w->heard[five][4]++;
 }
 /* (HakiOS) the firmware's word on a frame of AirDrop's vdev: its ids have bit 15 and nothing above it, the station's count from 1 */
 static int extra_answer(PeachWmi *w, unsigned id, unsigned status)
@@ -584,13 +617,13 @@ void peach_wmi_receive(PeachWmi *w, const void *packet, size_t n)
         }
         if (tag != TAG_STARTED || len < 36 || !w->vdev_start_sent || w->vdev_started ||
             u32(p + 4) || u32(p + 8) != w->vdev_request || u32(p + 12) || u32(p + 16) ||
-            u32(p + 28) != w->radio.pdev ||
+            !our_pdev(w, u32(p + 28)) ||
             /* (HakiOS 2026-12-06) the streams asked in vdev start (1, or 2 with both antennas) -- or fewer */
             u32(p + 32) < 1 || u32(p + 32) > (w->vdev_streams == 2 ? 2u : 1u) ||
             u32(p + 36) < 1 || u32(p + 36) > (w->vdev_streams == 2 ? 2u : 1u)) {
             bad(w); return;
         }
-        w->vdev_started = 1;
+        w->vdev_started = 1; w->vdev_pdev = u32(p + 28);
         break;
     case 0x5008: /* WMI_VDEV_ADD_MAC_ADDR_TO_RX_FILTER_STATUS_EVENTID */
         if (tag == TAG_RX_FILTER_STATUS && len >= 8) w->pt_filter = u32(p + 8);
@@ -619,10 +652,17 @@ void peach_wmi_receive(PeachWmi *w, const void *packet, size_t n)
     case 0x7006: /* WMI_MGMT_TX_COMPLETION_EVENTID */
         if (tag == TAG_MGMT_DONE && len >= 12 && extra_answer(w, u32(p + 4), u32(p + 8))) break;     /* (HakiOS) */
         if (tag != TAG_MGMT_DONE || len < 12 || !w->mgmt_in_flight || w->mgmt_done ||
-            u32(p + 4) != w->mgmt_id || u32(p + 12) != w->radio.pdev || u32(p + 8) > 3) {
+            u32(p + 4) != w->mgmt_id || !our_pdev(w, u32(p + 12)) || u32(p + 8) > 3) {
             bad(w); return;
         }
         w->mgmt_status = u32(p + 8); w->mgmt_done = 1; w->mgmt_in_flight = 0;
+        {
+            static unsigned mgmt_tx_logged;
+            if (mgmt_tx_logged < 24) {
+                mgmt_tx_logged++;
+                report(w, "WMI mgmt tx id/status", w->mgmt_id, w->mgmt_status);
+            }
+        }
         break;
     case 0x601a: /* WMI_PEER_CREATE_CONF_EVENTID */
         if (tag == TAG_PEER_CONFIRM && len >= 16 && u32(p + 4) >= 1 && u32(p + 4) < VDEVS) {    /* (HakiOS) AirDrop's */
@@ -1087,7 +1127,8 @@ static int run_scan_pass(PeachWmi *w, const PeachWmiRegDomain *r, unsigned band_
     w->scan_id = 0xa000 | (sequence ? sequence : 1); w->scan_requestor = 0xa001;
     p32(p + 4, w->scan_id); p32(p + 8, w->scan_requestor);
     p32(p + 16, 1); p32(p + 20, 0x7b); /* low priority, channel/start/completion/failures */
-    unsigned dwell = band_filter == 2 ? 180u : 130u;
+    /* A beacon comes every 102.4 ms; the first scan, which the join after the start is chosen from, stays for two (upstream ca6a179) */
+    unsigned dwell = want_stats ? 220u : band_filter == 2 ? 180u : 130u;
     p32(p + 24, dwell); p32(p + 28, dwell); /* passive dwell in ms */
     p32(p + 48, 25); p32(p + 52, 15000);
     p32(p + 60, 0x21 | (want_stats ? 0x10 : 0));
@@ -1347,6 +1388,15 @@ int peach_wmi_peer_queue_ba(PeachWmi *w, const PeachHtt *h, const unsigned char 
     if (!mapped || mapped->generation != generation) return bad(w);
     return 0;
 }
+int peach_wmi_wide_allowed(const PeachWmi *w, unsigned center)
+{
+    const PeachWmiRegDomain *r = &w->regulatory[w->radio.phy];
+    if (!r->valid || center < 5000 || center < w->radio.low_5g || center > w->radio.high_5g) return 0;
+    for (unsigned i = r->count_2g; i < r->count_2g + r->count_5g; i++)
+        if (center - 40 >= (r->rules[i].frequencies & 0xffff) && center + 40 <= r->rules[i].frequencies >> 16 &&
+            (r->rules[i].bandwidth_power & 0xffff) >= 80) return 1;
+    return 0;
+}
 int peach_wmi_vdev_start(PeachWmi *w, unsigned bss_index, unsigned pmf)
 {
     if (!w || !w->ready || !w->vdev_sent || w->scan_active || !w->scan_done ||
@@ -1387,12 +1437,18 @@ int peach_wmi_vdev_start(PeachWmi *w, unsigned bss_index, unsigned pmf)
     if (w->vdev_ht && !(c->flags & 4)) mode = c->frequency < 2500 ? 5 : 4;
     /* (HakiOS 2026-12-06) HE20: MODE_11AX_HE20_2G 21 / MODE_11AX_HE20 16 */
     if (w->vdev_ht && w->vdev_he && !(c->flags & 4)) mode = c->frequency < 2500 ? 21 : 16;
+    /* (HakiOS) 80 MHz: MODE_11AX_HE80 18 / MODE_11AC_VHT80 10, and where that channel's middle is */
+    if (w->vdev_center && w->vdev_ht && c->frequency > 4900) {
+        mode = w->vdev_he ? 18 : 10; p32(p + 8, w->vdev_center);
+    }
     p32(p + 16, mode | ((c->flags & 2) ? 1u << 10 : 0));
     p32(p + 20, c->power << 8 | c->power << 16);
     p32(p + 24, c->antenna | c->power << 8); p += 28;
     for (unsigned i = 0; i < 3; i++, p += 4) tlv(p, TAG_ARRAY, 0);
     w->vdev_frequency = b->frequency; w->vdev_reg_generation = r->generation;
     memcpy(w->vdev_bssid, b->bssid, 6); w->mgmt_head = w->mgmt_count = 0;
+    report(w, "WMI vdev start freq/mode", c->frequency, mode);
+    report(w, "WMI vdev start power/flags", c->power | (c->antenna << 8), c->flags);
     WTRY(w, send_command(w, 0x5003, (size_t)(p - w->command))); w->vdev_start_sent = 1;
     WTRY(w, wait_flag(w, &w->vdev_started));
     if (!r->valid || r->generation != w->vdev_reg_generation) return bad(w);
@@ -1563,6 +1619,20 @@ int peach_wmi_peer_assoc(PeachWmi *w, const PeachHtt *h, const PeachWmiAssociati
         p32(p + 144, 1);
         p32(p + 148, (uint32_t)a->he_mac[4] | (uint32_t)a->he_mac[5] << 8);
     }
+    /* (HakiOS) VHT and 80 MHz, as ath12k: flags VHT, 40 and 80 MHz, SPATIAL_MUX for 2 streams, LDPC when the AP has it; the AP's
+     * capabilities 56; rate_caps + CW40; phymode HE80 18 / VHT80 10. A-MPDU: the longer of HT's and VHT's */
+    unsigned vht = ht && a->vht && w->vdev_center && w->vdev_frequency > 4900;
+    if (vht) {
+        uint32_t flags = u32(p + 24) | 0x02000000u | 0x2000u | 0x04000000u;
+        unsigned mpdu = (1u << (13 + ((a->vht_caps >> 23) & 7))) - 1;
+        if (a->vht_caps & 0x10) flags |= 0x10000u;
+        if (a->vht_nss == 2) flags |= 0x200000u;
+        p32(p + 24, flags); p32(p + 48, a->ht_rate_caps | 0x02);
+        p32(p + 56, a->vht_caps);
+        if (mpdu > a->ht_max_mpdu) p32(p + 40, mpdu);
+        if (a->vht_nss > u32(p + 52)) p32(p + 52, a->vht_nss);
+        mode = he ? 18 : 10;
+    }
     p32(p + 60, mode); p32(p + 72, a->rate_count);
     p32(p + 172, a->protected_network ? 11 : 1); /* RSNA_PSK / OPEN */
     p32(p + 252, ht && a->ht_nss == 2 ? 2 : 1); /* peer_max_tx_nss */
@@ -1572,7 +1642,10 @@ int peach_wmi_peer_assoc(PeachWmi *w, const PeachHtt *h, const PeachWmiAssociati
         padded = (a->ht_rate_count + 3) & ~3u;
         tlv(p, 17, padded); memcpy(p + 4, a->ht_rates, a->ht_rate_count); p += 4 + padded;
     } else { tlv(p, 17, 0); p += 4; }
-    tlv(p, TAG_VHT_RATES, 20); p += 24;
+    tlv(p, TAG_VHT_RATES, 20);
+    /* (HakiOS) as ath12k: what the AP sends, then what it receives (MCS 10 and 11 off: not in the standard) */
+    if (vht) { p32(p + 8, a->vht_tx_mcs | 1u << 24); p32(p + 16, a->vht_rx_mcs); }
+    p += 24;
     if (he) {
         /* (HakiOS 2026-12-06) the HE rate set (tag 0x285: RX map, TX map), as Android's first array after VHT */
         tlv(p, TAG_ARRAY, 12); tlv(p + 4, 0x285, 8); p32(p + 8, a->he_rx_mcs); p32(p + 12, a->he_tx_mcs);

@@ -329,10 +329,9 @@ class Volume:
             node.size = os.path.getsize(node.source)
         forks = iter(())
         if self.compress:
-            # compressed by as many processes as there are processors, taken in the files' order
-            pool = concurrent.futures.ProcessPoolExecutor()
-            forks = pool.map(compressed_fork, [n.source for n in files if n.size > 0 and not self.is_plain(n)],
-                             chunksize=16)
+            # ThreadPoolExecutor avoids WSL1 multiprocessing pipe deadlocks while zlib releases the GIL
+            pool = concurrent.futures.ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4))
+            forks = pool.map(compressed_fork, [n.source for n in files if n.size > 0 and not self.is_plain(n)])
         for node in files:
             if node.size == 0:
                 continue

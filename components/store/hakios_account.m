@@ -14,8 +14,10 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 #import "hakios_store_ui.h"
 #include "store_country.h"
+#include "../common/hakios_text.h"
 
 #define TAG_AVATAR 0x4b41
 
@@ -337,16 +339,16 @@ redeem_image(void)
 	_fields.layer.cornerRadius = 12;
 	_fields.layer.cornerCurve = kCACornerCurveContinuous;
 	_fields.clipsToBounds = YES;
-	_email = [self field:@"Email or Phone Number"];
+	_email = [self field:HTEXT(@"Apple 账户（邮箱或手机号）", @"Email or Phone Number")];
 	_email.keyboardType = UIKeyboardTypeEmailAddress;
 	_email.textContentType = UITextContentTypeUsername;
 	_email.returnKeyType = UIReturnKeyNext;
 	_email.text = _known;
-	_password = [self field:@"Password"];
+	_password = [self field:HTEXT(@"密码", @"Password")];
 	_password.secureTextEntry = YES;
 	_password.textContentType = UITextContentTypePassword;
 	_password.returnKeyType = UIReturnKeyGo;
-	_code = [self field:@"Verification Code"];
+	_code = [self field:HTEXT(@"6 位验证码", @"Verification Code")];
 	_code.keyboardType = UIKeyboardTypeNumberPad;
 	_code.textContentType = UITextContentTypeOneTimeCode;
 	_code.hidden = YES;
@@ -359,7 +361,7 @@ redeem_image(void)
 	_forgot = [UIButton buttonWithType:UIButtonTypeSystem];
 	_forgot.titleLabel.font = [UIFont systemFontOfSize:17];
 	_forgot.tintColor = rgb(0x0088FE);
-	[_forgot setTitle:@"Forgot Password" forState:UIControlStateNormal];
+	[_forgot setTitle:HTEXT(@"忘记密码？", @"Forgot Password?") forState:UIControlStateNormal];
 	[_forgot addTarget:self action:@selector(forgot) forControlEvents:UIControlEventTouchUpInside];
 
 	_continue = [UIButton buttonWithType:UIButtonTypeCustom];
@@ -367,7 +369,7 @@ redeem_image(void)
 	_continue.titleLabel.font = [UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];
 	[_continue setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
 	[_continue setTitleColor:[UIColor colorWithWhite:1 alpha:0.6] forState:UIControlStateHighlighted];
-	[_continue setTitle:@"Continue" forState:UIControlStateNormal];
+	[_continue setTitle:HTEXT(@"继续", @"Continue") forState:UIControlStateNormal];
 	[_continue addTarget:self action:@selector(go) forControlEvents:UIControlEventTouchUpInside];
 	_spin = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
 	_spin.color = UIColor.whiteColor;
@@ -385,10 +387,10 @@ redeem_image(void)
 	NSMutableParagraphStyle *ps = [[NSMutableParagraphStyle alloc] init];
 
 	ps.lineSpacing = 1.25;
-	_title.text = _asksCode ? @"Two-Factor Authentication" : @"Apple Account Password";
+	_title.text = _asksCode ? HTEXT(@"双重认证", @"Two-Factor Authentication") : HTEXT(@"登录 Apple 账户", @"Sign In to Apple Account");
 	_subtitle.attributedText = [[NSAttributedString alloc] initWithString:_asksCode
-	    ? @"Enter the verification code sent to your other Apple devices."
-	    : @"Enter your Apple Account password to continue." attributes:@{ NSParagraphStyleAttributeName: ps }];
+	    ? HTEXT(@"请输入发送到你其他 Apple 设备的验证码。", @"Enter the verification code sent to your other Apple devices.")
+	    : HTEXT(@"输入你的 Apple 账户和密码以在 App Store 下载应用。", @"Enter your Apple Account and password to download apps from the App Store.") attributes:@{ NSParagraphStyleAttributeName: ps }];
 	_email.hidden = _password.hidden = _asksCode;
 	_line.hidden = _asksCode;
 	_code.hidden = !_asksCode;
@@ -539,11 +541,323 @@ redeem_image(void)
 		[self showTexts];
 		[_code becomeFirstResponder];
 	} else {
-		NSString *why = answer.length > 6 ? [answer substringFromIndex:6] : @"The installer gave no answer.";
+		NSString *why = answer.length > 6 ? [answer substringFromIndex:6] : HTEXT(@"安装服务未响应，请稍后重试。", @"The installer gave no answer. Try again later.");
 
 		hakios_say(@"account: sign-in failed");
-		hakios_alert(@"Couldn’t Sign In", why);
+		hakios_alert(HTEXT(@"无法登录", @"Couldn’t Sign In"), why);
 	}
+}
+@end
+
+/* ======================================================================== installed apps & updates page */
+
+static NSArray<NSDictionary *> *
+installed_user_apps(void)
+{
+	Class wsCls = objc_getClass("LSApplicationWorkspace");
+	if (wsCls == Nil) {
+		return @[];
+	}
+	id ws = ((id (*)(id, SEL))objc_msgSend)(wsCls, sel_registerName("defaultWorkspace"));
+	if (ws == nil) {
+		return @[];
+	}
+	NSArray *all = ((id (*)(id, SEL))objc_msgSend)(ws, sel_registerName("allInstalledApplications"));
+	NSMutableArray<NSDictionary *> *out = [NSMutableArray array];
+
+	for (id proxy in all) {
+		NSString *type = hakios_value(proxy, @"applicationType");
+		if (![type isEqualToString:@"User"]) {
+			continue;
+		}
+		NSString *bid = hakios_value(proxy, @"bundleIdentifier");
+		if (bid.length == 0) {
+			continue;
+		}
+		NSString *name = hakios_value(proxy, @"localizedName");
+		if (name.length == 0) {
+			name = hakios_value(proxy, @"itemName") ?: bid;
+		}
+		NSString *ver = hakios_value(proxy, @"shortVersionString");
+		if (ver.length == 0) {
+			ver = hakios_value(proxy, @"bundleVersion") ?: @"";
+		}
+		[out addObject:@{ @"bid": bid, @"name": name, @"ver": ver }];
+	}
+	[out sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+		return [a[@"name"] localizedCaseInsensitiveCompare:b[@"name"]];
+	}];
+	return out;
+}
+
+static void
+launch_bundle_id(NSString *bid)
+{
+	Class wsCls = objc_getClass("LSApplicationWorkspace");
+	if (wsCls == Nil || bid.length == 0) {
+		return;
+	}
+	id ws = ((id (*)(id, SEL))objc_msgSend)(wsCls, sel_registerName("defaultWorkspace"));
+	if (ws != nil) {
+		((BOOL (*)(id, SEL, id))objc_msgSend)(ws, sel_registerName("openApplicationWithBundleID:"), bid);
+	}
+}
+
+@interface HKAppsListController : UIViewController <UITableViewDataSource, UITableViewDelegate>
+- (instancetype)initWithUpdatesMode:(BOOL)updates;
+@end
+
+@implementation HKAppsListController {
+	BOOL _updatesMode;
+	UIButton *_back;
+	UILabel *_titleLabel;
+	UILabel *_emptyLabel;
+	UIActivityIndicatorView *_spin;
+	UITableView *_table;
+	NSMutableArray<NSDictionary *> *_items;
+	NSMutableDictionary<NSString *, NSString *> *_progress;
+}
+
+- (instancetype)initWithUpdatesMode:(BOOL)updates
+{
+	if ((self = [super init])) {
+		_updatesMode = updates;
+		_items = [NSMutableArray array];
+		_progress = [NSMutableDictionary dictionary];
+	}
+	return self;
+}
+
+- (void)viewDidLoad
+{
+	[super viewDidLoad];
+	self.view.backgroundColor = rgb(0xF2F2F6);
+
+	_back = round_button(@"chevron.left", 44);
+	[_back addTarget:self action:@selector(goBack) forControlEvents:UIControlEventTouchUpInside];
+	[self.view addSubview:_back];
+
+	_titleLabel = [[UILabel alloc] init];
+	_titleLabel.font = [UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];
+	_titleLabel.textColor = UIColor.labelColor;
+	_titleLabel.textAlignment = NSTextAlignmentCenter;
+	_titleLabel.text = _updatesMode ? HTEXT(@"应用更新", @"App Updates") : HTEXT(@"已安装应用", @"Installed Apps");
+	[self.view addSubview:_titleLabel];
+
+	_table = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStyleInsetGrouped];
+	_table.backgroundColor = rgb(0xF2F2F6);
+	_table.dataSource = self;
+	_table.delegate = self;
+	[self.view addSubview:_table];
+
+	_emptyLabel = [[UILabel alloc] init];
+	_emptyLabel.font = [UIFont systemFontOfSize:15];
+	_emptyLabel.textColor = rgb(0x8A8A8E);
+	_emptyLabel.textAlignment = NSTextAlignmentCenter;
+	_emptyLabel.numberOfLines = 0;
+	_emptyLabel.hidden = YES;
+	[self.view addSubview:_emptyLabel];
+
+	_spin = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
+	_spin.hidesWhenStopped = YES;
+	[self.view addSubview:_spin];
+
+	[self loadData];
+}
+
+- (void)viewDidLayoutSubviews
+{
+	[super viewDidLayoutSubviews];
+	CGFloat W = self.view.bounds.size.width, H = self.view.bounds.size.height;
+
+	_back.center = CGPointMake(20 + 22, 42);
+	_titleLabel.frame = CGRectMake(72, 20, W - 144, 44);
+	_table.frame = CGRectMake(0, 76, W, H - 76);
+	_emptyLabel.frame = CGRectMake(32, H * 0.40, W - 64, 60);
+	_spin.center = CGPointMake(W / 2, H * 0.42);
+}
+
+- (void)goBack
+{
+	[self.navigationController popViewControllerAnimated:YES];
+}
+
+- (void)loadData
+{
+	NSArray<NSDictionary *> *apps = installed_user_apps();
+
+	if (!_updatesMode) {
+		[_items setArray:apps];
+		[_table reloadData];
+		_emptyLabel.text = HTEXT(@"当前没有已安装的用户应用", @"No apps installed");
+		_emptyLabel.hidden = _items.count > 0;
+		return;
+	}
+	if (apps.count == 0) {
+		_emptyLabel.text = HTEXT(@"当前没有可检查更新的应用", @"No apps to check for updates");
+		_emptyLabel.hidden = NO;
+		return;
+	}
+	[_spin startAnimating];
+	_emptyLabel.hidden = YES;
+
+	__weak HKAppsListController *me = self;
+	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+		NSMutableDictionary<NSString *, NSDictionary *> *localMap = [NSMutableDictionary dictionary];
+		NSMutableArray<NSString *> *allBids = [NSMutableArray array];
+		for (NSDictionary *a in apps) {
+			localMap[a[@"bid"]] = a;
+			[allBids addObject:a[@"bid"]];
+		}
+		NSMutableArray<NSDictionary *> *found = [NSMutableArray array];
+		dispatch_group_t grp = dispatch_group_create();
+		NSURLSession *sess = NSURLSession.sharedSession;
+
+		for (NSUInteger i = 0; i < allBids.count; i += 20) {
+			NSUInteger len = MIN(20, allBids.count - i);
+			NSString *joined = [[allBids subarrayWithRange:NSMakeRange(i, len)] componentsJoinedByString:@","];
+			NSString *urlStr = [NSString stringWithFormat:@"https://itunes.apple.com/lookup?bundleId=%@&country=%@",
+			    [joined stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.URLQueryAllowedCharacterSet], hakios_store_country()];
+			NSURL *url = [NSURL URLWithString:urlStr];
+			if (url == nil) {
+				continue;
+			}
+			dispatch_group_enter(grp);
+			[[sess dataTaskWithURL:url completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+				if (data != nil && err == nil) {
+					NSDictionary *json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+					NSArray *results = [json isKindOfClass:NSDictionary.class] ? json[@"results"] : nil;
+					if ([results isKindOfClass:NSArray.class]) {
+						@synchronized (found) {
+							for (NSDictionary *r in results) {
+								NSString *bid = r[@"bundleId"];
+								NSString *remoteVer = r[@"version"];
+								NSDictionary *loc = bid ? localMap[bid] : nil;
+								if (loc == nil || remoteVer.length == 0) {
+									continue;
+								}
+								NSString *locVer = loc[@"ver"] ?: @"";
+								if ([remoteVer compare:locVer options:NSNumericSearch] == NSOrderedDescending) {
+									[found addObject:@{
+										@"bid": bid,
+										@"name": loc[@"name"] ?: bid,
+										@"ver": locVer,
+										@"newVer": remoteVer,
+									}];
+								}
+							}
+						}
+					}
+				}
+				dispatch_group_leave(grp);
+			}] resume];
+		}
+		dispatch_group_wait(grp, dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC));
+		dispatch_async(dispatch_get_main_queue(), ^{
+			HKAppsListController *strong = me;
+			if (strong == nil) {
+				return;
+			}
+			[strong->_spin stopAnimating];
+			[strong->_items setArray:found];
+			[strong->_table reloadData];
+			strong->_emptyLabel.text = HTEXT(@"所有应用均已是最新版本", @"All apps are up to date");
+			strong->_emptyLabel.hidden = strong->_items.count > 0;
+		});
+	});
+}
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section
+{
+	return (NSInteger)_items.count;
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath
+{
+	UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"app"];
+	if (cell == nil) {
+		cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"app"];
+	}
+	NSDictionary *it = _items[(NSUInteger)indexPath.row];
+	NSString *bid = it[@"bid"];
+	NSString *prog = _progress[bid];
+
+	cell.textLabel.text = it[@"name"];
+	cell.textLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightMedium];
+	if (prog.length) {
+		cell.detailTextLabel.text = prog;
+		cell.detailTextLabel.textColor = UIColor.systemBlueColor;
+	} else if (_updatesMode) {
+		cell.detailTextLabel.text = [NSString stringWithFormat:HTEXT(@"%@ -> %@（点击更新）", @"%@ -> %@ (tap to update)"), it[@"ver"], it[@"newVer"]];
+		cell.detailTextLabel.textColor = rgb(0x8A8A8E);
+	} else {
+		cell.detailTextLabel.text = [NSString stringWithFormat:HTEXT(@"版本 %@ · %@", @"Version %@ · %@"), it[@"ver"], bid];
+		cell.detailTextLabel.textColor = rgb(0x8A8A8E);
+	}
+	cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+	return cell;
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath
+{
+	[tableView deselectRowAtIndexPath:indexPath animated:YES];
+	NSDictionary *it = _items[(NSUInteger)indexPath.row];
+	NSString *bid = it[@"bid"];
+
+	if (!_updatesMode) {
+		launch_bundle_id(bid);
+		return;
+	}
+	if (_progress[bid] != nil) {
+		return;
+	}
+	_progress[bid] = HTEXT(@"正在准备下载更新...", @"Preparing to download the update…");
+	[_table reloadRowsAtIndexPaths:@[ indexPath ] withRowAnimation:UITableViewRowAnimationNone];
+
+	__block NSString *errMsg = nil;
+	__weak HKAppsListController *me = self;
+	hakios_installer_talk([NSString stringWithFormat:@"GET %@ 0", bid], ^(NSString *line) {
+		if ([line hasPrefix:@"progress "]) {
+			NSString *rest = [line substringFromIndex:9];
+			dispatch_async(dispatch_get_main_queue(), ^{
+				HKAppsListController *strong = me;
+				if (strong != nil) {
+					strong->_progress[bid] = [HTEXT(@"进度 ", @"Progress ") stringByAppendingString:rest];
+					[strong->_table reloadData];
+				}
+			});
+		} else if ([line hasPrefix:@"error "]) {
+			errMsg = [line substringFromIndex:6];
+		}
+	}, ^(NSString *unreachable) {
+		HKAppsListController *strong = me;
+		if (strong == nil) {
+			return;
+		}
+		if (unreachable != nil) {
+			errMsg = unreachable;
+		}
+		if (errMsg != nil) {
+			[strong->_progress removeObjectForKey:bid];
+			[strong->_table reloadData];
+			if ([errMsg isEqualToString:@"needlogin"]) {
+				hakios_account_present_signin(^{
+					HKAppsListController *again = me;
+
+					if (again != nil && indexPath.row < (NSInteger)again->_items.count &&
+					    [again->_items[(NSUInteger)indexPath.row][@"bid"] isEqual:bid]) {
+						[again tableView:again->_table didSelectRowAtIndexPath:indexPath];
+					}
+				});
+			} else {
+				hakios_alert(HTEXT(@"更新失败", @"Couldn’t Update"), errMsg);
+			}
+		} else {
+			strong->_progress[bid] = HTEXT(@"已更新完成", @"Updated");
+			[strong->_table reloadData];
+			hakios_alert(HTEXT(@"更新完成", @"Updated"), [NSString stringWithFormat:HTEXT(@"“%@”已更新到最新版本。", @"“%@” is now the latest version."), it[@"name"]]);
+		}
+	});
 }
 @end
 
@@ -557,18 +871,18 @@ redeem_image(void)
 	HKAppleRing *_ring;
 	UILabel *_header, *_name, *_detail, *_settingsText;
 	UIButton *_close;
-	HKCard *_nameCard, *_list, *_settings;
+	HKCard *_nameCard, *_settings;
+	UIView *_list;
 	HKAvatarView *_avatar;
 	UIImageView *_nameChevron, *_gear;
-	NSMutableArray<UIView *> *_rowViews;
+	NSMutableArray<HKCard *> *_rowViews;
 	NSMutableArray<HKCard *> *_buttons;
 }
 
 static NSArray<NSString *> *
 list_rows(void)
 {
-	return @[ @"App Updates", @"Apps & Purchase History", @"Notifications", @"Ratings & Reviews",
-	    @"Personalized Recommendations" ];
+	return @[ HTEXT(@"应用更新", @"App Updates"), HTEXT(@"已安装应用", @"Installed Apps"), HTEXT(@"通知设置", @"Notifications"), HTEXT(@"重置解密模型", @"Reset Decryption Data"), HTEXT(@"退出登录并清除数据", @"Sign Out and Clear Data") ];
 }
 
 - (UILabel *)label:(CGFloat)size weight:(UIFontWeight)weight color:(UIColor *)color
@@ -590,7 +904,7 @@ list_rows(void)
 
 	_ring = [[HKAppleRing alloc] initWithSize:28 colourful:YES];
 	_header = [self label:17 weight:UIFontWeightMedium color:UIColor.labelColor];
-	_header.text = @"Apple Account";
+	_header.text = HTEXT(@"Apple 账户", @"Apple Account");
 	_close = round_button(@"xmark", 45);
 	[_close addTarget:self action:@selector(close) forControlEvents:UIControlEventTouchUpInside];
 
@@ -606,18 +920,26 @@ list_rows(void)
 		[_nameCard addSubview:v];
 	}
 
-	_list = [[HKCard alloc] init];
-	_list.userInteractionEnabled = YES;
+	_list = [[UIView alloc] init];
+	_list.backgroundColor = UIColor.whiteColor;
+	_list.layer.cornerRadius = 26;
+	_list.layer.cornerCurve = kCACornerCurveContinuous;
+	_list.clipsToBounds = YES;
 	_rowViews = [NSMutableArray array];
 	for (NSUInteger i = 0; i < list_rows().count; i++) {
 		HKCard *row = [[HKCard alloc] init];
-		UILabel *t = [self label:17 weight:UIFontWeightRegular color:UIColor.labelColor];
+		BOOL isLogout = (i == 4);
+		UILabel *t = [self label:17 weight:UIFontWeightRegular color:(isLogout ? UIColor.systemRedColor : UIColor.labelColor)];
 		UIImageView *ch = chevron();
 
 		row.layer.cornerRadius = 0;
+		row.tag = 200 + (NSInteger)i;
+		[row addTarget:self action:@selector(rowTapped:) forControlEvents:UIControlEventTouchUpInside];
 		t.text = list_rows()[i];
-		t.tag = 1;
-		ch.tag = 2;
+		t.tag = 1001;
+		t.userInteractionEnabled = NO;
+		ch.tag = 1002;
+		ch.userInteractionEnabled = NO;
 		[row addSubview:t];
 		[row addSubview:ch];
 		[_list addSubview:row];
@@ -627,27 +949,35 @@ list_rows(void)
 
 			sep.backgroundColor = rgb(0xE5E5EA);
 			sep.tag = 100 + (NSInteger)i;
+			sep.userInteractionEnabled = NO;
 			[_list addSubview:sep];
 		}
 	}
 
 	_buttons = [NSMutableArray array];
 	UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:17 weight:UIImageSymbolWeightSemibold];
-	NSArray *icons = @[ [UIImage systemImageNamed:@"dollarsign" withConfiguration:cfg], redeem_image(),
-	    [UIImage systemImageNamed:@"giftcard" withConfiguration:cfg] ?: [UIImage systemImageNamed:@"gift" withConfiguration:cfg] ];
-	NSArray *titles = @[ @"Add Money", @"Redeem Code", @"Send Gift Card" ];
+	NSArray *icons = @[
+	    [UIImage systemImageNamed:@"person.crop.circle" withConfiguration:cfg],
+	    redeem_image(),
+	    [UIImage systemImageNamed:@"arrow.triangle.2.circlepath" withConfiguration:cfg] ?: [UIImage systemImageNamed:@"person.2" withConfiguration:cfg]
+	];
+	NSArray *titles = @[ HTEXT(@"账户管理", @"Manage Account"), HTEXT(@"兑换代码", @"Redeem Code"), HTEXT(@"切换账号", @"Switch Account") ];
 	for (NSUInteger i = 0; i < 3; i++) {
 		HKCard *b = [[HKCard alloc] init];
 		UIImageView *icon = [[UIImageView alloc] initWithImage:icons[i]];
 		UILabel *t = [self label:13 weight:UIFontWeightRegular color:UIColor.systemBlueColor];
 
 		b.layer.cornerRadius = 29.5;
+		b.tag = 300 + (NSInteger)i;
+		[b addTarget:self action:@selector(quickTapped:) forControlEvents:UIControlEventTouchUpInside];
 		icon.tintColor = UIColor.systemBlueColor;
 		icon.contentMode = UIViewContentModeCenter;
-		icon.tag = 1;
+		icon.tag = 1001;
+		icon.userInteractionEnabled = NO;
 		t.text = titles[i];
 		t.textAlignment = NSTextAlignmentCenter;
-		t.tag = 2;
+		t.tag = 1002;
+		t.userInteractionEnabled = NO;
 		[b addSubview:icon];
 		[b addSubview:t];
 		[_buttons addObject:b];
@@ -658,8 +988,10 @@ list_rows(void)
 	_gear = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"gear"
 	    withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:22 weight:UIImageSymbolWeightRegular]]];
 	_gear.tintColor = UIColor.systemBlueColor;
+	_gear.userInteractionEnabled = NO;
 	_settingsText = [self label:17 weight:UIFontWeightRegular color:UIColor.systemBlueColor];
-	_settingsText.text = @"App Store Settings";
+	_settingsText.text = HTEXT(@"App Store 设置", @"App Store Settings");
+	_settingsText.userInteractionEnabled = NO;
 	[_settings addSubview:_gear];
 	[_settings addSubview:_settingsText];
 
@@ -686,10 +1018,10 @@ list_rows(void)
 {
 	if (acct_email != nil) {
 		_name.text = acct_name.length ? acct_name : acct_email;
-		_detail.text = @"Account info, payments and settings";
+		_detail.text = acct_name.length ? acct_email : HTEXT(@"已登录 · 点击切换或重新登录", @"Signed in · Tap to switch or sign in again");
 	} else {
-		_name.text = @"Sign In";
-		_detail.text = acct_known ? @"Sign in to get apps" : @"Account info, payments and settings";
+		_name.text = HTEXT(@"登录 Apple 账户", @"Sign In to Apple Account");
+		_detail.text = acct_known ? HTEXT(@"登录以下载和更新应用", @"Sign in to get and update apps") : HTEXT(@"账户信息、下载与设置", @"Account info, downloads and settings");
 	}
 	[self.view setNeedsLayout];
 }
@@ -724,8 +1056,8 @@ list_rows(void)
 		UIView *row = _rowViews[i];
 
 		row.frame = CGRectMake(0, 52 * i, w, 52);
-		[row viewWithTag:1].frame = CGRectMake(20, 0, w - 60, 52);
-		[row viewWithTag:2].center = CGPointMake(w - 26, 26);
+		[row viewWithTag:1001].frame = CGRectMake(20, 0, w - 60, 52);
+		[row viewWithTag:1002].center = CGPointMake(w - 26, 26);
 		[_list viewWithTag:100 + (NSInteger)i].frame = CGRectMake(20, 52 * (i + 1) - 0.25, w - 40, 0.5);
 	}
 
@@ -734,8 +1066,8 @@ list_rows(void)
 		HKCard *b = _buttons[i];
 
 		b.frame = CGRectMake(x + i * (bw + 8.5), 528, bw, 59);
-		[b viewWithTag:1].frame = CGRectMake(0, 19.5 - 12, bw, 24);
-		[b viewWithTag:2].frame = CGRectMake(4, 40.5 - 9, bw - 8, 18);
+		[b viewWithTag:1001].frame = CGRectMake(0, 19.5 - 12, bw, 24);
+		[b viewWithTag:1002].frame = CGRectMake(4, 40.5 - 9, bw - 8, 18);
 	}
 
 	_settings.frame = CGRectMake(x, 626, w, 52);
@@ -775,6 +1107,104 @@ list_rows(void)
 - (void)openSettings
 {
 	[UIApplication.sharedApplication openURL:[NSURL URLWithString:@"App-prefs:STORE"] options:@{} completionHandler:nil];
+}
+
+- (void)rowTapped:(UIControl *)sender
+{
+	switch (sender.tag - 200) {
+	case 0: /* 应用更新 */
+		[self.navigationController pushViewController:[[HKAppsListController alloc] initWithUpdatesMode:YES] animated:YES];
+		break;
+	case 1: /* 已安装应用 */
+		[self.navigationController pushViewController:[[HKAppsListController alloc] initWithUpdatesMode:NO] animated:YES];
+		break;
+	case 2: /* 通知设置 */
+		[UIApplication.sharedApplication openURL:[NSURL URLWithString:@"App-prefs:NOTIFICATIONS_ID"] options:@{}
+		    completionHandler:nil];
+		break;
+	case 3: /* 重置解密模型 */
+		[self confirmClearModel];
+		break;
+	case 4: /* 退出登录并清除数据 */
+		[self confirmLogout];
+		break;
+	default:
+		break;
+	}
+}
+
+- (void)quickTapped:(UIControl *)sender
+{
+	switch (sender.tag - 300) {
+	case 0: /* 账户管理 */
+		[UIApplication.sharedApplication openURL:[NSURL URLWithString:@"https://account.apple.com"] options:@{}
+		    completionHandler:nil];
+		break;
+	case 1: /* 兑换代码 */
+		[UIApplication.sharedApplication openURL:[NSURL URLWithString:@"https://apps.apple.com/redeem"] options:@{}
+		    completionHandler:nil];
+		break;
+	case 2: /* 切换账号 */
+		[self openSignIn];
+		break;
+	default:
+		break;
+	}
+}
+
+- (void)confirmClearModel
+{
+	UIAlertController *ac = [UIAlertController alertControllerWithTitle:HTEXT(@"重置解密模型", @"Reset Decryption Data")
+	    message:HTEXT(@"将清理本地解密模型与下载临时缓存，下次下载应用时会自动重新初始化。确定继续吗？", @"This clears the decryption data and the download cache on this phone. They are set up again at the next download. Continue?")
+	    preferredStyle:UIAlertControllerStyleAlert];
+
+	[ac addAction:[UIAlertAction actionWithTitle:HTEXT(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+	[ac addAction:[UIAlertAction actionWithTitle:HTEXT(@"立即重置", @"Reset") style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
+		__block NSString *err = nil;
+		hakios_installer_talk(@"CLEARMODEL", ^(NSString *line) {
+			if ([line hasPrefix:@"error "]) {
+				err = [line substringFromIndex:6];
+			}
+		}, ^(NSString *unreachable) {
+			if (unreachable != nil || err != nil) {
+				hakios_alert(HTEXT(@"重置失败", @"Couldn’t Reset"), unreachable ?: err);
+			} else {
+				hakios_alert(HTEXT(@"已完成重置", @"Reset Done"), HTEXT(@"解密模型与下载缓存已清空，现在可以直接重试下载应用。", @"The decryption data and the download cache are cleared. You can download apps again now."));
+			}
+		});
+	}]];
+	[self presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)confirmLogout
+{
+	UIAlertController *ac = [UIAlertController alertControllerWithTitle:HTEXT(@"退出登录并清除数据", @"Sign Out and Clear Data")
+	    message:HTEXT(@"将注销当前 App Store 登录凭证并清空下载缓存（不影响系统设置中的 iCloud 与已安装应用）。确定退出吗？", @"This signs out of the App Store and clears the download cache. iCloud in Settings and your installed apps are not affected. Sign out?")
+	    preferredStyle:UIAlertControllerStyleAlert];
+
+	[ac addAction:[UIAlertAction actionWithTitle:HTEXT(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+	[ac addAction:[UIAlertAction actionWithTitle:HTEXT(@"退出并清除", @"Sign Out and Clear") style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
+		__block NSString *err = nil;
+		__weak HKProfileController *me = self;
+		hakios_installer_talk(@"LOGOUT", ^(NSString *line) {
+			if ([line hasPrefix:@"error "]) {
+				err = [line substringFromIndex:6];
+			}
+		}, ^(NSString *unreachable) {
+			acct_name = nil;
+			acct_email = nil;
+			acct_known = YES;
+			[NSUserDefaults.standardUserDefaults removeObjectForKey:@"HakiosAccountEmail"];
+			[NSUserDefaults.standardUserDefaults removeObjectForKey:@"HakiosAccountName"];
+			[NSNotificationCenter.defaultCenter postNotificationName:AccountChanged object:nil];
+			if (unreachable != nil || err != nil) {
+				hakios_alert(HTEXT(@"清理提示", @"Couldn’t Clear Everything"), unreachable ?: err);
+			} else {
+				[me openSignIn];
+			}
+		});
+	}]];
+	[self presentViewController:ac animated:YES completion:nil];
 }
 @end
 

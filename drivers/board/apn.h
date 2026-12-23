@@ -68,6 +68,35 @@ apn_of_sim(const char *iccid, int mcc, int mnc)
 	return NULL;
 }
 
+/*
+ * The operator a Chinese SIM is from (its ICCID: 89 86 and two digits), when it is another than the network's: the operators let each
+ * other's customers roam, and a China Unicom SIM on 460-00 was shown as China Mobile (upstream 133f2fc, issue #19). NULL: the
+ * network's name is right, or the SIM is not known.
+ */
+static const char *
+cn_operator_of_sim(const char *iccid, int mcc, int mnc)
+{
+	static const struct { uint32_t iccid, mnc; const char *name; } home[] = {
+		{ 1u << 0 | 1u << 2 | 1u << 4 | 1u << 7 | 1u << 8, 1u << 0 | 1u << 2 | 1u << 4 | 1u << 7 | 1u << 8, "中国移动" },
+		{ 1u << 1 | 1u << 6 | 1u << 9, 1u << 1 | 1u << 6 | 1u << 9, "中国联通" },
+		{ 1u << 3 | 1u << 5 | 1u << 11, 1u << 3 | 1u << 5 | 1u << 11 | 1u << 12, "中国电信" },
+		{ 1u << 15, 1u << 15, "中国广电" },
+	};
+	unsigned issuer;
+
+	if (iccid == NULL || strncmp(iccid, "8986", 4) != 0 || iccid[4] < '0' || iccid[4] > '9' || iccid[5] < '0' || iccid[5] > '9' ||
+	    mcc != 460 || mnc < 0 || mnc > 31) {
+		return NULL;
+	}
+	issuer = (unsigned)(iccid[4] - '0') * 10 + (unsigned)(iccid[5] - '0');
+	for (unsigned i = 0; issuer < 32 && i < sizeof(home) / sizeof(home[0]); i++) {
+		if (home[i].iccid & 1u << issuer) {
+			return home[i].mnc & 1u << mnc ? NULL : home[i].name;
+		}
+	}
+	return NULL;
+}
+
 /* not for the internet: calls, emergencies, picture messages, the old WAP gateways, the carrier's own */
 static bool
 apn_special(const char *apn)

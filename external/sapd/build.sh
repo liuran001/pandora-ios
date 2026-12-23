@@ -1,6 +1,7 @@
 #!/bin/bash
 # external/sapd/build.sh: sapd, the App Store's on-phone SAP (Mescal) signer -- upstream HakiOS's tools/sapd (commit a5f7bae:
-# main.go, cache.go.in, sapd-ent.plist, build-ios.sh and README.md here are upstream's files, unchanged)
+# main.go, cache.go.in, sapd-ent.plist, build-ios.sh and README.md here are upstream's files, unchanged but for
+# build-ios.sh's UNICORN_PATCH: ../unicorn-code-cache.patch)
 #   -> $OBJ/system-extra/usr/local/sapd and usr/local/sapd-home/Library/Caches/ipatool/sap/apple-assets-v2/ (the four SAP
 #      files) for darwin/tools/mkimage26.py SYSTEM_EXTRA; root26-darwin.sh STOREFRONT=1 starts it at boot
 #      (libhakios-mescal in the App Store's processes asks it at 127.0.0.1:8099)
@@ -26,7 +27,7 @@ ext_file https://github.com/unicorn-engine/unicorn/archive/refs/tags/2.1.4.tar.g
 	ea8863f095a0136388694e5a6063afd9bb7650e30243dd6251af59c5ce5601f4 "$EXT/unicorn-2.1.4.tar.gz"
 D=$EXT/sapd
 rm -rf "$D"
-SDK=$SDK LD64=$DARWIN_LD UNICORN_TARBALL=$EXT/unicorn-2.1.4.tar.gz sh "$HERE/build-ios.sh" "$D" > "$EXT/sapd.log" 2>&1 ||
+SDK=$SDK LD64=$DARWIN_LD UNICORN_TARBALL=$EXT/unicorn-2.1.4.tar.gz UNICORN_PATCH=$EXT_DIR/unicorn-code-cache.patch sh "$HERE/build-ios.sh" "$D" > "$EXT/sapd.log" 2>&1 ||
 	{ tail -20 "$EXT/sapd.log"; ext_die "upstream's build-ios.sh failed ($EXT/sapd.log)"; }
 X=$OBJ/system-extra/usr/local
 mkdir -p "$X/sapd-home/Library/Caches/ipatool/sap"

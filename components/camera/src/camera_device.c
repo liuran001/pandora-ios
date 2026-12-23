@@ -1032,6 +1032,323 @@ torch_set(struct stream *s, CFTypeRef value)
 
 /* ---- the frames ------------------------------------------------------------------------------------- */
 
+/*
+ * (12-22 ispcam1, PRIVATE) Frames the phone's own ISP made: with boot-arg cam8i=1 the kernel gives the wide camera's
+ * frames as Qualcomm's ISP made them with HyperOS's tuning -- 8-bit YCbCr 4:2:0, NV12 (format 2): `height' lines of Y,
+ * then height / 2 lines of interleaved Cb Cr, each `stride' bytes; the header's black is the range (0 full, 16 video).
+ * Exposure, white balance, colour, lens shading and gamma are the ISP's: here such a frame is only cropped to the zoom,
+ * scaled (bilinear), turned, and put into the graph's buffers. RAW10 frames (format 1) go on as before.
+ */
+#define FRAME_NV12      2
+
+static bool
+frame_is_nv12(const struct hakios_camera_frame *f)
+{
+	return f->format == FRAME_NV12 && f->width >= 4 && f->height >= 4 && f->width % 2 == 0 && f->height % 2 == 0 &&
+	    f->stride >= f->width;
+}
+
+/* a frame's bytes after its header: RAW10 stride x height, NV12 half as much again for its CbCr lines */
+static size_t
+frame_bytes(const struct hakios_camera_frame *f)
+{
+	return (size_t)f->stride * f->height * (f->format == FRAME_NV12 ? 3u : 2u) / 2u;
+}
+
+struct nv12_src {
+	const uint8_t   *y, *uv;
+	uint32_t        w, h, stride;
+	float           x0, y0, cw, ch; /* the part shown (the zoom's middle, the picture's proportions), in Y pixels */
+};
+
+static void
+nv12_source(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *data, uint32_t width, uint32_t height,
+    struct nv12_src *s)
+{
+	float w = (float)f->width, h = (float)f->height, zoom = isp->zoom < 1 ? 1 : isp->zoom;
+
+	s->y = data;
+	s->uv = data + (size_t)f->stride * f->height;
+	s->w = f->width;
+	s->h = f->height;
+	s->stride = f->stride;
+	if ((double)width * h > (double)height * w) {
+		s->cw = w;
+		s->ch = w * height / width;
+	} else {
+		s->ch = h;
+		s->cw = h * width / height;
+	}
+	s->cw /= zoom;
+	s->ch /= zoom;
+	s->x0 = (w - s->cw) / 2;
+	s->y0 = (h - s->ch) / 2;
+}
+
+/* Y at (fx, fy) in the frame's pixels, between the four around it */
+static inline float
+nv12_y(const struct nv12_src *s, float fx, float fy)
+{
+	fx = fx < 0 ? 0 : fx > (float)(s->w - 1) ? (float)(s->w - 1) : fx;
+	fy = fy < 0 ? 0 : fy > (float)(s->h - 1) ? (float)(s->h - 1) : fy;
+	uint32_t x0 = (uint32_t)fx, y0 = (uint32_t)fy, x1 = x0 + 1 < s->w ? x0 + 1 : x0, y1 = y0 + 1 < s->h ? y0 + 1 : y0;
+	float tx = fx - (float)x0, ty = fy - (float)y0;
+	const uint8_t *a = s->y + (size_t)y0 * s->stride, *b = s->y + (size_t)y1 * s->stride;
+	float top = a[x0] + (a[x1] - a[x0]) * tx, bottom = b[x0] + (b[x1] - b[x0]) * tx;
+
+	return top + (bottom - top) * ty;
+}
+
+/* Cb and Cr at (fx, fy) in the frame's Y pixels (its chroma samples' centres between each 2x2's) */
+static inline void
+nv12_c(const struct nv12_src *s, float fx, float fy, float *cb, float *cr)
+{
+	uint32_t cw = s->w / 2, ch = s->h / 2;
+	float cx = (fx + 0.5f) / 2 - 0.5f, cy = (fy + 0.5f) / 2 - 0.5f;
+
+	cx = cx < 0 ? 0 : cx > (float)(cw - 1) ? (float)(cw - 1) : cx;
+	cy = cy < 0 ? 0 : cy > (float)(ch - 1) ? (float)(ch - 1) : cy;
+	uint32_t x0 = (uint32_t)cx, y0 = (uint32_t)cy, x1 = x0 + 1 < cw ? x0 + 1 : x0, y1 = y0 + 1 < ch ? y0 + 1 : y0;
+	float tx = cx - (float)x0, ty = cy - (float)y0;
+	const uint8_t *a = s->uv + (size_t)y0 * s->stride, *b = s->uv + (size_t)y1 * s->stride;
+
+	for (int k = 0; k < 2; k++) {
+		float top = a[2 * x0 + k] + (a[2 * x1 + k] - a[2 * x0 + k]) * tx;
+		float bottom = b[2 * x0 + k] + (b[2 * x1 + k] - b[2 * x0 + k]) * tx;
+
+		*(k ? cr : cb) = top + (bottom - top) * ty;
+	}
+}
+
+static inline uint8_t
+nv12_clamp(float v)
+{
+	return (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v + 0.5f);
+}
+
+/*
+ * (ispcam1b) the ISP picture's own white balance. The kernel replays HyperOS's ISP settings with the white balance of
+ * the scene they were recorded in; this measures the picture the ISP made (grey world on a 64 x 48 grid, the nearly
+ * neutral, neither dark nor clipped samples) and turns it into R G B gains that keep a grey's brightness. Applied in
+ * nv12_render(), slowly (about a second), as the raw path's isp_awb().
+ */
+static float nv_gain[3] = { 1, 1, 1 };
+
+static void
+nv12_awb(const struct hakios_camera_frame *f, const uint8_t *data)
+{
+	const uint8_t *uv = data + (size_t)f->stride * f->height;
+	double sr = 0, sg = 0, sb = 0;
+	uint32_t n = 0;
+	static unsigned seen;
+
+	for (uint32_t gy = 0; gy < 48; gy++) {
+		uint32_t y = ((gy * 2 + 1) * f->height / 96) & ~1u;
+
+		for (uint32_t gx = 0; gx < 64; gx++) {
+			uint32_t x = ((gx * 2 + 1) * f->width / 128) & ~1u;
+			float Y = data[(size_t)y * f->stride + x];
+			float cb = uv[(size_t)(y / 2) * f->stride + x] - 128.0f, cr = uv[(size_t)(y / 2) * f->stride + x + 1] - 128.0f;
+			float R = Y + 1.402f * cr, G = Y - 0.344136f * cb - 0.714136f * cr, B = Y + 1.772f * cb;
+
+			if (Y < 24 || Y > 235 || fabsf(cb) + fabsf(cr) > 80 || R < 4 || G < 4 || B < 4 || R > 250 || G > 250 || B > 250) {
+				continue;
+			}
+			sr += R;
+			sg += G;
+			sb += B;
+			n++;
+		}
+	}
+	if (n < 64) {
+		return;
+	}
+	float tr = (float)(sg / sr), tb = (float)(sg / sb);
+
+	tr = tr < 0.4f ? 0.4f : tr > 3.0f ? 3.0f : tr;
+	tb = tb < 0.4f ? 0.4f : tb > 3.0f ? 3.0f : tb;
+	float k = 1.0f / (0.299f * tr + 0.587f + 0.114f * tb), t[3] = { tr * k, k, tb * k };
+
+	for (int i = 0; i < 3; i++) {
+		nv_gain[i] += (seen ? 0.08f : 1.0f) * (t[i] - nv_gain[i]);
+	}
+	if (seen++ % 30 == 0) {
+		say("awb (the ISP's picture): gains R %.2f G %.2f B %.2f, grey world of %u samples\n", nv_gain[0], nv_gain[1],
+		    nv_gain[2], n);
+	}
+}
+
+/* a chroma pair (and the Y beside it) through nv_gain[]: its Cb Cr again, the brightness left as it was */
+static inline void
+nv12_wb(float Y, float *cb, float *cr)
+{
+	float u = *cb - 128, v = *cr - 128;
+	float R = (Y + 1.402f * v) * nv_gain[0], G = (Y - 0.344136f * u - 0.714136f * v) * nv_gain[1], B = (Y + 1.772f * u) * nv_gain[2];
+	float Y2 = 0.299f * R + 0.587f * G + 0.114f * B;
+
+	*cb = (B - Y2) / 1.772f + 128;
+	*cr = (R - Y2) / 1.402f + 128;
+}
+
+/*
+ * Rows first_row to end_row (even) of a width x height picture of an NV12 frame: NV12 (pf 420f / 420v) or BGRA, its range
+ * changed where the frame's and the buffer's differ (BT.601's matrix for BGRA, as nv12_pair()).
+ */
+static void
+nv12_render(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *data, CVPixelBufferRef pb, uint32_t pf,
+    uint32_t width, uint32_t height, uint32_t first_row, uint32_t end_row)
+{
+	struct nv12_src s;
+	bool in_video = f->black >= 16, out_video = pf == PF_420V;
+	/* out = a * in + b: Y and C (C about 128) between the ranges; for BGRA the frame's own to full range */
+	float ya = 1, yb = 0, ca = 1;
+	float sx, sy;
+
+	nv12_source(isp, f, data, width, height, &s);
+	if (pf == PF_BGRA ? in_video : in_video != out_video) {
+		ya = in_video ? 255.0f / 219 : 219.0f / 255;
+		yb = in_video ? -16 * 255.0f / 219 : 16;
+		ca = in_video ? 255.0f / 224 : 224.0f / 255;
+	}
+	sx = s.cw / width;
+	sy = s.ch / height;
+	if (pf == PF_BGRA) {
+		uint8_t *base = CVPixelBufferGetBaseAddress(pb);
+		size_t stride = CVPixelBufferGetBytesPerRow(pb);
+
+		for (uint32_t row = first_row; row < end_row && row < height; row++) {
+			uint32_t r = isp->turned ? height - 1 - row : row;
+			float fy = s.y0 + (r + 0.5f) * sy - 0.5f;
+			uint8_t *o = base + (size_t)row * stride;
+
+			for (uint32_t x = 0; x < width; x++) {
+				uint32_t c = isp->turned ? width - 1 - x : x;
+				float fx = s.x0 + (c + 0.5f) * sx - 0.5f, cb, cr;
+				float Y = nv12_y(&s, fx, fy) * ya + yb;
+
+				nv12_c(&s, fx, fy, &cb, &cr);
+				cb = (cb - 128) * ca;
+				cr = (cr - 128) * ca;
+				o[4 * x] = nv12_clamp((Y + 1.772f * cb) * nv_gain[2]);
+				o[4 * x + 1] = nv12_clamp((Y - 0.344136f * cb - 0.714136f * cr) * nv_gain[1]);
+				o[4 * x + 2] = nv12_clamp((Y + 1.402f * cr) * nv_gain[0]);
+				o[4 * x + 3] = 255;
+			}
+		}
+		return;
+	}
+	uint8_t *yp = CVPixelBufferGetBaseAddressOfPlane(pb, 0), *uvp = CVPixelBufferGetBaseAddressOfPlane(pb, 1);
+	size_t ys = CVPixelBufferGetBytesPerRowOfPlane(pb, 0), uvs = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
+
+	for (uint32_t row = first_row & ~1u; row < end_row && row < height; row++) {
+		uint32_t r = isp->turned ? height - 1 - row : row;
+		float fy = s.y0 + (r + 0.5f) * sy - 0.5f;
+		uint8_t *o = yp + (size_t)row * ys;
+
+		for (uint32_t x = 0; x < width; x++) {
+			uint32_t c = isp->turned ? width - 1 - x : x;
+
+			o[x] = nv12_clamp(nv12_y(&s, s.x0 + (c + 0.5f) * sx - 0.5f, fy) * ya + yb);
+		}
+		if (row % 2 == 0) {
+			/* the 2x2's chroma, at the middle of its four pixels */
+			uint32_t r2 = isp->turned ? (height >= row + 2 ? height - 2 - row : 0) : row;
+			float cy = s.y0 + (r2 + 1.0f) * sy - 0.5f;
+			uint8_t *u = uvp + (size_t)(row / 2) * uvs;
+
+			/* (a row of (width + 1) / 2 pairs: planes_drawable() checked that much) */
+			for (uint32_t x = 0; x < width; x += 2) {
+				uint32_t c = isp->turned ? (width >= x + 2 ? width - 2 - x : 0) : x;
+				float cb, cr;
+
+				nv12_c(&s, s.x0 + (c + 1.0f) * sx - 0.5f, cy, &cb, &cr);
+				nv12_wb(nv12_y(&s, s.x0 + (c + 1.0f) * sx - 0.5f, cy), &cb, &cr);
+				u[x] = nv12_clamp((cb - 128) * ca + 128);
+				u[x + 1] = nv12_clamp((cr - 128) * ca + 128);
+			}
+		}
+	}
+}
+
+/* an NV12 frame's levels for the metadata and the log: Y's mean (in 10-bit steps, as RAW's) on a 64 x 48 grid */
+static void
+nv12_measure(const struct hakios_camera_frame *f, const uint8_t *data, struct isp_stats *st)
+{
+	double sum = 0;
+
+	memset(st, 0, sizeof(*st));
+	for (uint32_t gy = 0; gy < 48; gy++) {
+		const uint8_t *line = data + (size_t)((gy * 2 + 1) * f->height / 96) * f->stride;
+
+		for (uint32_t gx = 0; gx < 64; gx++) {
+			sum += line[(gx * 2 + 1) * f->width / 128];
+		}
+	}
+	st->mean[0] = st->mean[1] = st->mean[2] = sum / (64 * 48) * 4;
+	st->cells = 64 * 48;
+}
+
+/*
+ * isp_sharpness() for an NV12 frame: the squares of Y's steps between neighbouring 8x8 blocks in the window (fractions
+ * of the frame), over Y's level squared; level: Y's mean there in 10-bit steps
+ */
+static float
+nv12_sharpness(const struct hakios_camera_frame *f, const uint8_t *data, float x0, float y0, float x1, float y1, float *level)
+{
+	enum { B = 8, MAX = 128 };
+	float row[2][MAX], sum = 0, all = 0;
+	uint32_t bx0 = (uint32_t)(fmaxf(0, fminf(1, x0)) * f->width) / B, bx1 = (uint32_t)(fmaxf(0, fminf(1, x1)) * f->width) / B;
+	uint32_t by0 = (uint32_t)(fmaxf(0, fminf(1, y0)) * f->height) / B, by1 = (uint32_t)(fmaxf(0, fminf(1, y1)) * f->height) / B;
+	unsigned n = 0, blocks = 0;
+
+	bx1 = bx1 > f->width / B ? f->width / B : bx1;
+	by1 = by1 > f->height / B ? f->height / B : by1;
+	if (bx1 > bx0 + MAX) {
+		bx1 = bx0 + MAX;
+	}
+	if (level != NULL) {
+		*level = 0;
+	}
+	if (bx1 < bx0 + 2 || by1 < by0 + 2) {
+		return 0;
+	}
+	for (uint32_t by = by0; by < by1; by++) {
+		float *cur = row[by & 1], *up = row[(by & 1) ^ 1];
+
+		for (uint32_t bx = bx0; bx < bx1; bx++) {
+			uint32_t acc = 0;
+
+			for (uint32_t y = 0; y < B; y++) {
+				const uint8_t *p = data + (size_t)(by * B + y) * f->stride + bx * B;
+
+				for (uint32_t x = 0; x < B; x++) {
+					acc += p[x];
+				}
+			}
+			cur[bx - bx0] = acc / (float)(B * B);
+			all += cur[bx - bx0];
+			blocks++;
+			if (bx > bx0) {
+				float d = cur[bx - bx0] - cur[bx - bx0 - 1];
+
+				sum += d * d;
+				n++;
+			}
+			if (by > by0) {
+				float d = cur[bx - bx0] - up[bx - bx0];
+
+				sum += d * d;
+				n++;
+			}
+		}
+	}
+	all = blocks ? all / blocks : 0;
+	if (level != NULL) {
+		*level = all * 4;
+	}
+	return n && all > 0 ? sum / n / (all * all) : 0;
+}
+
 struct render_job {
 	const struct isp *isp;
 	const struct hakios_camera_frame *f;
@@ -1040,6 +1357,7 @@ struct render_job {
 	uint32_t format, width, height, pieces;
 	bool still;                     /* the photograph: every pixel of the sensor (isp_render_still_nv12) */
 	volatile uint32_t done;         /* pieces finished (see the wait after dispatch_apply_f) */
+	bool nv12;                      /* (ispcam1) the frame is the kernel ISP's NV12: nv12_render() */
 };
 
 static void
@@ -1050,7 +1368,9 @@ render_piece(void *context, size_t i)
 
 	first &= ~1u;
 	end = i + 1 == j->pieces ? j->height : end & ~1u;
-	if (j->format == PF_BGRA) {
+	if (j->nv12) {
+		nv12_render(j->isp, j->f, j->raw, j->pb, j->format, j->width, j->height, first, end);
+	} else if (j->format == PF_BGRA) {
 		isp_render_bgra(j->isp, j->f, j->raw, CVPixelBufferGetBaseAddress(j->pb), CVPixelBufferGetBytesPerRow(j->pb), j->width,
 		    j->height, first, end);
 	} else if (j->still) {
@@ -1260,9 +1580,10 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 	struct render_job job = { isp, f, raw, pb, pf, width, height, 8, strcmp(out->name, "StillImage") == 0 && pf != PF_BGRA };
 	uint64_t began = mach_absolute_time();
 
+	job.nv12 = frame_is_nv12(f);    /* (ispcam1: the kernel ISP's picture, only scaled here: never the RAW GPU kernel) */
 #ifdef HAKIOS_IOS27
 	/* (2026-12-01) the moving picture on the GPU (src/gpu_isp.c); a photograph, BGRA, or a GPU that cannot: the processor's */
-	if (!job.still && pf != PF_BGRA && gpu_isp_render(isp, f, (const uint8_t *)f, pb, width, height, pf == PF_420V)) {
+	if (!job.still && !job.nv12 && pf != PF_BGRA && gpu_isp_render(isp, f, (const uint8_t *)f, pb, width, height, pf == PF_420V)) {
 		job.done = job.pieces;
 	} else
 #endif
@@ -1458,7 +1779,8 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 		af_go(device, af, af->target);          /* (the next step of a longer way) */
 		return;
 	}
-	sharpness = isp_sharpness(f, raw, window[0], window[1], window[2], window[3], &level);
+	sharpness = frame_is_nv12(f) ? nv12_sharpness(f, raw, window[0], window[1], window[2], window[3], &level) :
+	    isp_sharpness(f, raw, window[0], window[1], window[2], window[3], &level);
 	af->sum_sharpness += sharpness;
 	af->sum_level += level;
 	if (++af->measured < needed) {
@@ -1793,12 +2115,13 @@ worker(void *context)
 			 * but RAW10, too small, or lines too short for their pixels -- any stride of at least the width was taken
 			 * here, where RAW10 takes five bytes for four pixels)
 			 */
-			if (head.header_bytes < sizeof(head) || head.header_bytes > 4096 || !isp_frame_readable(&head) ||
+			/* (ispcam1) or the kernel ISP's NV12 (format 2: frame_is_nv12), its CbCr lines after its Y lines */
+			if (head.header_bytes < sizeof(head) || head.header_bytes > 4096 || !(isp_frame_readable(&head) || frame_is_nv12(&head)) ||
 			    (uint64_t)head.stride * head.height > (64u << 20)) {
 				failures++;
 				continue;
 			}
-			bytes = head.header_bytes + (size_t)head.stride * head.height;
+			bytes = head.header_bytes + frame_bytes(&head);
 #ifdef HAKIOS_IOS27
 			/*
 			 * (2026-12-01) the processor's own memory, not the GPU's: all64 read the frame into a Metal buffer's memory,
@@ -1813,7 +2136,9 @@ worker(void *context)
 				say("no memory for a frame of %zu bytes", bytes);
 				break;
 			}
-			say("frames of %ux%u from the kernel (the %s)", head.width, head.height, s->camera->name);
+			say("frames of %ux%u %s from the kernel (the %s)", head.width, head.height,
+			    frame_is_nv12(&head) ? (head.black >= 16 ? "NV12 video range, the kernel ISP's" : "NV12 full range, the kernel ISP's") :
+			    "RAW10", s->camera->name);
 			continue;
 		}
 		n = read(device, buffer, bytes);
@@ -1887,8 +2212,16 @@ worker(void *context)
 
 		uint64_t work_began = mach_absolute_time();
 
-		isp_measure(&isp, f, raw, &st);
-		isp_awb(&isp, f, &st);
+		/* (ispcam1) an NV12 frame is the kernel ISP's finished picture: no measuring, white balance or exposure of ours */
+		const bool nv12 = frame_is_nv12(f);
+
+		if (nv12) {
+			nv12_measure(f, raw, &st);
+			nv12_awb(f, raw);
+		} else {
+			isp_measure(&isp, f, raw, &st);
+			isp_awb(&isp, f, &st);
+		}
 		if (f->sensor != tuned_for) {
 			tuned_for = f->sensor;
 			load_tuning(&isp, f);
@@ -1910,7 +2243,7 @@ worker(void *context)
 		isp.zoom = s->camera->front ? s->zoom : fmaxf(1.0f, s->zoom / BACK_BASE_ZOOM);
 #endif
 		isp.turned = f->upside_down;
-		if (isp_ae(&isp, f, &st, &c)) {
+		if (!nv12 && isp_ae(&isp, f, &st, &c)) {
 			(void)write(device, &c, sizeof(c));
 		}
 		if (s->af_now) {

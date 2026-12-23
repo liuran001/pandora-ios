@@ -17,7 +17,8 @@
  *   idle_panel=1          the panel's own display-off command
  *   idle_gating=1         the GPU's own clock gating
  *   idle_pcie=1           the Wi-Fi's PCIe link may rest (ASPM L1)
- *   idle_cluster=1        a group of idle cores goes into its retention state
+ *   idle_cluster=1        a group of idle cores goes into its retention state. NOT to be tried: another port's SM8850 tablet lost its cores
+ *                         and restarted by itself, about 1.5 times an hour, for no measurable gain (y700-gen5-macos docs/baldur-idle.md)
  *
  *   idle_save=0           none of them. With idle_probe=N they begin when the probe is through.
  *
@@ -34,7 +35,8 @@
  *   idle_probe=2    ... and the others, a register put back as it was found, but never tried on this phone: should one
  *                   stop something (the picture, the Wi-Fi, the GPU, a core), it stays stopped until the phone is started again.
  *                   Each says "begins" before it is made: the last such line is the one that did it
- *   idle_probe_only=NAME    that one alone (of either kind)
+ *   idle_probe=3    ... and the group of cores' retention state (idle_cluster above: it may restart the phone)
+ *   idle_probe_only=NAME    that one alone (of any kind)
  *   idle_probe_s=N  seconds a stretch (20 to 600)
  *
  * Read only for the power: the charger's and the gauge's figures (board/soccp_battery.c; soccp=2 gauge=1 are needed). Nothing is
@@ -387,7 +389,7 @@ static struct idle_change together = { "all-together", "every change that worked
 static bool
 wanted(const struct idle_change *c, const char *only)
 {
-	return only[0] != 0 ? strcmp(only, c->name) == 0 : c->sure || probe_level >= 2;
+	return only[0] != 0 ? strcmp(only, c->name) == 0 : c->sure || probe_level >= (c->set == psci_smp_cluster_retention ? 3 : 2);
 }
 
 static void

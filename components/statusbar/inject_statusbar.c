@@ -264,6 +264,54 @@ icon_size_hooks(void)
 	}
 }
 
+/*
+ * (2026-12-18) MobileSMS and MobilePhone call -[IDSDaemonController blockUntilConnected] on the main thread
+ * after Apple ID sign-in, waiting forever on identityservicesd until runningboardd kills them (0x8badf00d).
+ * Hook blockUntilConnected (void, 0 args) in MobileSMS / MobilePhone only so UI stays responsive.
+ */
+static bool ids_unblock_on, ids_unblock_done;
+static unsigned ids_unblock_said;
+
+static void
+ids_unblock_hooks(void)
+{
+	Class cls;
+	SEL sel;
+	Method method;
+	const char *types;
+
+	if (!ids_unblock_on || ids_unblock_done) {
+		return;
+	}
+	cls = objc_getClass("IDSDaemonController");
+	if (cls == Nil) {
+		return;
+	}
+	sel = sel_registerName("blockUntilConnected");
+	method = class_getInstanceMethod(cls, sel);
+	types = method ? method_getTypeEncoding(method) : NULL;
+	if (method == NULL || types == NULL || types[0] != 'v') {
+		return;
+	}
+	ids_unblock_done = true;
+	void (^nonblocking)(id) = ^void (__unused id self) {
+		int fd;
+
+		if (ids_unblock_said++ < 4 && (fd = open("/dev/console", O_WRONLY | O_NOCTTY)) >= 0) {
+			dprintf(fd, "hakios: ids-unblock %s[%d]: skipped blocking -[IDSDaemonController blockUntilConnected]\n",
+			    getprogname(), getpid());
+			close(fd);
+		}
+	};
+	method_setImplementation(method, imp_implementationWithBlock((id)(void *)nonblocking));
+	int fd = open("/dev/console", O_WRONLY | O_NOCTTY);
+	if (fd >= 0) {
+		dprintf(fd, "hakios: ids-unblock %s[%d]: hooked -[IDSDaemonController blockUntilConnected] (%s)\n",
+		    getprogname(), getpid(), types);
+		close(fd);
+	}
+}
+
 /* (the StatusKitUI providers may come with a framework loaded after this library: looked for again as images arrive) */
 static bool layout_on, icons_on;
 
@@ -276,6 +324,9 @@ image_added(__unused const struct mach_header *mh, __unused intptr_t slide)
 	if (icons_on) {
 		icon_size_hooks();
 	}
+	if (ids_unblock_on && !ids_unblock_done) {
+		ids_unblock_hooks();
+	}
 }
 
 __attribute__((constructor))
@@ -285,16 +336,21 @@ statusbar26_init(void)
 	SEL sel = sel_registerName("leadingCenteringOffset");
 	const double shift = leading_shift();
 	unsigned hooked = 0;
+	const char *prog = getprogname();
 
 	layout_on = getenv("HAKIOS_STATUSBAR_LAYOUT_OFF") == NULL;
 	icons_on = getenv("HAKIOS_STATUSBAR_ICONS_OFF") == NULL;
+	ids_unblock_on = prog != NULL && (strcmp(prog, "MobileSMS") == 0 || strcmp(prog, "MobilePhone") == 0);
 	if (layout_on) {
 		layout_hooks();
 	}
 	if (icons_on) {
 		icon_size_hooks();
 	}
-	if (layout_on || icons_on) {
+	if (ids_unblock_on) {
+		ids_unblock_hooks();
+	}
+	if (layout_on || icons_on || ids_unblock_on) {
 		_dyld_register_func_for_add_image(image_added);
 	}
 	if (shift <= 0) return;

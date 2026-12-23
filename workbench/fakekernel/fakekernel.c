@@ -559,6 +559,7 @@ int fake_uid;
 
 kauth_cred_t kauth_cred_get(void) { return (kauth_cred_t)&fake_uid; }
 int suser(kauth_cred_t cred, unsigned short *acflag __unused) { return *(const int *)cred == 0 ? 0 : EPERM; }
+int kauth_cred_issuser(kauth_cred_t cred) { return *(const int *)cred == 0; }
 
 int
 msleep(void *channel __unused, struct fake_lock *lock, int priority __unused, const char *why __unused, void *time __unused)
@@ -955,6 +956,26 @@ fake_sysctl_out(struct sysctl_req *req, const void *data, size_t size)
 	}
 	req->oldidx = size;
 	return 0;
+}
+
+int
+sysctl_handle_int(struct sysctl_oid *oidp __unused, void *pointer, int value, struct sysctl_req *req)
+{
+	return sysctl_io_number(req, pointer != NULL ? *(int *)pointer : value, sizeof(int), pointer, NULL);
+}
+
+int
+sysctl_handle_string(struct sysctl_oid *oidp __unused, void *pointer, int size, struct sysctl_req *req)
+{
+	if (req->newptr != NULL) {
+		if (req->newlen >= (size_t)size) {
+			return EINVAL;
+		}
+		memcpy(pointer, req->newptr, req->newlen);
+		((char *)pointer)[req->newlen] = 0;
+		return 0;
+	}
+	return fake_sysctl_out(req, pointer, strlen(pointer) + 1);
 }
 
 uint32_t

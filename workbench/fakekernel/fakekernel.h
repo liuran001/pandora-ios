@@ -139,6 +139,7 @@ extern int fake_uid;
 typedef struct fake_cred *kauth_cred_t;
 kauth_cred_t kauth_cred_get(void);
 int suser(kauth_cred_t cred, unsigned short *acflag);   /* 0 for root, else EPERM */
+int kauth_cred_issuser(kauth_cred_t cred);              /* 1 for root */
 
 void assert_wait(void *event, int interruptible);
 void assert_wait_timeout(void *event, int interruptible, uint32_t interval, uint64_t scale);
@@ -183,6 +184,9 @@ struct sysctl_oid {
 void fake_sysctl_register(struct sysctl_oid *oid);
 int sysctl_io_number(struct sysctl_req *req, long long value, size_t size, void *pointer, int *changed);
 int fake_sysctl_out(struct sysctl_req *req, const void *data, size_t size);
+/* what a handler calls for its value: an int at `pointer`, or a string in `size` bytes of room there */
+int sysctl_handle_int(struct sysctl_oid *oidp, void *pointer, int value, struct sysctl_req *req);
+int sysctl_handle_string(struct sysctl_oid *oidp, void *pointer, int size, struct sysctl_req *req);
 #define SYSCTL_OUT(req, p, l)   fake_sysctl_out(req, p, l)
 #define OID_AUTO (-1)
 #define CTLFLAG_RD 1

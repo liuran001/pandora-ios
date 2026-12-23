@@ -148,7 +148,7 @@ loader_log_lock_take(void)
  * ("dtouch: ", "dgpu: ", "hakios26: ", "exec: ") are copied here as they pass, and appended to the log on
  * the way out (the stock daemons' chatter can push them out of the ring in a minute).
  */
-#define LOADER_KEEP_SIZE (96 * 1024)
+#define LOADER_KEEP_SIZE (72 * 1024)
 static char     loader_keep[LOADER_KEEP_SIZE];
 static uint32_t loader_keep_len;
 static char     loader_keep_line[512];
@@ -267,6 +267,102 @@ loader_keep_wanted(const char *line)
 	return false;
 }
 
+/*
+ * The few events a report turns on, in a place of their own, each with the seconds since the start: an app's download and
+ * install, Wi-Fi's joins, crashes. The kept lines above are full of the drivers' within the first seconds of a run, and the
+ * ring holds the last minute or two of a chatty one.
+ */
+#define LOADER_EVENTS_SIZE (24 * 1024)
+#define LOADER_EVENT_MAX   240
+static char     loader_events[LOADER_EVENTS_SIZE];
+static uint32_t loader_events_len;
+
+static bool
+loader_line_has(const char *line, const char *word, bool at_start)
+{
+	do {
+		const char *l = line, *w = word;
+
+		while (*w != 0 && *l == *w) {
+			l++;
+			w++;
+		}
+		if (*w == 0) {
+			return true;
+		}
+	} while (!at_start && *line++ != 0);
+	return false;
+}
+
+/* (most: how many of a kind are taken, so that one of them cannot fill the place) */
+static bool
+loader_event_wanted(const char *line)
+{
+	static struct {
+		const char *word;
+		bool at_start;
+		uint16_t most, seen;
+	} kinds[] = {
+		{ "installerd: pubgprobe", true, 0, 0 },
+		{ "installerd: ", true, 80, 0 },
+		{ "wifid: ", true, 40, 0 },
+		{ "apple80211: the station says: the link", true, 20, 0 },
+		{ "nw: pk: the radio is up", true, 5, 0 },
+		{ "nw: pk: band: ", true, 40, 0 },
+		{ "nw: pk: awdl: ", true, 24, 0 },
+		{ "nw: pk: WMI hw mode ", true, 8, 0 },
+		{ "nw: pk: link: ", true, 12, 0 },
+		{ "nw: pk: selected ", true, 15, 0 },
+		{ "nw: pk: association: ", true, 15, 0 },
+		{ "nw: pk: connected ", true, 15, 0 },
+		{ "nw: pk: en0 link ", true, 15, 0 },
+		{ "nw: pk: no usable ", true, 10, 0 },
+		{ "pcie: Bluetooth's half is ", true, 2, 0 },
+		{ "hakios: crash ", true, 30, 0 },
+		{ "*** Terminating app", true, 15, 0 },
+		{ " ends by signal 9,", false, 0, 0 },
+		{ " ends by signal 15,", false, 0, 0 },
+		{ " ends by signal ", false, 30, 0 },
+		{ "AUTO-JOIN: Auto-join STARTED", false, 15, 0 },
+		{ "AUTO-JOIN: Auto-join COMPLETED", false, 15, 0 },
+		{ "AUTO-JOIN: Auto-join ABORTED", false, 10, 0 },
+		{ "user auto join state", false, 8, 0 },
+	};
+
+	for (unsigned i = 0; i < sizeof(kinds) / sizeof(kinds[0]); i++) {
+		if (loader_line_has(line, kinds[i].word, kinds[i].at_start)) {
+			if (kinds[i].seen >= kinds[i].most) {
+				return false;
+			}
+			kinds[i].seen++;
+			return true;
+		}
+	}
+	return false;
+}
+
+static void
+loader_event_add(const char *line)
+{
+	uint64_t hz = __builtin_arm_rsr64("CNTFRQ_EL0");
+	uint32_t s = hz != 0 ? (uint32_t)(__builtin_arm_rsr64("CNTVCT_EL0") / hz) : 0, n = loader_events_len;
+
+	if (n + LOADER_EVENT_MAX + 16 > LOADER_EVENTS_SIZE) {
+		return;
+	}
+	loader_events[n++] = '[';
+	for (uint32_t d = 100000; d != 0; d /= 10) {
+		loader_events[n++] = (char)('0' + s / d % 10);
+	}
+	loader_events[n++] = ']';
+	loader_events[n++] = ' ';
+	for (uint32_t i = 0; i < LOADER_EVENT_MAX && line[i] != 0; i++) {
+		loader_events[n++] = line[i];
+	}
+	loader_events[n++] = '\n';
+	loader_events_len = n;
+}
+
 /* (under the log's lock) one more character of the line being written */
 static void
 loader_keep_char(char c)
@@ -278,6 +374,9 @@ loader_keep_char(char c)
 		return;
 	}
 	loader_keep_line[loader_keep_line_len] = 0;
+	if (loader_event_wanted(loader_keep_line)) {
+		loader_event_add(loader_keep_line);
+	}
 	if (loader_keep_wanted(loader_keep_line) && loader_keep_len + loader_keep_line_len + 1 < LOADER_KEEP_SIZE) {
 		__builtin_memcpy(loader_keep + loader_keep_len, loader_keep_line, loader_keep_line_len);
 		loader_keep_len += loader_keep_line_len;
@@ -625,6 +724,12 @@ loader_return(void)
 	 * never happens. Append the buffer so the loader gets it either way.
 	 */
 	loader_log_linearize();
+	if (!loader_return_entered && loader_events_len != 0) {
+		loader_log_puts("\n--- events (seconds since the phone's start) ---\n");
+		for (uint32_t i = 0; i < loader_events_len; i++) {
+			loader_log_putc(loader_events[i]);
+		}
+	}
 	if (!loader_return_entered && loader_keep_len != 0) {
 		loader_log_puts("\n--- kept lines (dtouch, hakios26, exec) ---\n");
 		for (uint32_t i = 0; i < loader_keep_len; i++) {

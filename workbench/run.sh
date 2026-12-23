@@ -3,7 +3,16 @@
 # kernel's own source files (kernel/overlay), so it tests what the kernel compiles, built with the host's cc.
 #
 #   workbench/run.sh             all of them
+#   TESTS=arm workbench/run.sh   only the drivers' tests built for aarch64 (qemu-aarch64)
+#   TESTS=host workbench/run.sh  everything else
+# (the drivers' tests wait in real time, so the whole takes 17 minutes or more on GitHub: .github/workflows/check.yml runs
+# the two halves on a machine each)
 set -euo pipefail
+TESTS=${TESTS:-all}
+case $TESTS in
+all|host|arm) ;;
+*) echo "TESTS=$TESTS: all, host or arm" >&2; exit 2 ;;
+esac
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 CC=${CC:-cc}
 WORK=$(mktemp -d)
@@ -37,6 +46,7 @@ run() {
 	fi
 }
 
+if [ "$TESTS" != arm ]; then
 echo "== the repository's own checks (tools/check-links.py, tools/components.py)"
 outdated tools_test || { python3 "$HERE/tools_test.py" 2>&1 | tail -3 || failed=1; }
 outdated maintainers_test || { python3 "$HERE/maintainers_test.py" 2>&1 | tail -3 || failed=1; }
@@ -55,6 +65,7 @@ outdated device_test || { python3 "$HERE/device_test.py" 2>&1 | tail -3 || faile
 echo "== the boot image a phone is started with (arch/arm64/boot/mkboot.py)"
 outdated mkboot_test || { python3 "$HERE/mkboot_test.py" 2>&1 | tail -3 || failed=1; }
 outdated image_test || { python3 "$HERE/image_test.py" 2>&1 | tail -3 || failed=1; }
+fi
 # The tables the code under test is built with: the repository's own boards and the tests' phones
 # (workbench/devices), which stand in for real ones -- device
 # packages are not part of this repository.
@@ -64,6 +75,7 @@ BOARDS=$WORK/boards
 # (one touch driver includes a controller's firmware, which is not ours to publish: the stub the kernel's build has without it)
 (source "$HERE/../kernel/lib.sh" && focaltech_stub > "$BOARDS/focaltech_fw.h") || failed=1
 
+if [ "$TESTS" != arm ]; then
 # the loader with the generated platforms: it compiles without a warning and links (clang and lld, as
 # arch/arm64/boot/build.sh; left out where they are not installed)
 if command -v clang > /dev/null && command -v lld-link > /dev/null; then
@@ -144,6 +156,8 @@ run colour_test -I"$SRC" "$HERE/colour_test.c" -lm
 run half_test -I"$SRC" "$HERE/half_test.c" -lm
 run haptic_feel_test -I"$SRC/board" "$HERE/haptic_feel_test.c" -lm
 run light_colour_test -I"$HERE/../userland/userland/src" "$HERE/light_colour_test.c" -lm
+# (what the join never calls is left out by the linker)
+run peach_join_test -ffunction-sections -Wl,--gc-sections -I"$SRC/board" "$HERE/peach_join_test.c" "$SRC/board/PeachWmi.c"
 run awdl_send_test -I"$SRC/board" "$HERE/awdl_send_test.c" "$SRC/board/awdl_wire.c"
 run hotspot_core_test -std=gnu11 "$HERE/hotspot_core_test.c"
 run hotspot_radio_test -std=gnu11 -I"$HERE" "$HERE/hotspot_radio_test.c"
@@ -156,6 +170,8 @@ run synaptics_report_test -I"$SRC" "$HERE/synaptics_report_test.c"
 run var_store_test -I"$HERE/../lib/libmini" "$HERE/var_store_test.c"
 # process 1 (init/init.c), the same way, its files under a directory of the test's and its children only noted
 run init_test -I"$HERE/../lib/libmini" "$HERE/init_test.c"
+
+fi
 
 # the loader's parts that are plain C, and the drivers themselves against models of the hardware, one scenario a process; on the host, then built for
 # aarch64 and run under qemu-aarch64 when both are there (apt: gcc-aarch64-linux-gnu qemu-user)
@@ -187,12 +203,15 @@ for test in hid_keys_test bt_uart_test bt_hci_test bt_qca_test bt_queue_test bt_
 	outdated "$test" && continue
 	source=$HERE/$test.c
 	[ -f "$source" ] || source=$EXAMPLES/$test.c
-	echo "== $test (host${SANITIZE[0]:+, sanitizers})"
-	if "$CC" "${DRIVER_FLAGS[@]}" "${SANITIZE[@]}" "$source" -o "$WORK/$test"; then
-		scenarios "" "$WORK/$test"
-	else
-		failed=1
+	if [ "$TESTS" != arm ]; then
+		echo "== $test (host${SANITIZE[0]:+, sanitizers})"
+		if "$CC" "${DRIVER_FLAGS[@]}" "${SANITIZE[@]}" "$source" -o "$WORK/$test"; then
+			scenarios "" "$WORK/$test"
+		else
+			failed=1
+		fi
 	fi
+	[ "$TESTS" != host ] || continue
 	if command -v aarch64-linux-gnu-gcc > /dev/null && command -v qemu-aarch64 > /dev/null; then
 		echo "== $test (aarch64, qemu-aarch64)"
 		if aarch64-linux-gnu-gcc -static "${DRIVER_FLAGS[@]}" "$source" -o "$WORK/$test.a64"; then
@@ -202,8 +221,10 @@ for test in hid_keys_test bt_uart_test bt_hci_test bt_qca_test bt_queue_test bt_
 		fi
 	else
 		echo "== (no aarch64-linux-gnu-gcc or qemu-aarch64: the aarch64 run is left out)"
+		[ "$TESTS" != arm ] || failed=1
 	fi
 done
+[ "$TESTS" != arm ] || exit "$failed"
 
 # /private/var's store on flash (fs/ramfs/ramfs_flash.h) with ramfs.c's nodes and their helpers, cut out of the real
 # file (from RAMFS_MAX_NAME to the include of ramfs_flash.h); its own kernel includes are empty files here. On the host,

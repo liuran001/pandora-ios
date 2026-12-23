@@ -2946,16 +2946,20 @@ new_perform_fetch(id self, SEL _cmd, long attempt, id account, id front)
 
 	say("hakios: store: BAG FETCH attempt %ld, storefront %s, account %s\n", attempt,
 	    text_of(front, two, sizeof(two)), text_of(account, one, sizeof(one)));
-	for (size_t i = 0; i < replacement_count(); i++) {
-		if (!replacements[i].done) {
-			say("hakios: store: NOT TAKEN %c[%s %s]\n", replacements[i].class_method ? '+' : '-',
-			    replacements[i].class_name, replacements[i].selector);
+	if (noisy("HAKIOS_TRACE_BAG")) {
+		for (size_t i = 0; i < replacement_count(); i++) {
+			if (!replacements[i].done) {
+				say("hakios: store: NOT TAKEN %c[%s %s]\n", replacements[i].class_method ? '+' : '-',
+				    replacements[i].class_name, replacements[i].selector);
+			}
 		}
 	}
 	promise = old_perform_fetch(self, _cmd, attempt, account, front);
 	returned[COUNT_performFetch]++;
 	note_label(promise, "THE BAG FETCH", NULL);
-	say("hakios: store: BAG FETCH returned %s\n", promise != NULL ? "a promise" : "(nil)");
+	if (noisy("HAKIOS_TRACE_BAG")) {
+		say("hakios: store: BAG FETCH returned %s\n", promise != NULL ? "a promise" : "(nil)");
+	}
 	return promise;
 }
 
@@ -3000,6 +3004,9 @@ new_perform_request_block(id self, SEL _cmd, id request, id completion)
 static void
 say_resume(id task, const char *where)
 {
+	if (!noisy("HAKIOS_TRACE_NET")) {
+		return;
+	}
 	char buffer[320];
 	id request = ((id (*)(id, SEL))objc_msgSend)(task, sel_registerName("originalRequest"));
 
@@ -3123,7 +3130,9 @@ proxy_rewrite_at_resume(id task)
 
 		if (((bool (*)(id, SEL, SEL))objc_msgSend)(task, sel_registerName("respondsToSelector:"), th3)) {
 			((void (*)(id, SEL, bool))objc_msgSend)(task, th3, false);
-			say("hakios: store: catalog task HTTP/3 off (%s)\n", u);
+			if (noisy("HAKIOS_TRACE_NET")) {
+				say("hakios: store: catalog task HTTP/3 off (%s)\n", u);
+			}
 		}
 	}
 	if (!host_should_be_proxied(u)) {
@@ -4376,7 +4385,7 @@ new_akbag_bool(id self, SEL cmd, id key)
 	akbag_note("boolForKey:", key);
 	if (on != NULL && *on != '0' && key != NULL && me != NULL && strcmp(me, "AppStore") == 0) {
 		text_of(key, kb, sizeof(kb));
-		if (shown < 80) {
+		if (noisy("HAKIOS_TRACE_BAG") && shown < 80) {
 			shown++;
 			say("hakios: store: akbag boolForKey \"%s\"\n", kb);
 		}
@@ -4766,7 +4775,9 @@ new_mreq_setURL(id self, SEL _cmd, id url)
 	 * the proxy rewrote the URL. */
 	if (catalog) {
 		disable_http3(self);
-		say("hakios: store: catalog request HTTP/3 off (%s)\n", u);
+		if (noisy("HAKIOS_TRACE_NET")) {
+			say("hakios: store: catalog request HTTP/3 off (%s)\n", u);
+		}
 	}
 	{
 		const char *nosso = knob("HAKIOS_NO_APPSSO");
@@ -6254,16 +6265,29 @@ static void
 hook_ams_log(void)
 {
 	static bool done, said;
-	const char *on = knob("HAKIOS_MUTE_AMS_LOG");
-	MSHookFunction_t hook = substrate_hook();
+	const char *on;
+	MSHookFunction_t hook;
+	void *anchor;
+	const unsigned int *target;
+
+	if (done) {
+		return;
+	}
+	on = knob("HAKIOS_MUTE_AMS_LOG");
+	if (on == NULL || *on == '0') {
+		done = true;
+		return;
+	}
+	hook = substrate_hook();
+	if (hook == NULL || slide == 0) {
+		return;
+	}
 	/*
 	 * Only once AppleMediaServicesKitInternal is in the process: its Swift symbols are exported, so
 	 * dlsym of one of them is both the question "is it here" and a second opinion on the slide.
 	 */
-	void *anchor = dlsym(RTLD_DEFAULT, "$s29AppleMediaServicesKitInternal0B7AccountVyACSo9ACAccountCKcfC");
-	const unsigned int *target;
-
-	if (done || on == NULL || *on == '0' || hook == NULL || slide == 0 || anchor == NULL) {
+	anchor = dlsym(RTLD_DEFAULT, "$s29AppleMediaServicesKitInternal0B7AccountVyACSo9ACAccountCKcfC");
+	if (anchor == NULL) {
 		return;
 	}
 	target = (const unsigned int *)(0x1ab7b2244UL + slide);
@@ -6416,11 +6440,24 @@ static void
 hook_first_unlock(void)
 {
 	static bool done;
-	const char *on = knob("HAKIOS_UNLOCKED");
-	MSHookFunction_t hook = substrate_hook();
-	void *target = dlsym(RTLD_DEFAULT, "MKBDeviceUnlockedSinceBoot");
+	const char *on;
+	MSHookFunction_t hook;
+	void *target;
 
-	if (done || hook == NULL || target == NULL || on == NULL || *on == '0') {
+	if (done) {
+		return;
+	}
+	on = knob("HAKIOS_UNLOCKED");
+	if (on == NULL || *on == '0') {
+		done = true;
+		return;
+	}
+	hook = substrate_hook();
+	if (hook == NULL) {
+		return;
+	}
+	target = dlsym(RTLD_DEFAULT, "MKBDeviceUnlockedSinceBoot");
+	if (target == NULL) {
 		return;
 	}
 	done = true;
@@ -7055,19 +7092,26 @@ static void
 hook_bootstrap(void)
 {
 	static bool done;
-	const char *on = knob("HAKIOS_TRACE_BOOTSTRAP");
-	const char *track = knob("HAKIOS_TRACK_PROMISES");
-	const char *tspy = knob("HAKIOS_TYPE_SPY");
-	const char *cspy = knob("HAKIOS_CONT_SPY");
-	bool want = (on != NULL && *on != '0') || (track != NULL && *track != '0')
-	    || (tspy != NULL && *tspy != '0') || (cspy != NULL && *cspy != '0');
-	MSHookFunction_t hook = substrate_hook();
-	const char *me = who_i_am();
+	const char *on, *track, *tspy, *cspy, *me;
+	bool want;
+	MSHookFunction_t hook;
 
-	if (done || !want || hook == NULL || slide == 0) {
+	if (done) {
 		return;
 	}
-	if (me == NULL || strcmp(me, "AppStore") != 0) {
+	on = knob("HAKIOS_TRACE_BOOTSTRAP");
+	track = knob("HAKIOS_TRACK_PROMISES");
+	tspy = knob("HAKIOS_TYPE_SPY");
+	cspy = knob("HAKIOS_CONT_SPY");
+	want = (on != NULL && *on != '0') || (track != NULL && *track != '0')
+	    || (tspy != NULL && *tspy != '0') || (cspy != NULL && *cspy != '0');
+	me = who_i_am();
+	if (!want || me == NULL || strcmp(me, "AppStore") != 0) {
+		done = true;
+		return;
+	}
+	hook = substrate_hook();
+	if (hook == NULL || slide == 0) {
 		return;
 	}
 	/* only once AppStoreKit is in the process. (27.0: ASKRebootstrapCoordinator is a PROTOCOL there, so
@@ -7204,27 +7248,40 @@ hook_no_fairplayd(void)
 static void
 hook_fairplay(void)
 {
-	const char *off = knob("HAKIOS_NO_FAIRPLAY_HOOK");
-	MSHookFunction_t hook = substrate_hook();
-	/*
-	 * dlsym never finds it: _AMSFairPlayGetDeviceType is in AppleMediaServices' local symbols, not its
-	 * exports (the name is in the cache's symbol table, which is why a2s prints it). So it is taken at
-	 * its address, 0x18c912aa4 unslid on 24B119, the same way inj26.sh takes SpringBoard's methods --
-	 * and only when the shared cache is where this build's is, which is what the slide is measured from.
-	 */
-	void *target = dlsym(RTLD_DEFAULT, "AMSFairPlayGetDeviceType");
-
-	if (target == NULL && slide != 0 && objc_getClass("AMSUserAgent") != Nil) {
-		target = (void *)(0x18c8ebc58UL + slide);        /* 27.0 (24B119: 0x18c912aa4) */
-		if (!code_starts_function(target)) { target = NULL; }
-	}
-
 	static bool said, done;
+	const char *off;
+	MSHookFunction_t hook;
+	void *target = NULL;
 
 	if (done) {
 		return;
 	}
-	if ((off != NULL && *off != '0') || hook == NULL || target == NULL) {
+	off = knob("HAKIOS_NO_FAIRPLAY_HOOK");
+	if (off != NULL && *off != '0') {
+		if (!said) {
+			said = true;
+			say("hakios: store: FairPlay's own function is NOT replaced yet (asked not to)\n");
+		}
+		done = true;
+		return;
+	}
+	hook = substrate_hook();
+	if (hook != NULL && objc_getClass("AMSUserAgent") != Nil) {
+		/*
+		 * dlsym never finds it: _AMSFairPlayGetDeviceType is in AppleMediaServices' local symbols, not its
+		 * exports (the name is in the cache's symbol table, which is why a2s prints it). So it is taken at
+		 * its address, 0x18c8ebc58UL + slide on 27.0, only once AppleMediaServices is loaded.
+		 */
+		if (slide != 0) {
+			target = (void *)(0x18c8ebc58UL + slide);        /* 27.0 (24B119: 0x18c912aa4) */
+			if (!code_starts_function(target)) { target = NULL; }
+		}
+		if (target == NULL) {
+			target = dlsym(RTLD_DEFAULT, "AMSFairPlayGetDeviceType");
+		}
+	}
+
+	if (hook == NULL || target == NULL) {
 		/*
 		 * AppleMediaServices is not in the process when a library dyld inserted is initialized, so
 		 * this is tried again from image_added as each image arrives -- before that image's own
@@ -7233,11 +7290,8 @@ hook_fairplay(void)
 		if (!said) {
 			said = true;
 			say("hakios: store: FairPlay's own function is NOT replaced yet (%s)\n",
-			    off != NULL && *off != '0' ? "asked not to" : hook == NULL ? "no substrate"
+			    hook == NULL ? "no substrate"
 			    : "AppleMediaServices is not loaded yet; will try again as images arrive");
-		}
-		if (off != NULL && *off != '0') {
-			done = true;
 		}
 		return;
 	}
@@ -7385,9 +7439,12 @@ static id (*old_xpc_init)(id, SEL, id, unsigned long);
 static id
 new_xpc_init(id self, SEL cmd, id name, unsigned long options)
 {
-	char text[160];
+	if (noisy("HAKIOS_TRACE_XPC")) {
+		char text[160];
 
-	say("hakios: store: XPC connection to %s\n", name != NULL ? text_of(name, text, sizeof(text)) : "(no name)");
+		say("hakios: store: XPC connection to %s\n",
+		    name != NULL ? text_of(name, text, sizeof(text)) : "(no name)");
+	}
 	return old_xpc_init(self, cmd, name, options);
 }
 
@@ -9147,7 +9204,9 @@ new_add_storefront_header(id self, SEL cmd, void *request, void *account, void *
 	if (url != NULL) {
 		text_of(url, text, sizeof(text));
 	}
-	say("hakios: store: STOREFRONT header step for %.140s, bag %s\n", text, bag != NULL ? "given" : "(nil)");
+	if (noisy("HAKIOS_TRACE_NET")) {
+		say("hakios: store: STOREFRONT header step for %.140s, bag %s\n", text, bag != NULL ? "given" : "(nil)");
+	}
 	if (strstr(text, "apiToken") != NULL && old_add_absinthe != NULL) {
 		void *use = bag != NULL ? bag : (void *)seen_bag;
 
@@ -9172,14 +9231,16 @@ static id (*old_add_guid_promise)(id, SEL, void *, void *, BOOL);
 static id
 new_add_guid_promise(id self, SEL cmd, void *request, void *promise, BOOL preserve)
 {
-	id url = request != NULL ? ((id (*)(id, SEL))objc_msgSend)((id)request, sel_registerName("URL")) : NULL;
-	char text[300] = "(no URL)";
+	if (noisy("HAKIOS_TRACE_NET")) {
+		id url = request != NULL ? ((id (*)(id, SEL))objc_msgSend)((id)request, sel_registerName("URL")) : NULL;
+		char text[300] = "(no URL)";
 
-	if (url != NULL) {
-		text_of(url, text, sizeof(text));
+		if (url != NULL) {
+			text_of(url, text, sizeof(text));
+		}
+		say("hakios: store: a request is being built: %.200s (bag promise %s)\n", text,
+		    promise != NULL ? "given" : "NOT given");
 	}
-	say("hakios: store: a request is being built: %.200s (bag promise %s)\n", text,
-	    promise != NULL ? "given" : "NOT given");
 	id ret = old_add_guid_promise(self, cmd, request, promise, preserve);
 	watch_decoration("guid.promise", request, ret);
 	return ret;
@@ -9193,13 +9254,15 @@ new_add_guid(id self, SEL cmd, void *request, void *bag, BOOL preserve)
 	 * addition as bag was not provided" without saying for what, and the request it is talking about
 	 * is the one the App Store is trying to make -- so it is named here.
 	 */
-	id url = request != NULL ? ((id (*)(id, SEL))objc_msgSend)((id)request, sel_registerName("URL")) : NULL;
-	char text[300] = "(no URL)";
+	if (noisy("HAKIOS_TRACE_NET")) {
+		id url = request != NULL ? ((id (*)(id, SEL))objc_msgSend)((id)request, sel_registerName("URL")) : NULL;
+		char text[300] = "(no URL)";
 
-	if (url != NULL) {
-		text_of(url, text, sizeof(text));
+		if (url != NULL) {
+			text_of(url, text, sizeof(text));
+		}
+		say("hakios: store: a request is being built: %.200s (bag %s)\n", text, bag != NULL ? "given" : "NOT given");
 	}
-	say("hakios: store: a request is being built: %.200s (bag %s)\n", text, bag != NULL ? "given" : "NOT given");
 	keep_bag((id)bag, "the GUID step");
 	id ret = old_add_guid(self, cmd, request, bag, preserve);
 	watch_decoration("guid.parameter", request, ret);
@@ -9287,9 +9350,11 @@ new_add_absinthe(id self, SEL cmd, void *request, void *buy_params, void *bag, B
 		text_of(url, urltext, sizeof(urltext));
 	}
 	if (bag == NULL && seen_bag != NULL) {
-		say("hakios: store: ABSINTHE step for %.120s had NO bag: handed the kept one\n", urltext);
+		if (noisy("HAKIOS_TRACE_NET")) {
+			say("hakios: store: ABSINTHE step for %.120s had NO bag: handed the kept one\n", urltext);
+		}
 		bag = (void *)seen_bag;
-	} else {
+	} else if (noisy("HAKIOS_TRACE_NET")) {
 		say("hakios: store: ABSINTHE step for %.120s, bag %s, remote signing %d\n", urltext,
 		    bag != NULL ? "given" : "(nil) and none kept", remote_signing ? 1 : 0);
 	}
@@ -9321,7 +9386,9 @@ new_data_task_promise(id self, SEL _cmd, id request)
 	}
 	promise = old_data_task_promise(self, _cmd, request);
 	returned[COUNT_dataTaskPromise]++;
-	say("hakios: store: STEP dataTaskPromiseWithRequest: -> %s\n", text_of(promise, buffer, sizeof(buffer)));
+	if (noisy("HAKIOS_TRACE_NET")) {
+		say("hakios: store: STEP dataTaskPromiseWithRequest: -> %s\n", text_of(promise, buffer, sizeof(buffer)));
+	}
 	return promise;
 }
 
@@ -9334,7 +9401,9 @@ new_data_task(id self, SEL _cmd, id request)
 	entered[COUNT_dataTask]++;
 	task = old_data_task(self, _cmd, request);
 	returned[COUNT_dataTask]++;
-	say("hakios: store: STEP dataTaskWithRequest: -> %s\n", text_of(task, buffer, sizeof(buffer)));
+	if (noisy("HAKIOS_TRACE_NET")) {
+		say("hakios: store: STEP dataTaskWithRequest: -> %s\n", text_of(task, buffer, sizeof(buffer)));
+	}
 	return task;
 }
 
@@ -9377,7 +9446,9 @@ new_##name(id self, SEL cmd, void *a) \
 { \
 	unsigned n = step_in(COUNT_##name); \
 	void *result = old_##name(self, cmd, a); \
-	say("hakios: store: #%u is for promise %p\n", n, (void *)self); \
+	if (noisy("HAKIOS_TRACE_STEPS")) { \
+		say("hakios: store: #%u is for promise %p\n", n, (void *)self); \
+	} \
 	step_out(COUNT_##name, n, result != NULL); \
 	return result; \
 }
@@ -10326,11 +10397,16 @@ static void
 set_resident_invalid(void)
 {
 	static bool done;
-	const char *on = knob("HAKIOS_RESIDENT_INVALID");
-	const char *me = who_i_am();
+	const char *on, *me;
 	id ud, std, key;
 
-	if (done || on == NULL || *on == '0' || me == NULL || strcmp(me, "AppStore") != 0) {
+	if (done) {
+		return;
+	}
+	on = knob("HAKIOS_RESIDENT_INVALID");
+	me = who_i_am();
+	if (on == NULL || *on == '0' || me == NULL || strcmp(me, "AppStore") != 0) {
+		done = true;
 		return;
 	}
 	if (objc_getClass("NSUserDefaults") == NULL || objc_getClass("NSString") == NULL) {
@@ -10727,8 +10803,22 @@ hakios_store_init(void)
 		say("hakios: store(%s): ours is in, storefront to answer with is %s, anisette primitive %s%s\n",
 		    name, wanted != NULL ? wanted : STOREFRONT, ssv_anisette != NULL ? "found" : "NOT found",
 		    watch_only ? ", AND NOTHING IS REPLACED (HAKIOS_NO_HOOKS)" : "");
+		if (!watch_only && storefront != NULL && CFStringHasPrefix(storefront, CFSTR("143465-19,")) &&
+		    strcmp(name, "AppStore") == 0) {
+			CFStringRef langs[2] = { CFSTR("zh-Hans-CN"), CFSTR("zh-Hans") };
+			CFArrayRef langArr = CFArrayCreate(kCFAllocatorDefault, (const void **)langs, 2, &kCFTypeArrayCallBacks);
+			if (langArr != NULL) {
+				CFPreferencesSetAppValue(CFSTR("AppleLanguages"), langArr, kCFPreferencesCurrentApplication);
+				CFRelease(langArr);
+			}
+			CFPreferencesSetAppValue(CFSTR("AppleLocale"), CFSTR("zh_CN"), kCFPreferencesCurrentApplication);
+			CFPreferencesAppSynchronize(kCFPreferencesCurrentApplication);
+			say("hakios: store(AppStore): preferred language pinned to zh-Hans-CN / zh_CN\n");
+		}
 	}
-	hook_xpc_sessions();
+	if (noisy("HAKIOS_TRACE_XPC")) {
+		hook_xpc_sessions();
+	}
 	{
 		pthread_t thread;
 

@@ -1553,6 +1553,13 @@ op_run_pass(id me)
 					}
 				}
 				grid[row][col] = 3;
+				if (k >= of) {
+					for (int r = 0; r < 3; r++) {
+						for (int c = 0; c < 3; c++) {
+							grid[r][c] = 3;
+						}
+					}
+				}
 				NSMutableArray *rows = [NSMutableArray array];
 				for (int r = 0; r < 3; r++) {
 					[rows addObject:@[ @(grid[r][0]), @(grid[r][1]), @(grid[r][2]) ]];

@@ -32,6 +32,7 @@ fi
 echo "ea8863f095a0136388694e5a6063afd9bb7650e30243dd6251af59c5ce5601f4  $archive" | sha256sum -c -
 tar -xzf "$archive"
 patch -d unicorn-2.1.4 -p1 < ipatool/tools/patches/unicorn-ios.patch
+if [ -n "${UNICORN_PATCH:-}" ]; then patch -d unicorn-2.1.4 -p1 < "$UNICORN_PATCH"; fi
 
 # Unicorn's configure invokes the compiler directly, without CMake's flags.
 export SDK LD64

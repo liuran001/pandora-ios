@@ -300,6 +300,13 @@ fi
 # (ios-hyper) Turnip, the GPU's Vulkan driver (components/metal/tools: the Mesa build), when it has been built
 [ -f "$OBJ/libvulkan_freedreno.dylib" ] && cp "$OBJ/libvulkan_freedreno.dylib" "$T/lib/libvulkan_freedreno.dylib"
 python3 "$RN/../components/opengl/fat-arm64.py" "$T/lib/libvulkan_freedreno.dylib"
+# (upstream 2026-12-22) unfairplay with --extract-dir, taken by installerd before the system image's older one
+[ -f "$OBJ/system-extra/usr/local/bin/unfairplay" ] && install -m 0755 "$OBJ/system-extra/usr/local/bin/unfairplay" "$T/bin/unfairplay"
+# ipatool only when asked (BUNDLE_IPATOOL=1): it is 45 MB, the system image has it (/usr/local/bin), and with it here the kernel and
+# this root are more than the 64 MB the loader takes (issue #20)
+if [ "${BUNDLE_IPATOOL:-0}" != 0 ] && [ -f "$OBJ/system-extra/usr/local/bin/ipatool" ]; then
+	install -m 0755 "$OBJ/system-extra/usr/local/bin/ipatool" "$T/bin/ipatool"
+fi
 
 # mkjobs.py looks for the cryptexes beside the root filesystem, as ios165/ has them
 S=$IOS/jobsrc
@@ -468,8 +475,10 @@ PY
 # (popsicle, 2026-11-25) Four that end by themselves at every start and are asked for again and again (16 starts each in
 # 12 minutes, boot-b8-1602.log): fileindexerd ("Failed to init after preparing dependencies", ENODEV), SafariBookmarksSyncAgent
 # (a nil path), safetyalertsd (a nil object), cryptexd (a trap; a job of other boot modes). What they serve never worked here.
+# (upstream 2026-12-18) findmydeviced aborts 25-30 times in 10 minutes without Apple's hardware lock; off with findmybeaconingd.
 for job in com.apple.ScreenTimeAgent com.apple.airplayd com.apple.PerfPowerServices \
-    com.apple.fileindexerd com.apple.SafariBookmarksSyncAgent com.apple.safetyalertsd com.apple.security.cryptexd; do
+    com.apple.fileindexerd com.apple.SafariBookmarksSyncAgent com.apple.safetyalertsd com.apple.security.cryptexd \
+    com.apple.icloud.findmydeviced com.apple.findmy.findmybeaconingd; do
 	rm -f "$J/$job.plist" && echo "  no job $job"
 done
 # Settings > Battery (2026-12-22): the page's data is the power log's, which only PerfPowerServices writes; without it the page

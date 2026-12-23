@@ -199,13 +199,25 @@ every_one(void)
 	stuck = 10;
 	cable_mv = 0;
 	screen = 0;
-	start("idle_save=0 idle_probe=2");
+	start("idle_save=0 idle_probe=3");
 	CHECK(soon("the probe is through", 40000), "%s", log_text);
 	check_all_back();
 	CHECK(logged("idle: pcie-l1: not to be had here") && said_worth("pcie-l1") == 99999, "refused");
 	CHECK(logged("idle: cluster: it stopped taking") && said_worth("cluster") == 99999 && made[10] == 1, "not made again");
 	CHECK(abs(said_worth("scan") + 400) < 30 && abs(said_worth("gpu-gating") + 60) < 30, "%s", log_text);
 	CHECK(together_seen == 9, "%u at once at the end", together_seen);
+}
+
+/* the cores' retention state restarted another port's SM8850 tablet: idle_probe=2 leaves it out */
+static void
+without_the_cluster(void)
+{
+	cable_mv = 0;
+	screen = 0;
+	start("idle_save=0 idle_probe=2");
+	CHECK(soon("the probe is through", 40000), "%s", log_text);
+	check_all_back();
+	CHECK(made[9] == 2 && made[10] == 0, "gpu-gating %u times, cluster %u", made[9], made[10]);
 }
 
 static void
@@ -393,7 +405,7 @@ int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenario[] = {
-		{ "sum", sum }, { "off", off }, { "sure_ones", sure_ones }, { "every_one", every_one }, { "screen_goes_on", screen_goes_on },
+		{ "sum", sum }, { "off", off }, { "sure_ones", sure_ones }, { "every_one", every_one }, { "without_the_cluster", without_the_cluster }, { "screen_goes_on", screen_goes_on },
 		{ "cable_pulled", cable_pulled }, { "no_gauge", no_gauge }, { "who_slept", who_slept },
 		{ "savings_by_themselves", savings_by_themselves }, { "savings_by_boot_arg", savings_by_boot_arg },
 		{ "savings_refused", savings_refused }, { "savings_after_the_probe", savings_after_the_probe },

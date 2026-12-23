@@ -36,6 +36,7 @@ extern int proc_name(int pid, void *buffer, uint32_t buffersize);
 #include <fcntl.h>
 #include <pthread.h>
 #include <spawn.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -48,6 +49,7 @@ extern int proc_name(int pid, void *buffer, uint32_t buffersize);
 #include <zlib.h>
 #include "zipread.h"
 #include "../apple-id/src/storepriv.h"
+#include "../common/hakios_text.h"
 
 extern char **environ;
 int proc_pidpath(int pid, void *buffer, uint32_t buffersize);
@@ -308,9 +310,20 @@ static long zip_extract(NSString *path, NSString *dest)
 		if (zr_le32(z + i) == 0x06054b50) { eocd = i; break; }
 	}
 	long files = 0;
-	uint64_t since_commit = 0;
 	const char *why = NULL;
 	NSMutableArray *links = [NSMutableArray array];
+	NSMutableSet *dirs = [NSMutableSet set];
+	typedef struct {
+		uint64_t data, csize, usize;
+		uint16_t method;
+		mode_t mode;
+		const char *outPath;
+		const char *entryName;
+	} unpack_job_t;
+	size_t jobCap = 256, jobCnt = 0;
+	unpack_job_t *jobs = malloc(jobCap * sizeof(*jobs));
+	NSMutableArray<NSString *> *ownedStrings = [NSMutableArray array];
+	if (jobs == NULL) why = "out of memory";
 	if (eocd < 0) why = "no zip directory";
 	uint64_t count = 0, cd = 0;
 	if (why == NULL) {
@@ -349,13 +362,20 @@ static long zip_extract(NSString *path, NSString *dest)
 		mode_t mode = (made >> 8) == 3 ? (mode_t)(ext >> 16) : 0;
 		NSString *out = [dest stringByAppendingPathComponent:name];
 		if ([name hasSuffix:@"/"] || S_ISDIR(mode)) {
-			[fm createDirectoryAtPath:out withIntermediateDirectories:YES attributes:nil error:nil];
+			if (![dirs containsObject:out]) {
+				[dirs addObject:out];
+				[fm createDirectoryAtPath:out withIntermediateDirectories:YES attributes:nil error:nil];
+			}
 			continue;
 		}
 		if (local + 30 > size) { why = "broken entry"; break; }
 		uint64_t data = local + 30 + zr_le16(z + local + 26) + zr_le16(z + local + 28);
 		if (data > size || csize > size - data) { why = "an entry past the end of the IPA"; break; }
-		[fm createDirectoryAtPath:out.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
+		NSString *parent = out.stringByDeletingLastPathComponent;
+		if (![dirs containsObject:parent]) {
+			[dirs addObject:parent];
+			[fm createDirectoryAtPath:parent withIntermediateDirectories:YES attributes:nil error:nil];
+		}
 		if (S_ISLNK(mode)) {
 			if (usize == 0 || usize > 1024) { why = "a strange symbolic link"; break; }
 			char tmpl[] = "/var/tmp/installerd-link-XXXXXX";
@@ -370,27 +390,69 @@ static long zip_extract(NSString *path, NSString *dest)
 			[links addObject:@[ out, to ]];
 			continue;
 		}
-		int o = open(out.fileSystemRepresentation, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
-		if (o < 0) { fprintf(stderr, "installerd: unpack: %s: %s\n", name.UTF8String, strerror(errno)); why = "a file that cannot be written"; break; }
-		int r = unpack_data(z + data, csize, usize, method, o);
-		/* (12-09) as installd: readable by the app (mobile) whatever the IPA says -- AC Mirage's ShaderData.bin came out
-		   unreadable (EACCES) with the IPA's own mode, and the game crashed on the empty read */
-		mode_t perm = (mode & 0111) ? 0755 : 0644;
-		fchmod(o, perm);
-		close(o);
-		if (r != 0) { fprintf(stderr, "installerd: unpack: %s (method %u) does not unpack\n", name.UTF8String, method); why = "an entry that does not unpack"; break; }
-		if ((perm & 0111) == 0 && is_macho(out)) chmod(out.fileSystemRepresentation, 0755);
-		files++;
-		/* (11-26) /private/var is ramfs on flash: what is written stays in memory until a commit (every 30 s, or at 256 MB
-		   of dirty pages). Spotify/X/Stremio unpacked in one go ran the phone out of pages -- jetsam VMPAGESHORTAGE took
-		   backboardd, a respring. A commit every 64 MB unpacked (kern.ramfs_flash_commit; nothing on another file system) */
-		since_commit += usize;
-		if (since_commit >= (64u << 20)) {
-			int one = 1;
-			sysctlbyname("kern.ramfs_flash_commit", NULL, NULL, &one, sizeof(one));
-			since_commit = 0;
+		if (jobCnt == jobCap) {
+			jobCap *= 2;
+			unpack_job_t *more = realloc(jobs, jobCap * sizeof(*jobs));
+			if (more == NULL) { why = "out of memory"; break; }
+			jobs = more;
 		}
+		[ownedStrings addObject:out];
+		[ownedStrings addObject:name];
+		jobs[jobCnt++] = (unpack_job_t){
+			.data = data, .csize = csize, .usize = usize, .method = method, .mode = mode,
+			.outPath = out.fileSystemRepresentation, .entryName = name.UTF8String,
+		};
 	}
+	if (why == NULL && jobCnt > 0) {
+		__block atomic_int failed = 0;
+		__block const char *errWhy = NULL;
+		__block atomic_ullong sinceCommit = 0;
+		__block atomic_long doneFiles = 0;
+		dispatch_semaphore_t sem = dispatch_semaphore_create(4);
+		dispatch_group_t grp = dispatch_group_create();
+		dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+		for (size_t i = 0; i < jobCnt; i++) {
+			if (atomic_load(&failed)) break;
+			dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+			unpack_job_t jb = jobs[i];
+			dispatch_group_async(grp, q, ^{
+				@autoreleasepool {
+					if (!atomic_load(&failed)) {
+						int o = open(jb.outPath, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
+						if (o < 0) {
+							fprintf(stderr, "installerd: unpack: %s: %s\n", jb.entryName, strerror(errno));
+							errWhy = "a file that cannot be written";
+							atomic_store(&failed, 1);
+						} else {
+							int r = unpack_data(z + jb.data, jb.csize, jb.usize, jb.method, o);
+							mode_t perm = (jb.mode & 0111) ? 0755 : 0644;
+							fchmod(o, perm);
+							close(o);
+							if (r != 0) {
+								fprintf(stderr, "installerd: unpack: %s (method %u) does not unpack\n", jb.entryName, jb.method);
+								errWhy = "an entry that does not unpack";
+								atomic_store(&failed, 1);
+							} else {
+								if ((perm & 0111) == 0 && is_macho(@(jb.outPath))) chmod(jb.outPath, 0755);
+								atomic_fetch_add(&doneFiles, 1);
+								/* Keep 64 MB ramfs-flash commit pacing to prevent VMPAGESHORTAGE on large IPAs */
+								unsigned long long acc = atomic_fetch_add(&sinceCommit, jb.usize) + jb.usize;
+								if (acc >= (64u << 20) && atomic_exchange(&sinceCommit, 0) >= (64u << 20)) {
+									int one = 1;
+									sysctlbyname("kern.ramfs_flash_commit", NULL, NULL, &one, sizeof(one));
+								}
+							}
+						}
+					}
+				}
+				dispatch_semaphore_signal(sem);
+			});
+		}
+		dispatch_group_wait(grp, DISPATCH_TIME_FOREVER);
+		if (atomic_load(&failed)) why = errWhy ?: "unpack failed";
+		files = atomic_load(&doneFiles);
+	}
+	free(jobs);
 	for (NSArray *l in links) {
 		if (why == NULL && symlink([l[1] fileSystemRepresentation], [l[0] fileSystemRepresentation]) != 0) why = "a symbolic link that cannot be made";
 	}
@@ -404,7 +466,7 @@ static long zip_extract(NSString *path, NSString *dest)
 
 /* the entitlements in a Mach-O's code signature (arm64 slice of a fat one), or nil */
 static uint32_t be32(const uint8_t *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
-static NSDictionary *entitlements_of(NSString *path)
+static NSData *raw_entitlements_blob(NSString *path)
 {
 	NSData *d = [NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:nil];
 	const uint8_t *b = d.bytes;
@@ -437,15 +499,21 @@ static NSDictionary *entitlements_of(NSString *path)
 				const uint8_t *e = b + sig + at;
 				uint32_t len = be32(e + 4);
 				if (be32(e) != 0xfade7171 || len < 8 || sig + at + len > n) return nil;
-				id plist = [NSPropertyListSerialization propertyListWithData:[NSData dataWithBytes:e + 8 length:len - 8]
-				    options:0 format:NULL error:nil];
-				return [plist isKindOfClass:[NSDictionary class]] ? plist : nil;
+				return [NSData dataWithBytes:e + 8 length:len - 8];
 			}
 			return nil;
 		}
 		lc += cmdsize;
 	}
 	return nil;
+}
+
+static NSDictionary *entitlements_of(NSString *path)
+{
+	NSData *blob = raw_entitlements_blob(path);
+	if (blob == nil || blob.length == 0) return nil;
+	id plist = [NSPropertyListSerialization propertyListWithData:blob options:0 format:NULL error:nil];
+	return [plist isKindOfClass:[NSDictionary class]] ? plist : nil;
 }
 
 /* ---- registration with LaunchServices, as uicache -p / TrollStore do (data, plug-in and group containers through
@@ -663,20 +731,53 @@ static int fakesign(NSString *app, NSString *tmp)
 		NSUInteger a = x.pathComponents.count, b = y.pathComponents.count;
 		return a > b ? NSOrderedAscending : a < b ? NSOrderedDescending : NSOrderedSame;
 	}];
-	NSString *ent = [tmp stringByAppendingPathComponent:@"ent.plist"];
-	int n = 0;
-	for (NSString *p in machos) {
-		run(@[ @(LDID), @"-e", p ], ent);
-		NSData *e = [NSData dataWithContentsOfFile:ent];
-		BOOL has = e.length > 20 && [NSPropertyListSerialization propertyListWithData:e options:0 format:NULL error:nil] != nil;
-		int r = run(@[ @(LDID), has ? [@"-S" stringByAppendingString:ent] : @"-S", p ], nil);
-		if (r != 0) {
-			fprintf(stderr, "installerd: ldid failed (%d) on %s\n", r, p.lastPathComponent.UTF8String);
-			return -1;
-		}
-		n++;
+	NSUInteger total = machos.count;
+	if (total == 0) {
+		return 0;
 	}
-	return n;
+	__block atomic_int done = 0;
+	__block atomic_int failed = 0;
+	dispatch_semaphore_t sem = dispatch_semaphore_create(6);
+	dispatch_group_t grp = dispatch_group_create();
+	dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+	dispatch_queue_t progQ = dispatch_queue_create("com.ioshyper.installerd.prog", DISPATCH_QUEUE_SERIAL);
+
+	for (NSUInteger i = 0; i < total; i++) {
+		if (atomic_load(&failed)) break;
+		dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+		NSString *p = machos[i];
+		NSString *ent = [tmp stringByAppendingPathComponent:[NSString stringWithFormat:@"ent-%lu.plist", (unsigned long)i]];
+		dispatch_group_async(grp, q, ^{
+			@autoreleasepool {
+				if (!atomic_load(&failed)) {
+					/* Extract entitlements natively from Mach-O CS_SLOT_ENTITLEMENTS to avoid spawning ldid -e per binary */
+					NSData *e = raw_entitlements_blob(p);
+					BOOL has = e.length > 20 && [e writeToFile:ent atomically:NO];
+					int r = run(@[ @(LDID), has ? [@"-S" stringByAppendingString:ent] : @"-S", p ], nil);
+					if (has) unlink(ent.fileSystemRepresentation);
+					if (r != 0) {
+						fprintf(stderr, "installerd: ldid failed (%d) on %s\n", r, p.lastPathComponent.UTF8String);
+						atomic_store(&failed, 1);
+					} else {
+						int d = atomic_fetch_add(&done, 1) + 1;
+						dispatch_async(progQ, ^{
+							int pct = 35 + (int)((long long)d * 35 / (long long)total);
+							prog(pct, HTEXTC("正在签名", "Signing"));
+						});
+					}
+				} else {
+					unlink(ent.fileSystemRepresentation);
+				}
+			}
+			dispatch_semaphore_signal(sem);
+		});
+	}
+	dispatch_group_wait(grp, DISPATCH_TIME_FOREVER);
+	dispatch_sync(progQ, ^{});
+	if (atomic_load(&failed)) {
+		return -1;
+	}
+	return atomic_load(&done);
 }
 
 /* the bundle container an installed copy of `bid` is in, or nil */
@@ -740,34 +841,16 @@ static void owner_name(NSString *app, NSString *bid)
 
 /* ---- the worker ---- */
 
-static int install_with_meta(NSString *ipa, NSData *itunesMeta)
+static int install_unpacked_with(NSString *tmp, NSString *bidHint, int unpackErr, NSData *itunesMeta)
 {
 	NSFileManager *fm = [NSFileManager defaultManager];
-	if (![fm isReadableFileAtPath:ipa]) {
-		printf("error Cannot read %s\n", ipa.UTF8String);
-		return 1;
-	}
-	NSDictionary *info = ipa_info(ipa);
-	NSString *bid = info[@"CFBundleIdentifier"];
-	if (![bid isKindOfClass:[NSString class]] || bid.length == 0) {
-		printf("error This IPA has no Payload/*.app/Info.plist with a bundle identifier\n");
-		return 1;
-	}
-	fprintf(stderr, "installerd: %s %s\n", bid.UTF8String, [info[@"CFBundleShortVersionString"] description].UTF8String);
-
-	prog(5, "Unpacking");
-	NSString *tmp = [NSString stringWithFormat:@"/var/tmp/installerd-%d", getpid()];
-	[fm removeItemAtPath:tmp error:nil];
-	[fm createDirectoryAtPath:tmp withIntermediateDirectories:YES attributes:nil error:nil];
-	long r = zip_extract(ipa, tmp);
-	fprintf(stderr, "installerd: unpacked: %ld file(s)\n", r);
 	NSString *payload = [tmp stringByAppendingPathComponent:@"Payload"];
 	NSString *appName = nil;
 	for (NSString *n in [fm contentsOfDirectoryAtPath:payload error:nil]) {
 		if ([n hasSuffix:@".app"]) appName = n;
 	}
 	if (appName == nil) {
-		printf("error Could not unpack the IPA%s\n", r < 0 ? "" : " (no Payload/*.app in it)");
+		printf("error Could not unpack the IPA%s\n", unpackErr < 0 ? "" : " (no Payload/*.app in it)");
 		[fm removeItemAtPath:tmp error:nil];
 		return 1;
 	}
@@ -776,12 +859,22 @@ static int install_with_meta(NSString *ipa, NSData *itunesMeta)
 		if ([fm isReadableFileAtPath:mp]) itunesMeta = [NSData dataWithContentsOfFile:mp];
 	}
 	NSString *app = [payload stringByAppendingPathComponent:appName];
+	NSString *bid = bidHint;
+	if (![bid isKindOfClass:[NSString class]] || bid.length == 0) {
+		NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:[app stringByAppendingPathComponent:@"Info.plist"]];
+		bid = info[@"CFBundleIdentifier"];
+	}
+	if (![bid isKindOfClass:[NSString class]] || bid.length == 0) {
+		printf("error This IPA has no Payload/*.app/Info.plist with a bundle identifier\n");
+		[fm removeItemAtPath:tmp error:nil];
+		return 1;
+	}
 	/* (11-28 ~23:15) owner_name() no longer called: the owner wanted the full names in the picker, not on the home screen
 	   (sb_installer.m read_ipa does that now); kept for reference */
 	(void)owner_name;
 
 	if (access(LDID, X_OK) == 0) {
-		prog(35, "Signing");
+		prog(35, HTEXTC("正在签名", "Signing"));
 		int signedCount = fakesign(app, tmp);
 		fprintf(stderr, "installerd: %d Mach-O file(s) signed ad hoc in %s\n", signedCount, appName.UTF8String);
 		if (signedCount <= 0) {
@@ -793,7 +886,7 @@ static int install_with_meta(NSString *ipa, NSData *itunesMeta)
 		fprintf(stderr, "installerd: no %s: %s keeps its own signatures (the kernel takes any)\n", LDID, appName.UTF8String);
 	}
 
-	prog(70, "Installing");
+	prog(70, HTEXTC("正在安装", "Installing"));
 	NSString *container = container_of(bid);
 	BOOL update = container != nil;
 	if (container == nil) {
@@ -824,7 +917,7 @@ static int install_with_meta(NSString *ipa, NSData *itunesMeta)
 	chown_tree(container, 33, 33);
 	chmod(container.fileSystemRepresentation, 0755);
 
-	prog(90, "Registering");
+	prog(90, HTEXTC("正在注册", "Registering"));
 	if (register_app(dest, bid) != 0) {
 		printf("error The app is in place but iOS did not take it (LaunchServices)\n");
 		return 1;
@@ -848,9 +941,33 @@ static int install_with_meta(NSString *ipa, NSData *itunesMeta)
 	return 0;
 }
 
+static int install_unpacked(NSString *tmp, NSString *bidHint, int unpackErr)
+{
+	return install_unpacked_with(tmp, bidHint, unpackErr, nil);
+}
+
 static int install(NSString *ipa)
 {
-	return install_with_meta(ipa, nil);
+	NSFileManager *fm = [NSFileManager defaultManager];
+	if (![fm isReadableFileAtPath:ipa]) {
+		printf("error Cannot read %s\n", ipa.UTF8String);
+		return 1;
+	}
+	NSDictionary *info = ipa_info(ipa);
+	NSString *bid = info[@"CFBundleIdentifier"];
+	if (![bid isKindOfClass:[NSString class]] || bid.length == 0) {
+		printf("error This IPA has no Payload/*.app/Info.plist with a bundle identifier\n");
+		return 1;
+	}
+	fprintf(stderr, "installerd: %s %s\n", bid.UTF8String, [info[@"CFBundleShortVersionString"] description].UTF8String);
+
+	prog(5, HTEXTC("正在解压", "Unpacking"));
+	NSString *tmp = [NSString stringWithFormat:@"/var/tmp/installerd-%d", getpid()];
+	[fm removeItemAtPath:tmp error:nil];
+	[fm createDirectoryAtPath:tmp withIntermediateDirectories:YES attributes:nil error:nil];
+	long r = zip_extract(ipa, tmp);
+	fprintf(stderr, "installerd: unpacked: %ld file(s)\n", r);
+	return install_unpacked(tmp, bid, r < 0 ? -1 : 0);
 }
 
 /* ---- the App Store pipeline (2026-12-01): GET = ipatool download -> unfairplay decrypt -> install() ----
@@ -867,7 +984,8 @@ static int install(NSString *ipa)
 
 static NSString *tool(NSString *name)
 {
-	for (NSString *dir in @[ @"/usr/local/bin", @"/var/hakios/bin", @"/hakios/bin" ]) {
+	/* Prefer /hakios/bin so fast boot_b overrides take precedence over system27.apfs /usr/local/bin */
+	for (NSString *dir in @[ @"/hakios/bin", @"/usr/local/bin", @"/var/hakios/bin" ]) {
 		NSString *p = [dir stringByAppendingPathComponent:name];
 		if (access(p.fileSystemRepresentation, X_OK) == 0) return p;
 	}
@@ -949,7 +1067,12 @@ static int run_capture_in(NSArray<NSString *> *args, NSData *input, NSString **o
 	}
 	int st = 0;
 	while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
-	if (output) *output = [NSString stringWithContentsOfFile:out encoding:NSUTF8StringEncoding error:nil] ?: @"";
+	if (output) {
+		/* (12-13) not only valid UTF-8: one stray byte made the whole answer "" -> "unknown error" */
+		NSData *d = [NSData dataWithContentsOfFile:out] ?: [NSData data];
+		*output = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] ?:
+		    [[NSString alloc] initWithData:d encoding:NSISOLatin1StringEncoding] ?: @"";
+	}
 	unlink(out.fileSystemRepresentation);
 	return wait_status(st);
 }
@@ -1060,8 +1183,92 @@ static int login(void)
 		printf("need2fa\n");
 		return 0;
 	}
-	printf("error %s\n", asks_code ? "Apple did not accept that code" : reason_of(o).UTF8String);
+	/* (12-13, "Couldn't Sign In: unknown error" = ipatool said nothing) what it said, for the next look: never the password
+	   (replaced above), only root can read it */
+	NSString *trace = [NSString stringWithFormat:@"ipatool auth login: status %d\n%@\n", r, o ?: @""];
+	[trace writeToFile:@"/var/hakios/ipatool-login.txt" atomically:YES encoding:NSUTF8StringEncoding error:nil];
+	chmod("/var/hakios/ipatool-login.txt", 0600);
+	NSString *words = [o stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+	NSString *why;
+	if (asks_code) {
+		why = @"Apple did not accept that code";
+	} else if (words.length == 0 && r > 128) {
+		why = [NSString stringWithFormat:@"ipatool was stopped by the system (signal %d) before it said anything", r - 128];
+	} else if (words.length == 0) {
+		why = [NSString stringWithFormat:@"ipatool ended (status %d) without saying why", r];
+	} else {
+		why = [NSString stringWithFormat:@"%@ (ipatool status %d)", reason_of(o), r];
+	}
+	say("sign-in failed: %s", why.UTF8String);
+	printf("error %s\n", why.UTF8String);
 	return 1;
+}
+
+static int kick_appstored(void);
+
+/* LOGOUT: revoke ipatool session, wipe cached credentials/decryption model/tmp, and restart appstored */
+static int logout_account(void)
+{
+	NSFileManager *fm = NSFileManager.defaultManager;
+	NSString *ipa = tool(@"ipatool");
+	if (ipa != nil) {
+		NSString *o = nil;
+		(void)run_capture(@[ ipa, @"auth", @"revoke", @"--non-interactive", @"--format", @"json" ], &o);
+	}
+	for (NSString *p in @[
+		@"/var/root/.ipatool",
+		@"/var/mobile/.ipatool",
+		MODEL_DIR,
+		STORE_TMP,
+		@"/var/mobile/Library/Preferences/com.apple.AppStore.plist"
+	]) {
+		[fm removeItemAtPath:p error:nil];
+	}
+	int k = kick_appstored();
+	say("App Store account logged out and cache cleared (appstored=%d)", k);
+	printf("done logged_out\n");
+	return 0;
+}
+
+/* CLEARMODEL: wipe /var/hakios/unfairplay decryption model and temp staging */
+static int clear_model(void)
+{
+	NSFileManager *fm = NSFileManager.defaultManager;
+	[fm removeItemAtPath:MODEL_DIR error:nil];
+	[fm removeItemAtPath:STORE_TMP error:nil];
+	say("unfairplay decryption model cleared");
+	printf("done cleared\n");
+	return 0;
+}
+
+/* run a tool with periodic progress heartbeats so UI never looks frozen; when RESULT (may be nil) appears is said in the log */
+static int run_with_progress(NSArray<NSString *> *args, NSString *logFile, NSString *tmpdir,
+    int pStart, int pEnd, const char *label, NSString *result, NSString **output)
+{
+	NSDate *began = [NSDate date];
+	pid_t pid = start_to_file(args, logFile, tmpdir, nil);
+	if (pid < 0) {
+		if (output) *output = @"could not start the tool";
+		return -1;
+	}
+	int st = 0, cur = pStart, ticks = 0;
+	printf("progress %d %s\n", cur, label);
+	for (;;) {
+		pid_t w = waitpid(pid, &st, WNOHANG);
+		if (w == pid || (w < 0 && errno != EINTR)) break;
+		usleep(500000);
+		ticks++;
+		if (result != nil && access(result.fileSystemRepresentation, F_OK) == 0) {
+			say("get: unpacking began after %.1f s", -began.timeIntervalSinceNow);
+			result = nil;
+		}
+		if (ticks % 4 == 0 && cur < pEnd) {
+			cur++;
+			printf("progress %d %s\n", cur, label);
+		}
+	}
+	if (output) *output = [NSString stringWithContentsOfFile:logFile encoding:NSUTF8StringEncoding error:nil] ?: @"";
+	return wait_status(st);
 }
 
 /* the decryption model: made once from the enrollment snapshot and an IPA of the same Apple ID */
@@ -1100,12 +1307,19 @@ static int get_app(NSString *bid, long long size)
 	[fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:@{ NSFilePosixPermissions: @0700 } error:nil];
 	NSString *log = [dir stringByAppendingPathComponent:@".ipatool.out"];
 
-	/* 1. download (0-55 %): the parts land in TMPDIR = dir, so what has arrived is the size of the folder */
-	printf("progress 1 Downloading\n");
+	/*
+	 * 1. download (1-74 %; the parts of the ring are what each step takes for an app of 1 GB: 111, 30 and 8 s). The parts land in
+	 * TMPDIR = dir, so what has arrived is the size of the folder. ipatool asks the store first, takes the file in parts, joins
+	 * them (its folder of parts goes away) and writes the package once more with its licence: each said in the log with its time.
+	 */
+	NSDate *began = [NSDate date];
+	BOOL first_said = NO, parts_seen = NO, parts_done = NO;
+	long long received = 0;
+	printf("progress 1 %s\n", HTEXTC("正在下载", "Downloading"));
 	pid_t pid = start_to_file(@[ ipatool, @"download", @"--bundle-identifier", bid, @"--output", dir, @"--purchase",
 		@"--non-interactive", @"--format", @"json" ], log, dir, nil);
 	if (pid < 0) {
-		printf("error Could not start ipatool\n");
+		printf("error %s\n", HTEXTC("无法启动下载工具 ipatool", "Could not start ipatool, the download tool"));
 		return 1;
 	}
 	int st = 0, last = -1;
@@ -1116,14 +1330,29 @@ static int get_app(NSString *bid, long long size)
 		pid_t w = waitpid(pid, &st, WNOHANG);
 		if (w == pid || (w < 0 && errno != EINTR)) break;
 		long long got = 0;
+		BOOL parts_now = NO;
 		NSDirectoryEnumerator *en = [fm enumeratorAtPath:dir];
 		for (NSString *n in en) {
 			if ([n hasPrefix:@".ipatool"]) continue;
+			if ([n hasSuffix:@".ipatool-parts"]) parts_now = YES;
 			got += [en.fileAttributes fileSize];
 		}
-		int pct = size > 0 ? (int)MIN(55, 1 + got * 54 / size) : 5;
-		if (pct != last) {
-			printf("progress %d Downloading\n", pct);
+		double after = -began.timeIntervalSinceNow;
+		if (!first_said && got > 0) {
+			first_said = YES;
+			say("get: the store answered, first bytes after %.1f s", after);
+		}
+		if (parts_now) {
+			parts_seen = YES;
+			received = MAX(received, got);
+		} else if (parts_seen && !parts_done) {
+			parts_done = YES;
+			say("get: received and joined after %.1f s (%lld MB)", after, received >> 20);
+		}
+		/* (no size from the catalog: it still moves, slower and slower) */
+		int pct = size > 0 ? (int)MIN(74, 1 + got * 73 / size) : (int)(1 + 73 * got / (got + (400ll << 20)));
+		if (pct > last) {       /* (never back: joining the parts and writing the package remove files) */
+			printf("progress %d %s\n", pct, HTEXTC("正在下载", "Downloading"));
 			last = pct;
 		}
 		/* ipatool has no limit of its own on a connection that goes quiet, and every other Get waits behind this one */
@@ -1151,67 +1380,74 @@ static int get_app(NSString *bid, long long size)
 		[fm removeItemAtPath:dir error:nil];
 		return 1;
 	}
-	fprintf(stderr, "installerd: downloaded %s (%lld bytes)\n", enc.lastPathComponent.UTF8String,
-	    [[fm attributesOfItemAtPath:enc error:nil] fileSize]);
+	say("downloaded %s (%lld bytes), using %s", enc.lastPathComponent.UTF8String,
+	    [[fm attributesOfItemAtPath:enc error:nil] fileSize], ufp.UTF8String);
 
 	/* 2. the decryption model, the first time (from the Mac's enrollment snapshot and this IPA) */
 	if (!have_model()) {
 		if (![fm fileExistsAtPath:ENROLLMENT]) {
-			printf("error No decryption model yet: the Mac's enrollment snapshot is not on this phone\n");
+			printf("error %s\n", HTEXTC("尚无解密模型：未找到 Mac 导出的 enrollment.snapshot 凭证文件",
+			    "Cannot decrypt apps yet: enrollment.snapshot, made on a Mac, was not found"));
 			[fm removeItemAtPath:dir error:nil];
 			return 1;
 		}
-		printf("progress 57 Setting up decryption\n");
 		[fm createDirectoryAtPath:MODEL_DIR withIntermediateDirectories:YES attributes:@{ NSFilePosixPermissions: @0700 } error:nil];
 		chmod(MODEL_DIR.fileSystemRepresentation, 0700);
+		NSString *slog = [dir stringByAppendingPathComponent:@".unfairplay-setup.out"];
 		NSString *so = nil;
-		int sr = run_capture(@[ ufp, @"setup", @"--enrollment", ENROLLMENT, @"--ipa", enc, @"--model-dir", MODEL_DIR ], &so);
-		fprintf(stderr, "installerd: unfairplay setup: %d %s\n", sr, reason_of(so).UTF8String);
+		int sr = run_with_progress(@[ ufp, @"setup", @"--enrollment", ENROLLMENT, @"--ipa", enc, @"--model-dir", MODEL_DIR ],
+		    slog, dir, 74, 78, HTEXTC("正在准备解密", "Preparing to decrypt"), nil, &so);
+		say("unfairplay setup: rc=%d %s", sr, reason_of(so).UTF8String);
 		if (sr != 0 || !have_model()) {
-			printf("error Decryption setup failed: %s\n", reason_of(so).UTF8String);
+			[fm removeItemAtPath:MODEL_DIR error:nil];
+			printf("error %s%s\n", HTEXTC("解密环境初始化失败：", "Could not set up decryption: "), reason_of(so).UTF8String);
 			[fm removeItemAtPath:dir error:nil];
 			return 1;
 		}
 	}
 
-	/* 3. decrypt (55-70 %) */
-	printf("progress 60 Decrypting\n");
-	NSString *dec = [dir stringByAppendingPathComponent:@"decrypted.ipa"];
+	/* 3. decrypt & unpack directly (75-93 %), zero intermediate decrypted.ipa; fallback to --output if running old binary */
+	NSString *unpackDir = [dir stringByAppendingPathComponent:@"unpacked"];
 	NSString *report = [dir stringByAppendingPathComponent:@".unfairplay-report.json"];
+	NSString *dlog = [dir stringByAppendingPathComponent:@".unfairplay-decrypt.out"];
 	NSString *dout = nil;
-	/* (minutes for a big app: what it has written so far moves the progress) */
-	long long whole = MAX(1, (long long)[[fm attributesOfItemAtPath:enc error:nil] fileSize]), before = folder_size(dir);
-	NSString *dlog = [dir stringByAppendingPathComponent:@".unfairplay.out"];
-	pid_t dpid = start_to_file(@[ ufp, @"decrypt", @"--input", enc, @"--output", dec, @"--report", report, @"--model", MODEL_DIR,
-		@"--force" ], dlog, nil, nil);
-	int dr = -1, dst = 0, dlast = 60;
-	while (dpid > 0) {
-		pid_t w = waitpid(dpid, &dst, WNOHANG);
-		if (w == dpid) dr = wait_status(dst);
-		if (w == dpid || (w < 0 && errno != EINTR)) break;
-		int pct = 60 + (int)MAX(0, MIN(9, (folder_size(dir) - before) * 10 / whole));
-		if (pct > dlast) {
-			printf("progress %d Decrypting\n", pct);
-			dlast = pct;
-		}
-		usleep(500000);
-	}
-	dout = [NSString stringWithContentsOfFile:dlog encoding:NSUTF8StringEncoding error:nil] ?: @"";
-	fprintf(stderr, "installerd: unfairplay decrypt: %d %s\n", dr, reason_of(dout).UTF8String);
-	if (dr != 0 || ![fm fileExistsAtPath:dec]) {
-		printf("error Decryption failed: %s\n", reason_of(dout).UTF8String);
+	int dr = run_with_progress(@[ ufp, @"decrypt", @"--input", enc, @"--extract-dir", unpackDir, @"--report", report, @"--model", MODEL_DIR,
+		@"--force" ], dlog, dir, 75, 93, HTEXTC("正在解密并展开", "Decrypting and unpacking"),
+	    [unpackDir stringByAppendingPathComponent:@"Payload"], &dout);
+	say("unfairplay decrypt(extract-dir): rc=%d %s", dr, reason_of(dout).UTF8String);
+	if (dr == 0 && [fm fileExistsAtPath:[unpackDir stringByAppendingPathComponent:@"Payload"]]) {
+		NSData *itunesMeta = boot_arg_is_one("store_account") ? zip_read_entry(enc, @"iTunesMetadata.plist") : nil;
+		[fm removeItemAtPath:enc error:nil];
+		g_prog_base = 94;
+		g_prog_span = 6;
+		int ir = install_unpacked_with(unpackDir, bid, 0, itunesMeta);
+		say("install %s (direct): rc=%d", bid.UTF8String, ir);
 		[fm removeItemAtPath:dir error:nil];
-		return 1;
+		return ir;
 	}
-	NSData *itunesMeta = boot_arg_is_one("store_account") ? zip_read_entry(enc, @"iTunesMetadata.plist") : nil;
-	[fm removeItemAtPath:enc error:nil];
-
-	/* 4. install (70-100 %) */
-	g_prog_base = 70;
-	g_prog_span = 30;
-	int ir = install_with_meta(dec, itunesMeta);
+	if (dr != 0 && [dout containsString:@"unknown flag"]) {
+		[fm removeItemAtPath:unpackDir error:nil];
+		NSString *dec = [dir stringByAppendingPathComponent:@"decrypted.ipa"];
+		dout = nil;
+		dr = run_with_progress(@[ ufp, @"decrypt", @"--input", enc, @"--output", dec, @"--report", report, @"--model", MODEL_DIR,
+			@"--force" ], dlog, dir, 75, 93, HTEXTC("正在解密", "Decrypting"), nil, &dout);
+		say("unfairplay decrypt(fallback): rc=%d %s", dr, reason_of(dout).UTF8String);
+		if (dr != 0 || ![fm fileExistsAtPath:dec]) {
+			printf("error %s%s\n", HTEXTC("应用解密失败：", "Could not decrypt the app: "), reason_of(dout).UTF8String);
+			[fm removeItemAtPath:dir error:nil];
+			return 1;
+		}
+		[fm removeItemAtPath:enc error:nil];
+		g_prog_base = 94;
+		g_prog_span = 6;
+		int ir = install(dec);
+		say("install %s: rc=%d", bid.UTF8String, ir);
+		[fm removeItemAtPath:dir error:nil];
+		return ir;
+	}
+	printf("error %s%s\n", HTEXTC("应用解密失败：", "Could not decrypt the app: "), reason_of(dout).UTF8String);
 	[fm removeItemAtPath:dir error:nil];
-	return ir;
+	return 1;
 }
 
 /* PURCHASES (boot-arg store_owned=1): Apple's true owned iPhone apps for the signed-in ipatool account */
@@ -1477,6 +1713,12 @@ static void serve_one(int s, int peer)
 	} else if (strcmp(line, "PURCHASES") == 0 && peer == PEER_APPSTORE && boot_arg_is_one("store_owned")) {
 		argv[1] = "purchases";
 		say("purchases list requested");
+	} else if (strcmp(line, "LOGOUT") == 0) {
+		argv[1] = "logout";
+		say("sign-out and cache clear requested");
+	} else if (strcmp(line, "CLEARMODEL") == 0) {
+		argv[1] = "clearmodel";
+		say("clear decryption model requested");
 	} else if (strncmp(line, "LOGIN ", 6) == 0) {
 		argv[1] = "login";
 		secret = [[NSData alloc] initWithBase64EncodedString:@(line + 6) options:NSDataBase64DecodingIgnoreUnknownCharacters];
@@ -2310,7 +2552,9 @@ int main(int argc, char **argv)
 		if (argc == 2 && strcmp(argv[1], "account") == 0) return account();
 		if (argc == 2 && strcmp(argv[1], "purchases") == 0) return purchases();
 		if (argc == 2 && strcmp(argv[1], "login") == 0) return login();
-		fprintf(stderr, "usage: installerd serve | install FILE.ipa | get BUNDLEID [SIZE] | account | purchases | login (stdin)\n");
+		if (argc == 2 && strcmp(argv[1], "logout") == 0) return logout_account();
+		if (argc == 2 && strcmp(argv[1], "clearmodel") == 0) return clear_model();
+		fprintf(stderr, "usage: installerd serve | install FILE.ipa | get BUNDLEID [SIZE] | account | purchases | login | logout | clearmodel\n");
 		return 2;
 	}
 }

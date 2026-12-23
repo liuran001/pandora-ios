@@ -12,17 +12,12 @@ SRC=/hakios-seed
 DONE=/private/var/db/hakios-seed-copied
 # (12-07) the root image's own test IPAs, when it has any (all182+; own markers: all181 marked them without copying)
 if ls /hakios/share/seed/*.ipa > /dev/null 2>&1; then SRC=/hakios/share/seed; DONE=/private/var/db/hakios-seed-copied-root; mkdir -p $DONE; fi
-ls "$SRC"/*.ipa > /dev/null 2>&1 || exit 0
-if [ ! -d "$DONE" ]; then
-	mkdir -p "$DONE"
-	n=0
-	for f in "$SRC"/*.ipa; do
-		: > "$DONE/$(basename "$f")"
-		n=$((n + 1))
-	done
-	echo "seed-ipas: first run of the copy-once version: $n seed IPA(s) marked as already copied (nothing copied)" > /dev/console
-	exit 0
-fi
+DOC_SRC=/hakios/share/feather-repos
+DOC_DONE=/private/var/db/hakios-seed-copied-docs-v2
+has_ipa=0; ls "$SRC"/*.ipa > /dev/null 2>&1 && has_ipa=1
+has_doc=0; ls "$DOC_SRC"/*.txt > /dev/null 2>&1 && has_doc=1
+[ "$has_ipa" = 1 ] || [ "$has_doc" = 1 ] || exit 0
+mkdir -p "$DONE" "$DOC_DONE"
 AG=/private/var/mobile/Containers/Shared/AppGroup
 DIR=
 # (where On My iPhone was on 11-26, from installerd's log: used when grep is not there to find it)
@@ -47,9 +42,12 @@ if [ -z "$DIR" ]; then
 	exit 0
 fi
 mkdir -p "$DIR" && chown 501:501 "$DIR"
+ROOT_DIR="$(dirname "$DIR")"
 copied=0
 kept=0
+if [ "$has_ipa" = 1 ]; then
 for f in "$SRC"/*.ipa; do
+	[ -f "$f" ] || continue
 	b=$(basename "$f")
 	if [ -e "$DONE/$b" ] || [ -e "$DIR/$b" ]; then
 		: > "$DONE/$b"
@@ -67,3 +65,25 @@ for f in "$SRC"/*.ipa; do
 	fi
 done
 echo "seed-ipas: $copied IPA(s) copied into On My iPhone > Downloads, $kept copied before (deleted ones stay deleted)" > /dev/console
+fi
+if [ "$has_doc" = 1 ]; then
+doc_copied=0
+for f in "$DOC_SRC"/*.txt; do
+	[ -f "$f" ] || continue
+	b=$(basename "$f")
+	if [ -e "$DOC_DONE/$b" ]; then
+		continue
+	fi
+	if cp "$f" "$ROOT_DIR/.$b.part" && mv "$ROOT_DIR/.$b.part" "$ROOT_DIR/$b"; then
+		chown 501:501 "$ROOT_DIR/$b"
+		chmod 644 "$ROOT_DIR/$b"
+		cp "$f" "$DIR/$b" && chown 501:501 "$DIR/$b" && chmod 644 "$DIR/$b"
+		: > "$DOC_DONE/$b"
+		doc_copied=$((doc_copied + 1))
+	else
+		rm -f "$ROOT_DIR/.$b.part"
+		echo "seed-ipas: could NOT copy doc $b" > /dev/console
+	fi
+done
+[ "$doc_copied" -gt 0 ] && echo "seed-ipas: $doc_copied repo doc(s) copied into On My iPhone and Downloads" > /dev/console
+fi
