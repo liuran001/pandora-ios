@@ -4150,6 +4150,7 @@ graph_try(uint32_t src_port)
 #define PRM_CMD_RSP_REQUEST_HW_RSC      0x02001002u
 #define PRM_CMD_RSP_RELEASE_HW_RSC      0x02001003u
 #define PARAM_ID_RSC_HW_CORE            0x08001032u
+#define PARAM_ID_VOTE_AGAINST_SLEEP     0x08001a6eu
 #define PARAM_ID_RSC_AUDIO_HW_CLK       0x0800102Cu
 #define PRM_HW_CORE_LPASS               1u
 #define CLOCK_PRI_TDM_IBIT              0x200u
@@ -6093,7 +6094,7 @@ rec_try(uint32_t src_port)
 	uint32_t core = PRM_HW_CORE_LPASS, dcodec = 2, list[5 + REC_PARTS], list_size, subgraphs = 0, handle = 0, secs = 3;
 	uint32_t asked = 0, read0, peak = 0, nonzero = 0, buffers_looked = 0;
 	uint64_t sum = 0, samples = 0, began;
-	bool voted[2], clocked[2], opened = false, started = false;
+	bool voted[2], clocked[2], awake, opened = false, started = false;
 	static vm_offset_t memory;
 
 	announce("record from the handset mic's graph (votes, TX/VA clocks, SMMU, shared memory, open, calibration, start, "
@@ -6112,8 +6113,15 @@ rec_try(uint32_t src_port)
 	list_size = (16 + list[2] + 7) & ~7u;
 
 	/* 2026-11-10: Android votes the LPASS core (1) through parameter 0x08001a6e, and only the dcodec (2) through 0x08001032 */
-	prm_command(PRM_CMD_REQUEST_HW_RSC, 0x08001a6eu, &core, 1, "rec: the LPASS core voted for through 0x8001a6e (as Android)");
-	voted[0] = prm_command(PRM_CMD_REQUEST_HW_RSC, PARAM_ID_RSC_HW_CORE, &core, 1, "rec: the LPASS core voted for");
+	awake = prm_command(PRM_CMD_REQUEST_HW_RSC, PARAM_ID_VOTE_AGAINST_SLEEP, &core, 1, "rec: the LPASS core voted for through 0x8001a6e "
+	    "(as Android)") && option("mic_prm_awake");
+	/*
+	 * (2026-12-24) mic_prm_awake=1: that vote against sleep stands for the core alone, as in Android's own order, and is let go at
+	 * the end through the same parameter (iidamie/hakios-oneplus-ace6 0829bd7, docs/analysis/microphone-01.md: audio_prm's
+	 * audio_prm_set_vote_against_sleep()). Without it the core is voted for a second time through 0x08001032, and the first
+	 * vote is never taken back. Refused by the PRM: as without.
+	 */
+	voted[0] = awake || prm_command(PRM_CMD_REQUEST_HW_RSC, PARAM_ID_RSC_HW_CORE, &core, 1, "rec: the LPASS core voted for");
 	voted[1] = prm_command(PRM_CMD_REQUEST_HW_RSC, PARAM_ID_RSC_HW_CORE, &dcodec, 1, "rec: the LPASS audio (dcodec) voted for");
 	{
 		uint32_t tx_clock[5] = { 1, CLOCK_TX_CORE_MCLK, CODEC_MCLK, 1, 0 }, va_clock[5] = { 1, CLOCK_VA_CORE_MCLK, CODEC_MCLK, 1, 0 };
@@ -6601,7 +6609,9 @@ down:
 	if (voted[1]) {
 		prm_command(PRM_CMD_RELEASE_HW_RSC, PARAM_ID_RSC_HW_CORE, &dcodec, 1, "rec: the dcodec vote let go");
 	}
-	if (voted[0]) {
+	if (awake) {
+		prm_command(PRM_CMD_RELEASE_HW_RSC, PARAM_ID_VOTE_AGAINST_SLEEP, &core, 1, "rec: the vote against sleep let go");
+	} else if (voted[0]) {
 		prm_command(PRM_CMD_RELEASE_HW_RSC, PARAM_ID_RSC_HW_CORE, &core, 1, "rec: the core vote let go");
 	}
 }
