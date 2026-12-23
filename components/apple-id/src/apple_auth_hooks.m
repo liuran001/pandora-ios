@@ -33,8 +33,10 @@
 #import <objc/runtime.h>
 
 #include <arpa/inet.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <mach/mach.h>
 #include <mach-o/dyld.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -73,6 +75,9 @@ static bool g_apns_on = false;
 static bool g_is_akd = false;
 static bool g_is_apsd = false;
 static bool g_is_cloudd = false;
+static bool g_is_preferences = false;
+static bool g_is_accountsd = false;
+static bool g_is_store_proc = false;
 static bool g_is_icloud_auth_client = false;
 static bool g_needs_kc_interpose = false;
 
@@ -2681,6 +2686,977 @@ install_apsd_hooks(void)
 }
 
 /* ============================================================================
+ * Module 6: AMS Store Anisette (V1 MD + V1.5 AMD), ProvisionTask, Keybag (/kbsync),
+ *           FairPlay Guard & Remote Security Signing Opt-Out
+ *   Active in Preferences (Settings -> Media & Purchases), accountsd, amsaccountsd,
+ *   itunesstored, appstored, storekitd, AppStore, amsengagementd when g_icloud_on.
+ * ============================================================================ */
+
+static _Thread_local int t_in_ams_loopback = 0;
+
+static NSData *
+hakios_loopback_http(const char *method, const char *req_path, const char *content_type,
+    NSData *req_body, int timeout_sec, long *status_out)
+{
+	if (status_out != NULL) *status_out = 0;
+	if (t_in_ams_loopback > 0 || method == NULL || req_path == NULL || req_path[0] != '/') {
+		return nil;
+	}
+	char url_str[256];
+	if (!hakios_read_anisette_url(url_str, sizeof(url_str))) {
+		return nil;
+	}
+	char host[128], base_path[128];
+	uint16_t port = 0;
+	if (!rw_anisette_parse_http_endpoint(url_str, host, sizeof(host), &port, base_path, sizeof(base_path)) ||
+	    !rw_anisette_is_loopback_url(url_str)) {
+		return nil;
+	}
+
+	t_in_ams_loopback++;
+	int fd = socket(AF_INET, SOCK_STREAM, 0);
+	if (fd < 0) {
+		t_in_ams_loopback--;
+		return nil;
+	}
+	int one = 1;
+	(void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+	struct timeval rcv_tv = { .tv_sec = timeout_sec > 0 ? timeout_sec : 20, .tv_usec = 0 };
+	struct timeval snd_tv = { .tv_sec = 5, .tv_usec = 0 };
+	(void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rcv_tv, sizeof(rcv_tv));
+	(void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &snd_tv, sizeof(snd_tv));
+
+	struct sockaddr_in sa;
+	memset(&sa, 0, sizeof(sa));
+	sa.sin_len = sizeof(sa);
+	sa.sin_family = AF_INET;
+	sa.sin_port = htons(port);
+	sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+	if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+		close(fd);
+		t_in_ams_loopback--;
+		return nil;
+	}
+
+	const uint8_t *bptr = req_body.length > 0 ? (const uint8_t *)req_body.bytes : NULL;
+	size_t blen = (size_t)req_body.length;
+	char hdr[512];
+	int hlen;
+	if (blen > 0u && content_type != NULL) {
+		hlen = snprintf(hdr, sizeof(hdr),
+		    "%s %s HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nContent-Type: %s\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
+		    method, req_path, (unsigned)port, content_type, blen);
+	} else {
+		hlen = snprintf(hdr, sizeof(hdr),
+		    "%s %s HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
+		    method, req_path, (unsigned)port, blen);
+	}
+	bool send_ok = (hlen > 0 && hlen < (int)sizeof(hdr));
+	size_t off = 0u;
+	while (send_ok && off < (size_t)hlen) {
+		ssize_t w = send(fd, hdr + off, (size_t)hlen - off, 0);
+		if (w < 0 && errno == EINTR) continue;
+		if (w <= 0) { send_ok = false; break; }
+		off += (size_t)w;
+	}
+	off = 0u;
+	while (send_ok && off < blen) {
+		ssize_t w = send(fd, bptr + off, blen - off, 0);
+		if (w < 0 && errno == EINTR) continue;
+		if (w <= 0) { send_ok = false; break; }
+		off += (size_t)w;
+	}
+	if (!send_ok) {
+		close(fd);
+		t_in_ams_loopback--;
+		return nil;
+	}
+
+	NSMutableData *raw = [NSMutableData dataWithCapacity:4096];
+	uint8_t chunk[2048];
+	while (raw.length < 65536u) {
+		ssize_t r = recv(fd, chunk, sizeof(chunk), 0);
+		if (r < 0 && errno == EINTR) continue;
+		if (r <= 0) break;
+		[raw appendBytes:chunk length:(NSUInteger)r];
+	}
+	close(fd);
+	t_in_ams_loopback--;
+
+	if (raw.length < 16u) return nil;
+	const uint8_t *bytes = (const uint8_t *)raw.bytes;
+	NSUInteger len = raw.length;
+	NSUInteger sep = NSNotFound;
+	for (NSUInteger i = 0; i + 3 < len; i++) {
+		if (bytes[i] == '\r' && bytes[i + 1] == '\n' && bytes[i + 2] == '\r' && bytes[i + 3] == '\n') {
+			sep = i;
+			break;
+		}
+	}
+	if (sep == NSNotFound) return nil;
+
+	long code = 0;
+	const char *sp = (const char *)memchr(bytes, ' ', sep);
+	if (sp != NULL && (NSUInteger)(sp - (const char *)bytes) + 4u <= sep) {
+		code = strtol(sp + 1, NULL, 10);
+	}
+	if (status_out != NULL) *status_out = code;
+	NSUInteger body_off = sep + 4u;
+	if (body_off >= len) return [NSData data];
+	return [NSData dataWithBytes:(bytes + body_off) length:(len - body_off)];
+}
+
+static uint64_t
+hakios_extract_dsid_obj(id obj)
+{
+	if ([obj isKindOfClass:[NSNumber class]]) {
+		return [(NSNumber *)obj unsignedLongLongValue];
+	}
+	if ([obj isKindOfClass:[NSString class]]) {
+		uint64_t v = 0ULL;
+		if (rw_anisette_parse_u64_strict([(NSString *)obj UTF8String], &v)) {
+			return v;
+		}
+	}
+	return 0ULL;
+}
+
+static uint64_t
+hakios_account_dsid(id account)
+{
+	if (account == nil) return 0ULL;
+	SEL dsidSel = sel_registerName("ams_DSID");
+	if (![account respondsToSelector:dsidSel]) return 0ULL;
+	id d = ((id (*)(id, SEL))objc_msgSend)(account, dsidSel);
+	return hakios_extract_dsid_obj(d);
+}
+
+static NSDictionary *
+hakios_ams_anisette_headers(long type, id account)
+{
+	if (type == 2L) {
+		long st = 0;
+		NSData *resp = hakios_loopback_http("GET", "/store", NULL, nil, 25, &st);
+		if (st == 200 && resp.length > 0) {
+			id parsed = [NSJSONSerialization JSONObjectWithData:resp options:0 error:nil];
+			if ([parsed isKindOfClass:[NSDictionary class]]) {
+				NSDictionary *d = (NSDictionary *)parsed;
+				id otp = d[@"X-Apple-AMD"];
+				id mid = d[@"X-Apple-AMD-M"];
+				if ([otp isKindOfClass:[NSString class]] && [(NSString *)otp length] > 0 &&
+				    [mid isKindOfClass:[NSString class]] && [(NSString *)mid length] > 0) {
+					static int s_amd_ok = 0;
+					if (__atomic_add_fetch(&s_amd_ok, 1, __ATOMIC_RELAXED) <= 4) {
+						hakios_say("AMSAnisette type=2 (/store) OK");
+					}
+					return @{ @"X-Apple-AMD": otp, @"X-Apple-AMD-M": mid };
+				}
+			}
+		}
+		static int s_amd_fail = 0;
+		if (__atomic_add_fetch(&s_amd_fail, 1, __ATOMIC_RELAXED) <= 4) {
+			hakios_say("AMSAnisette type=2 (/store) FAIL http=%ld", st);
+		}
+		return nil;
+	}
+	if (type == 1L) {
+		uint64_t dsid = hakios_account_dsid(account);
+		if (dsid == 0ULL || dsid == UINT64_MAX || dsid == (UINT64_MAX - 1ULL)) {
+			return @{};
+		}
+		char path[96];
+		snprintf(path, sizeof(path), "/md?dsid=%llu", (unsigned long long)dsid);
+		long st = 0;
+		NSData *resp = hakios_loopback_http("GET", path, NULL, nil, 20, &st);
+		if (st == 200 && resp.length > 0) {
+			id parsed = [NSJSONSerialization JSONObjectWithData:resp options:0 error:nil];
+			if ([parsed isKindOfClass:[NSDictionary class]]) {
+				NSDictionary *d = (NSDictionary *)parsed;
+				id otp = d[@"X-Apple-MD"];
+				id mid = d[@"X-Apple-MD-M"];
+				if ([otp isKindOfClass:[NSString class]] && [(NSString *)otp length] > 0 &&
+				    [mid isKindOfClass:[NSString class]] && [(NSString *)mid length] > 0) {
+					static int s_md_ok = 0;
+					if (__atomic_add_fetch(&s_md_ok, 1, __ATOMIC_RELAXED) <= 4) {
+						hakios_say("AMSAnisette type=1 (/md) OK");
+					}
+					return @{ @"X-Apple-MD": otp, @"X-Apple-MD-M": mid };
+				}
+			}
+		}
+		if (st == 404) {
+			static int s_md_404 = 0;
+			if (__atomic_add_fetch(&s_md_404, 1, __ATOMIC_RELAXED) <= 6) {
+				hakios_say("AMSAnisette type=1 unprovisioned (404) -> empty dict (await SP)");
+			}
+			return @{};
+		}
+	}
+	return nil;
+}
+
+static id (*orig_ams_ani_ihdrs)(id, SEL, id, id, long);
+static id
+hook_ams_ani_ihdrs(id self, SEL _cmd, id req, id account, long type)
+{
+	NSDictionary *hdrs = hakios_ams_anisette_headers(type, account);
+	if (hdrs != nil) {
+		return hdrs;
+	}
+	id (*fn)(id, SEL, id, id, long) = __atomic_load_n(&orig_ams_ani_ihdrs, __ATOMIC_ACQUIRE);
+	return fn != NULL ? fn(self, _cmd, req, account, type) : nil;
+}
+
+static id (*orig_ams_ani_handle_action)(id, SEL, id, id, id, long, id);
+static id
+hook_ams_ani_handle_action(id self, SEL _cmd, id actionName, id actionData, id account, long type, id bag)
+{
+	static int s_act_log = 0;
+	if (__atomic_add_fetch(&s_act_log, 1, __ATOMIC_RELAXED) <= 12) {
+		const char *an = [actionName isKindOfClass:[NSString class]] ? [(NSString *)actionName UTF8String] : "(nil)";
+		unsigned long dlen = [actionData isKindOfClass:[NSData class]] ? (unsigned long)[(NSData *)actionData length] : 0UL;
+		hakios_say("AMSAnisette action=%s type=%ld data=%luB", an ? an : "(nil)", type, dlen);
+	}
+	id (*fn)(id, SEL, id, id, id, long, id) = __atomic_load_n(&orig_ams_ani_handle_action, __ATOMIC_ACQUIRE);
+	return fn != NULL ? fn(self, _cmd, actionName, actionData, account, type, bag) : nil;
+}
+
+static pthread_mutex_t g_ams_erase_mu = PTHREAD_MUTEX_INITIALIZER;
+static int64_t g_ams_last_erase[4] = { 0, 0, 0, 0 };
+
+static bool
+hakios_ams_local_erase(long type, id account, bool *limited_out)
+{
+	if (limited_out != NULL) *limited_out = false;
+	if (type != 1L && type != 2L) return false;
+	uint64_t dsid = (type == 1L) ? hakios_account_dsid(account) : 0ULL;
+	if (type == 1L && (dsid == 0ULL || dsid == UINT64_MAX || dsid == (UINT64_MAX - 1ULL))) {
+		return false;
+	}
+	int64_t now = (int64_t)time(NULL);
+	pthread_mutex_lock(&g_ams_erase_mu);
+	if (g_ams_last_erase[type] > 0 && (now - g_ams_last_erase[type]) < 15LL) {
+		pthread_mutex_unlock(&g_ams_erase_mu);
+		if (limited_out != NULL) *limited_out = true;
+		return false;
+	}
+	g_ams_last_erase[type] = now;
+	pthread_mutex_unlock(&g_ams_erase_mu);
+
+	char path[96];
+	if (type == 2L) {
+		strlcpy(path, "/store/erase", sizeof(path));
+	} else {
+		snprintf(path, sizeof(path), "/md/erase?dsid=%llu", (unsigned long long)dsid);
+	}
+	long st = 0;
+	(void)hakios_loopback_http("POST", path, NULL, nil, 10, &st);
+	if (st == 200) {
+		hakios_say("AMSAnisette local erase OK (type=%ld)", type);
+		return true;
+	}
+	return false;
+}
+
+static id (*orig_ams_ani_erase)(id, SEL, long, id);
+static id
+hook_ams_ani_erase(id self, SEL _cmd, long type, id account)
+{
+	if (type == 1L || type == 2L) {
+		bool limited = false;
+		if (hakios_ams_local_erase(type, account, &limited)) {
+			Class actCls = objc_getClass("AMSURLAction");
+			if (actCls != Nil) {
+				id retry = ((id (*)(id, SEL))objc_msgSend)((id)actCls, sel_registerName("retryAction"));
+				if (retry != nil) return retry;
+			}
+		}
+		if (limited) {
+			hakios_say("AMSAnisette erase rate-limited (type=%ld)", type);
+			return nil;
+		}
+	}
+	id (*fn)(id, SEL, long, id) = __atomic_load_n(&orig_ams_ani_erase, __ATOMIC_ACQUIRE);
+	return fn != NULL ? fn(self, _cmd, type, account) : nil;
+}
+
+static id (*orig_ams_ani_sync)(id, SEL, id, long, id, id);
+static id
+hook_ams_ani_sync(id self, SEL _cmd, id actionData, long type, id account, id bag)
+{
+	if (type == 1L || type == 2L) {
+		bool limited = false;
+		if (hakios_ams_local_erase(type, account, &limited)) {
+			Class actCls = objc_getClass("AMSURLAction");
+			if (actCls != Nil) {
+				id retry = ((id (*)(id, SEL))objc_msgSend)((id)actCls, sel_registerName("retryAction"));
+				if (retry != nil) return retry;
+			}
+		}
+		if (limited) {
+			hakios_say("AMSAnisette sync rate-limited (type=%ld)", type);
+			return nil;
+		}
+	}
+	id (*fn)(id, SEL, id, long, id, id) = __atomic_load_n(&orig_ams_ani_sync, __ATOMIC_ACQUIRE);
+	return fn != NULL ? fn(self, _cmd, actionData, type, account, bag) : nil;
+}
+
+static NSData *(*orig_ams_prov_start)(id, SEL, uint32_t *, NSError *__autoreleasing *);
+static NSData *
+hook_ams_prov_start(id self, SEL _cmd, uint32_t *outSessionID, NSError *__autoreleasing *error)
+{
+	long type = [self respondsToSelector:sel_registerName("type")]
+	    ? ((long (*)(id, SEL))objc_msgSend)(self, sel_registerName("type")) : 0L;
+	id account = [self respondsToSelector:sel_registerName("account")]
+	    ? ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("account")) : nil;
+	id dataObj = [self respondsToSelector:sel_registerName("data")]
+	    ? ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("data")) : nil;
+	NSData *spim = [dataObj isKindOfClass:[NSData class]] ? (NSData *)dataObj : nil;
+	uint64_t dsid = (type == 1L) ? hakios_account_dsid(account) : 0ULL;
+
+	if ((type != 1L && type != 2L) || (type == 1L && dsid == 0ULL) || spim.length == 0) {
+		NSData *(*fn)(id, SEL, uint32_t *, NSError *__autoreleasing *) =
+		    __atomic_load_n(&orig_ams_prov_start, __ATOMIC_ACQUIRE);
+		return fn != NULL ? fn(self, _cmd, outSessionID, error) : nil;
+	}
+
+	char path[96];
+	if (type == 2L) {
+		strlcpy(path, "/store/start", sizeof(path));
+	} else {
+		snprintf(path, sizeof(path), "/md/start?dsid=%llu", (unsigned long long)dsid);
+	}
+	long st = 0;
+	NSData *resp = hakios_loopback_http("POST", path, "application/octet-stream", spim, 20, &st);
+	if (st == 200 && resp.length > 0) {
+		id parsed = [NSJSONSerialization JSONObjectWithData:resp options:0 error:nil];
+		if ([parsed isKindOfClass:[NSDictionary class]]) {
+			id sidObj = ((NSDictionary *)parsed)[@"session_id"];
+			id cpimB64 = ((NSDictionary *)parsed)[@"cpim"];
+			uint32_t sid = [sidObj isKindOfClass:[NSNumber class]] ? [(NSNumber *)sidObj unsignedIntValue] : 0u;
+			NSData *cpim = [cpimB64 isKindOfClass:[NSString class]]
+			    ? [[NSData alloc] initWithBase64EncodedString:(NSString *)cpimB64
+			                                          options:NSDataBase64DecodingIgnoreUnknownCharacters] : nil;
+			if (sid > 0u && cpim.length > 0) {
+				if (outSessionID != NULL) *outSessionID = sid;
+				if (error != NULL) *error = nil;
+				hakios_say("AMSAnisetteProvisionTask start OK (type=%ld sid=%u spim=%lu->cpim=%luB)",
+				    type, sid, (unsigned long)spim.length, (unsigned long)cpim.length);
+				return cpim;
+			}
+		}
+	}
+	hakios_say("AMSAnisetteProvisionTask start FAIL (type=%ld http=%ld)", type, st);
+	if (error != NULL) {
+		*error = [NSError errorWithDomain:@"AMSErrorDomain"
+		                             code:307
+		                         userInfo:@{ NSLocalizedDescriptionKey: @"hakios anisetted start provisioning failed" }];
+	}
+	return nil;
+}
+
+static BOOL (*orig_ams_prov_finish)(id, SEL, id, uint32_t, NSError *__autoreleasing *);
+static BOOL
+hook_ams_prov_finish(id self, SEL _cmd, id result, uint32_t sessionID, NSError *__autoreleasing *error)
+{
+	long type = [self respondsToSelector:sel_registerName("type")]
+	    ? ((long (*)(id, SEL))objc_msgSend)(self, sel_registerName("type")) : 0L;
+	id account = [self respondsToSelector:sel_registerName("account")]
+	    ? ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("account")) : nil;
+	uint64_t dsid = (type == 1L) ? hakios_account_dsid(account) : 0ULL;
+
+	if ((type != 1L && type != 2L) || (type == 1L && dsid == 0ULL) || sessionID == 0u) {
+		BOOL (*fn)(id, SEL, id, uint32_t, NSError *__autoreleasing *) =
+		    __atomic_load_n(&orig_ams_prov_finish, __ATOMIC_ACQUIRE);
+		return fn != NULL ? fn(self, _cmd, result, sessionID, error) : NO;
+	}
+
+	id obj = (result != nil && [result respondsToSelector:sel_registerName("object")])
+	    ? ((id (*)(id, SEL))objc_msgSend)(result, sel_registerName("object")) : nil;
+	NSDictionary *dict = [obj isKindOfClass:[NSDictionary class]] ? (NSDictionary *)obj : nil;
+	id si = dict[@"settingInfo"];
+	id tk = dict[@"transportKey"];
+	id kb = dict[@"keybag"];
+
+	NSData *kbData = nil;
+	if ([kb isKindOfClass:[NSData class]] && [(NSData *)kb length] > 0) {
+		kbData = (NSData *)kb;
+	} else if ([kb isKindOfClass:[NSString class]] && [(NSString *)kb length] > 0) {
+		kbData = [[NSData alloc] initWithBase64EncodedString:(NSString *)kb
+		                                             options:NSDataBase64DecodingIgnoreUnknownCharacters];
+	}
+	if (kbData.length > 0) {
+		Class kbCls = objc_getClass("AMSKeybag");
+		if (kbCls != Nil) {
+			id kbInst = ((id (*)(id, SEL))objc_msgSend)((id)kbCls, sel_registerName("sharedInstance"));
+			if (kbInst != nil && [kbInst respondsToSelector:sel_registerName("importKeybagWithData:error:")]) {
+				NSError *kbErr = nil;
+				(void)((BOOL (*)(id, SEL, id, NSError *__autoreleasing *))objc_msgSend)(
+				    kbInst, sel_registerName("importKeybagWithData:error:"), kbData, &kbErr);
+			}
+		}
+	}
+
+	NSString *siStr = [si isKindOfClass:[NSString class]] ? (NSString *)si
+	    : ([si isKindOfClass:[NSData class]] ? [(NSData *)si base64EncodedStringWithOptions:0] : nil);
+	NSString *tkStr = [tk isKindOfClass:[NSString class]] ? (NSString *)tk
+	    : ([tk isKindOfClass:[NSData class]] ? [(NSData *)tk base64EncodedStringWithOptions:0] : nil);
+	if (siStr.length == 0 || tkStr.length == 0) {
+		hakios_say("AMSAnisetteProvisionTask finish missing settingInfo/transportKey (type=%ld)", type);
+		if (error != NULL) {
+			*error = [NSError errorWithDomain:@"AMSErrorDomain"
+			                             code:307
+			                         userInfo:@{ NSLocalizedDescriptionKey: @"finish provisioning missing fields" }];
+		}
+		return NO;
+	}
+
+	NSDictionary *payload = @{ @"settingInfo": siStr, @"transportKey": tkStr };
+	NSData *jsonBody = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
+	char path[128];
+	if (type == 2L) {
+		snprintf(path, sizeof(path), "/store/finish?session_id=%u", sessionID);
+	} else {
+		snprintf(path, sizeof(path), "/md/finish?dsid=%llu&session_id=%u", (unsigned long long)dsid, sessionID);
+	}
+	long st = 0;
+	(void)hakios_loopback_http("POST", path, "application/json", jsonBody, 20, &st);
+	if (st == 200) {
+		if (error != NULL) *error = nil;
+		hakios_say("AMSAnisetteProvisionTask finish OK (type=%ld sid=%u)", type, sessionID);
+		return YES;
+	}
+	hakios_say("AMSAnisetteProvisionTask finish FAIL (type=%ld sid=%u http=%ld)", type, sessionID, st);
+	if (error != NULL) {
+		*error = [NSError errorWithDomain:@"AMSErrorDomain"
+		                             code:307
+		                         userInfo:@{ NSLocalizedDescriptionKey: @"hakios anisetted finish provisioning failed" }];
+	}
+	return NO;
+}
+
+static uint32_t (*orig_ams_fp_ctx)(id, SEL, NSError *__autoreleasing *);
+static uint32_t (*orig_kb_fp_ctx)(id, SEL, NSError *__autoreleasing *);
+static uint32_t (*orig_kb_fp_ctx_swift)(id, SEL, NSError *__autoreleasing *);
+
+static uint32_t
+hook_ams_fp_unavailable(id self, SEL _cmd, NSError *__autoreleasing *error)
+{
+	(void)self;
+	(void)_cmd;
+	if (error != NULL) {
+		*error = [NSError errorWithDomain:@"AMSErrorDomain"
+		                             code:505
+		                         userInfo:@{ NSLocalizedDescriptionKey: @"FairPlay context unavailable" }];
+	}
+	return 0u;
+}
+
+static BOOL (*orig_kb_import_div)(id, SEL, id, NSError *__autoreleasing *);
+static BOOL
+hook_kb_import_div(id self, SEL _cmd, id data, NSError *__autoreleasing *error)
+{
+	(void)self; (void)_cmd; (void)data;
+	if (error != NULL) *error = nil;
+	return YES;
+}
+
+static id (*orig_kb_sync_acct)(id, SEL, id, uint32_t, NSError *__autoreleasing *);
+static id (*orig_kb_sync_legacy)(id, SEL, id, uint32_t, NSError *__autoreleasing *);
+static id (*orig_kb_sync_swift)(id, SEL, id, uint32_t, NSError *__autoreleasing *);
+
+static id
+hakios_kb_sync_common(id accountID, uint32_t txType, NSError *__autoreleasing *error)
+{
+	uint64_t dsid = hakios_extract_dsid_obj(accountID);
+	if (dsid != 0ULL) {
+		char path[160];
+		NSString *guid = nil;
+		Class devCls = objc_getClass("AMSDevice");
+		SEL guidSel = sel_registerName("deviceGUID");
+		if (devCls != Nil && [(id)devCls respondsToSelector:guidSel]) {
+			id g = ((id (*)(id, SEL))objc_msgSend)((id)devCls, guidSel);
+			if ([g isKindOfClass:[NSString class]] && [(NSString *)g length] > 0 && [(NSString *)g length] <= 64) {
+				guid = (NSString *)g;
+			}
+		}
+		if (guid != nil) {
+			snprintf(path, sizeof(path), "/kbsync?dsid=%llu&hw=%s", (unsigned long long)dsid, guid.UTF8String);
+		} else {
+			snprintf(path, sizeof(path), "/kbsync?dsid=%llu", (unsigned long long)dsid);
+		}
+		long st = 0;
+		NSData *resp = hakios_loopback_http("GET", path, NULL, nil, 10, &st);
+		if (st == 200 && resp.length > 0) {
+			id parsed = [NSJSONSerialization JSONObjectWithData:resp options:0 error:nil];
+			if ([parsed isKindOfClass:[NSDictionary class]]) {
+				id b64 = ((NSDictionary *)parsed)[@"kbsync"];
+				if ([b64 isKindOfClass:[NSString class]] && [(NSString *)b64 length] >= 64) {
+					NSData *pkt = [[NSData alloc] initWithBase64EncodedString:(NSString *)b64 options:0];
+					if (pkt.length >= 64) {
+						static int s_kb_ok = 0;
+						if (__atomic_add_fetch(&s_kb_ok, 1, __ATOMIC_RELAXED) <= 4) {
+							hakios_say("AMSKeybag kbsync OK (tx=%u -> %luB)", txType, (unsigned long)pkt.length);
+						}
+						if (error != NULL) *error = nil;
+						return pkt;
+					}
+				}
+			}
+		}
+	}
+	if (error != NULL) {
+		*error = [NSError errorWithDomain:@"AMSErrorDomain"
+		                             code:505
+		                         userInfo:@{ NSLocalizedDescriptionKey: @"FairPlay keybag unavailable" }];
+	}
+	return nil;
+}
+
+static id hook_kb_sync_acct(id self, SEL _cmd, id accountID, uint32_t txType, NSError *__autoreleasing *error) {
+	(void)self; (void)_cmd;
+	return hakios_kb_sync_common(accountID, txType, error);
+}
+static id hook_kb_sync_legacy(id self, SEL _cmd, id accountID, uint32_t txType, NSError *__autoreleasing *error) {
+	(void)self; (void)_cmd;
+	return hakios_kb_sync_common(accountID, txType, error);
+}
+static id hook_kb_sync_swift(id self, SEL _cmd, id accountID, uint32_t txType, NSError *__autoreleasing *error) {
+	(void)self; (void)_cmd;
+	return hakios_kb_sync_common(accountID, txType, error);
+}
+
+static BOOL (*orig_kb_import)(id, SEL, id, NSError *__autoreleasing *);
+static BOOL (*orig_kb_import_legacy)(id, SEL, id, NSError *__autoreleasing *);
+
+static BOOL
+hook_kb_import_common(id self, SEL _cmd, id data, NSError *__autoreleasing *error)
+{
+	(void)self; (void)_cmd;
+	if ([data isKindOfClass:[NSData class]] && [(NSData *)data length] > 0) {
+		static int s_imp_ok = 0;
+		if (__atomic_add_fetch(&s_imp_ok, 1, __ATOMIC_RELAXED) <= 4) {
+			hakios_say("AMSKeybag importKeybag accepted (%luB)", (unsigned long)[(NSData *)data length]);
+		}
+		if (error != NULL) *error = nil;
+		return YES;
+	}
+	if (error != NULL) {
+		*error = [NSError errorWithDomain:@"AMSErrorDomain"
+		                             code:505
+		                         userInfo:@{ NSLocalizedDescriptionKey: @"FairPlay keybag unavailable" }];
+	}
+	return NO;
+}
+
+static BOOL (*orig_ams_remote_signing_cls)(id, SEL);
+static BOOL (*orig_ams_remote_signing_enc)(id, SEL);
+static BOOL
+hook_ams_no_remote_signing(id self, SEL _cmd)
+{
+	(void)self; (void)_cmd;
+	return NO;
+}
+
+static NSInteger (*orig_ams_rp_enabled)(id, SEL);
+static NSInteger
+hook_ams_rp_disabled(id self, SEL _cmd)
+{
+	(void)self; (void)_cmd;
+	return 0;
+}
+
+static id (*orig_ams_should_rp)(id, SEL, id);
+static id
+hook_ams_should_rp_no(id self, SEL _cmd, id task)
+{
+	Class promiseCls = objc_getClass("AMSPromise");
+	Class boolCls = objc_getClass("AMSBoolean");
+	if (promiseCls != Nil && boolCls != Nil) {
+		id noObj = ((id (*)(id, SEL, BOOL))objc_msgSend)((id)boolCls, sel_registerName("booleanWithBool:"), NO);
+		if (noObj != nil) {
+			id p = ((id (*)(id, SEL, id))objc_msgSend)((id)promiseCls, sel_registerName("promiseWithResult:"), noObj);
+			if (p != nil) {
+				return p;
+			}
+		}
+	}
+	id (*fn)(id, SEL, id) = __atomic_load_n(&orig_ams_should_rp, __ATOMIC_ACQUIRE);
+	return fn != NULL ? fn(self, _cmd, task) : nil;
+}
+
+static id (*orig_ams_ua_fp_devtype)(id, SEL);
+static id
+hook_ams_ua_fp_devtype(id self, SEL _cmd)
+{
+	(void)self; (void)_cmd;
+	/* In accountsd/Preferences, returning nil avoids FairPlay -42184 while preserving
+	 * the authentic Accounts/iOS User-Agent (matches AppleMediaServices fallback). */
+	if (g_is_accountsd || g_is_preferences) {
+		return nil;
+	}
+	return @"2";
+}
+
+#define HAKIOS_AUTH_NATIVE_MODE_PATH "/private/var/hakios_sapd/auth_native_mode.txt"
+
+/* Read optional override: "fast" (default), "itunes-ua", or "off". */
+static int
+hakios_auth_native_mode(void)
+{
+	char buf[64];
+	int fd = open(HAKIOS_AUTH_NATIVE_MODE_PATH, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+	if (fd < 0) {
+		return (errno == ENOENT) ? 1 : 0; /* default fast when absent */
+	}
+	ssize_t n = read(fd, buf, sizeof(buf) - 1);
+	close(fd);
+	if (n <= 0) return 0;
+	buf[n] = '\0';
+	char *p = buf;
+	while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+	char *e = p;
+	while (*e != '\0' && *e != ' ' && *e != '\t' && *e != '\r' && *e != '\n' && *e != '#') e++;
+	*e = '\0';
+	if (strcasecmp(p, "fast") == 0) return 1;
+	if (strcasecmp(p, "itunes-ua") == 0) return 2;
+	return 0;
+}
+
+static id
+hakios_rewrite_accountsd_auth_request(id req, bool *rewrittenOut)
+{
+	if (rewrittenOut != NULL) *rewrittenOut = false;
+	if (!g_is_accountsd || ![req isKindOfClass:[NSURLRequest class]]) return req;
+	NSURLRequest *urlReq = (NSURLRequest *)req;
+	NSURL *url = urlReq.URL;
+	if (url == nil || url.host == nil || url.path == nil || urlReq.HTTPMethod == nil) return req;
+	if (strcasecmp(urlReq.HTTPMethod.UTF8String, "POST") != 0 ||
+	    strcasecmp(url.host.UTF8String, "auth.itunes.apple.com") != 0 ||
+	    strcmp(url.path.UTF8String, "/auth/v1/native") != 0) {
+		return req;
+	}
+	char aniUrl[256];
+	if (!hakios_read_anisette_url(aniUrl, sizeof(aniUrl))) return req;
+	int mode = hakios_auth_native_mode();
+	if (mode == 1) {
+		NSURLComponents *comps = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
+		if (comps == nil) return req;
+		comps.path = @"/auth/v1/native/fast";
+		NSURL *newURL = comps.URL;
+		if (newURL == nil) return req;
+		NSMutableURLRequest *mreq = [urlReq mutableCopy];
+		if (mreq == nil) return req;
+		mreq.URL = newURL;
+		if (rewrittenOut != NULL) *rewrittenOut = true;
+		hakios_say("auth_native rewrite: /auth/v1/native -> /auth/v1/native/fast");
+		return mreq;
+	}
+	if (mode == 2) {
+		NSMutableURLRequest *mreq = [urlReq mutableCopy];
+		if (mreq == nil) return req;
+		[mreq setValue:@"iTunes/12.13 (Macintosh; OS X 14.5)" forHTTPHeaderField:@"User-Agent"];
+		if (rewrittenOut != NULL) *rewrittenOut = true;
+		hakios_say("auth_native rewrite: /auth/v1/native ua=iTunes/12.13");
+		return mreq;
+	}
+	return req;
+}
+
+static void
+hakios_log_ams_auth_result(const char *path, id result, id error)
+{
+	const char *errDom = "-";
+	long errCode = 0;
+	if ([error isKindOfClass:[NSError class]]) {
+		NSError *e = (NSError *)error;
+		errDom = e.domain ? e.domain.UTF8String : "?";
+		errCode = (long)e.code;
+	}
+	long httpStatus = 0;
+	NSDictionary *d = nil;
+	if (result != nil) {
+		if ([result respondsToSelector:sel_registerName("response")]) {
+			id resp = ((id (*)(id, SEL))objc_msgSend)(result, sel_registerName("response"));
+			if ([resp isKindOfClass:[NSHTTPURLResponse class]]) {
+				httpStatus = (long)((NSHTTPURLResponse *)resp).statusCode;
+			}
+		}
+		if ([result respondsToSelector:sel_registerName("object")]) {
+			id obj = ((id (*)(id, SEL))objc_msgSend)(result, sel_registerName("object"));
+			if ([obj isKindOfClass:[NSDictionary class]]) {
+				d = (NSDictionary *)obj;
+			}
+		}
+		if (d == nil && [result respondsToSelector:sel_registerName("data")]) {
+			id data = ((id (*)(id, SEL))objc_msgSend)(result, sel_registerName("data"));
+			if ([data isKindOfClass:[NSData class]] && [(NSData *)data length] > 0) {
+				id p = [NSPropertyListSerialization propertyListWithData:(NSData *)data
+				    options:0 format:NULL error:nil];
+				if (![p isKindOfClass:[NSDictionary class]]) {
+					p = [NSJSONSerialization JSONObjectWithData:(NSData *)data options:0 error:nil];
+				}
+				if ([p isKindOfClass:[NSDictionary class]]) {
+					d = (NSDictionary *)p;
+				}
+			}
+		}
+	}
+	if (d != nil) {
+		id ft = d[@"failureType"];
+		id st = d[@"status"];
+		id ma = d[@"m-allowed"];
+		id dsid = d[@"dsPersonId"] ?: ([d[@"accountInfo"] isKindOfClass:[NSDictionary class]] ? d[@"accountInfo"][@"dsPersonId"] : nil);
+		id dlg = d[@"dialog"];
+		id ptk = d[@"passwordToken"];
+		hakios_say("AMSURLDone %s http=%ld err=%s:%ld failureType=%s status=%s m_allowed=%s hasDsid=%d hasPwdTok=%d hasDialog=%d keys=%lu",
+		    path ? path : "", httpStatus, errDom, errCode,
+		    ft != nil ? [[ft description] UTF8String] : "-",
+		    st != nil ? [[st description] UTF8String] : "-",
+		    ma != nil ? [[ma description] UTF8String] : "-",
+		    dsid != nil ? 1 : 0, ptk != nil ? 1 : 0, dlg != nil ? 1 : 0,
+		    (unsigned long)[d count]);
+	} else {
+		hakios_say("AMSURLDone %s http=%ld err=%s:%ld dict=0",
+		    path ? path : "", httpStatus, errDom, errCode);
+	}
+}
+
+/* accountsd AMSURLSession diagnostics + legacy SAP v200 /auth/v1/native/fast rewrite */
+static void (*orig_ams_sess_create)(id, SEL, id, unsigned long long, id, id, id);
+static void
+hook_ams_sess_create(id self, SEL _cmd, id req, unsigned long long sp, id activity, id h1, id h2)
+{
+	id effReq = req;
+	id effH2 = h2;
+	if (g_is_accountsd && [req isKindOfClass:[NSURLRequest class]]) {
+		bool rewrote = false;
+		effReq = hakios_rewrite_accountsd_auth_request(req, &rewrote);
+		NSURLRequest *urlReq = (NSURLRequest *)effReq;
+		NSURL *url = urlReq.URL;
+		NSString *host = url.host;
+		NSString *path = url.path;
+		if (host != nil && ([host hasSuffix:@"itunes.apple.com"] || [host hasSuffix:@"apps.apple.com"])) {
+			bool hasAmd = [urlReq valueForHTTPHeaderField:@"X-Apple-AMD"] != nil;
+			bool hasMd = [urlReq valueForHTTPHeaderField:@"X-Apple-MD"] != nil;
+			bool hasSig = [urlReq valueForHTTPHeaderField:@"X-Apple-ActionSignature"] != nil;
+			bool hasGs = [urlReq valueForHTTPHeaderField:@"X-Apple-GS-Token"] != nil;
+			hakios_say("AMSURLSession %s %s%s (amd=%d md=%d sig=%d gs=%d)",
+			    urlReq.HTTPMethod ? urlReq.HTTPMethod.UTF8String : "?",
+			    host.UTF8String, path ? path.UTF8String : "",
+			    hasAmd ? 1 : 0, hasMd ? 1 : 0, hasSig ? 1 : 0, hasGs ? 1 : 0);
+			if ([host isEqualToString:@"auth.itunes.apple.com"] && h2 != nil) {
+				NSString *pathCopy = [path copy];
+				void (^origDone)(id, id) = [(void (^)(id, id))h2 copy];
+				effH2 = [^(id result, id error) {
+					hakios_log_ams_auth_result(pathCopy ? pathCopy.UTF8String : "", result, error);
+					origDone(result, error);
+				} copy];
+			}
+		}
+	}
+	void (*fn)(id, SEL, id, unsigned long long, id, id, id) =
+	    __atomic_load_n(&orig_ams_sess_create, __ATOMIC_ACQUIRE);
+	if (fn != NULL) fn(self, _cmd, effReq, sp, activity, h1, effH2);
+}
+
+static id (*orig_ams_res_object)(id, SEL);
+static id
+hook_ams_res_object(id self, SEL _cmd)
+{
+	id (*fn)(id, SEL) = __atomic_load_n(&orig_ams_res_object, __ATOMIC_ACQUIRE);
+	id obj = fn != NULL ? fn(self, _cmd) : nil;
+	if (g_is_accountsd && [obj isKindOfClass:[NSDictionary class]]) {
+		id resp = [self respondsToSelector:sel_registerName("response")]
+		    ? ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("response")) : nil;
+		NSURL *url = [resp isKindOfClass:[NSURLResponse class]] ? ((NSURLResponse *)resp).URL : nil;
+		if (url != nil && url.host != nil && [url.host isEqualToString:@"auth.itunes.apple.com"]) {
+			static uintptr_t s_last_logged = 0;
+			uintptr_t cur = (uintptr_t)(__bridge void *)self;
+			if (cur != s_last_logged) {
+				s_last_logged = cur;
+				NSDictionary *d = (NSDictionary *)obj;
+				id ft = d[@"failureType"];
+				id st = d[@"status"];
+				id ma = d[@"m-allowed"];
+				id dsid = d[@"dsPersonId"] ?: d[@"accountInfo"][@"dsPersonId"];
+				id dlg = d[@"dialog"];
+				hakios_say("AMSURLResult %s failureType=%s status=%s m_allowed=%s hasDsid=%d hasDialog=%d",
+				    url.path ? url.path.UTF8String : "",
+				    ft != nil ? [[ft description] UTF8String] : "-",
+				    st != nil ? [[st description] UTF8String] : "-",
+				    ma != nil ? [[ma description] UTF8String] : "-",
+				    dsid != nil ? 1 : 0, dlg != nil ? 1 : 0);
+			}
+		}
+	}
+	return obj;
+}
+
+static void (*orig_ams_sess_resp)(id, SEL, id, id, id, id);
+static void
+hook_ams_sess_resp(id self, SEL _cmd, id session, id task, id response, id completion)
+{
+	if (g_is_accountsd && [response isKindOfClass:[NSHTTPURLResponse class]]) {
+		NSHTTPURLResponse *hr = (NSHTTPURLResponse *)response;
+		NSURL *url = hr.URL;
+		NSString *host = url.host;
+		if (host != nil && ([host hasSuffix:@"itunes.apple.com"] || [host hasSuffix:@"apps.apple.com"])) {
+			id act = hr.allHeaderFields[@"X-Apple-ActionName"] ?: hr.allHeaderFields[@"x-apple-actionname"];
+			const char *actStr = [act isKindOfClass:[NSString class]] ? [(NSString *)act UTF8String] : "-";
+			hakios_say("AMSURLSession resp %s%s http=%ld action=%s",
+			    host.UTF8String, url.path ? url.path.UTF8String : "",
+			    (long)hr.statusCode, actStr ? actStr : "-");
+		}
+	}
+	void (*fn)(id, SEL, id, id, id, id) = __atomic_load_n(&orig_ams_sess_resp, __ATOMIC_ACQUIRE);
+	if (fn != NULL) fn(self, _cmd, session, task, response, completion);
+}
+
+/* Guard bootstrap_look_up3 against dead com.apple.fairplayd* in Preferences/accountsd/amsengagementd
+ * (processes that do not run inject_store.c's hook_no_fairplayd). */
+typedef void (*hakios_mshook_fn)(void *, void *, void **);
+typedef kern_return_t (*hakios_bs_lookup3_fn)(mach_port_t, const char *, mach_port_t *, pid_t,
+    const unsigned char *, uint64_t);
+static hakios_bs_lookup3_fn orig_bs_lookup3 = NULL;
+static _Thread_local bool t_in_bs_lookup3 = false;
+
+static kern_return_t
+hook_bs_lookup3_fp(mach_port_t bp, const char *name, mach_port_t *sp, pid_t pid,
+    const unsigned char *instance, uint64_t flags)
+{
+	if (!t_in_bs_lookup3 && name != NULL &&
+	    ((strncmp(name, "com.apple.fairplayd", 19) == 0 && (name[19] == '\0' || name[19] == '.')) ||
+	     strcmp(name, "com.apple.unfreed") == 0)) {
+		t_in_bs_lookup3 = true;
+		static int s_fp_refused = 0;
+		if (__atomic_add_fetch(&s_fp_refused, 1, __ATOMIC_RELAXED) <= 8) {
+			hakios_say("refused %s lookup (no fairplayd)", name);
+		}
+		t_in_bs_lookup3 = false;
+		if (sp != NULL) *sp = MACH_PORT_NULL;
+		return 1102; /* BOOTSTRAP_UNKNOWN_SERVICE */
+	}
+	hakios_bs_lookup3_fn fn = __atomic_load_n(&orig_bs_lookup3, __ATOMIC_ACQUIRE);
+	return fn != NULL ? fn(bp, name, sp, pid, instance, flags) : 1102;
+}
+
+static void
+hakios_install_fairplayd_guard(void)
+{
+	static bool s_done = false;
+	if (s_done) return;
+	s_done = true;
+
+	void *sub = dlopen("/var/jb/usr/lib/libsubstrate.dylib", RTLD_NOW);
+	if (sub == NULL) {
+		sub = dlopen("/var/jb/Library/Frameworks/CydiaSubstrate.framework/CydiaSubstrate", RTLD_NOW);
+	}
+	hakios_mshook_fn mshook = sub != NULL ? (hakios_mshook_fn)dlsym(sub, "MSHookFunction") : NULL;
+	void *sym = dlsym(RTLD_DEFAULT, "bootstrap_look_up3");
+	if (mshook != NULL && sym != NULL) {
+		mshook(sym, (void *)hook_bs_lookup3_fp, (void **)&orig_bs_lookup3);
+		hakios_say("fairplayd bootstrap_look_up3 guard armed");
+	}
+}
+
+static void
+hakios_ensure_mescal_hooked(void)
+{
+	static void (*fn)(void) = NULL;
+	static bool looked_up = false;
+	if (!looked_up) {
+		looked_up = true;
+		fn = (void (*)(void))dlsym(RTLD_DEFAULT, "hakios_mescal_ensure_hooked");
+	}
+	if (fn != NULL) {
+		fn();
+	}
+}
+
+static void
+install_ams_store_hooks(void)
+{
+	static bool s_logged_ams = false;
+	int cnt = 0;
+	if (objc_getClass("AMSAnisette") != Nil) {
+		hakios_ensure_mescal_hooked();
+		cnt += hakios_swizzle_method("AMSAnisette", "_headersForRequest:account:type:",
+		    true, (IMP)hook_ams_ani_ihdrs, (IMP *)&orig_ams_ani_ihdrs) ? 1 : 0;
+		cnt += hakios_swizzle_method("AMSAnisette", "_handleActionName:actionData:account:type:bag:",
+		    true, (IMP)hook_ams_ani_handle_action, (IMP *)&orig_ams_ani_handle_action) ? 1 : 0;
+		cnt += hakios_swizzle_method("AMSAnisette", "_eraseProvisioningForType:account:",
+		    true, (IMP)hook_ams_ani_erase, (IMP *)&orig_ams_ani_erase) ? 1 : 0;
+		cnt += hakios_swizzle_method("AMSAnisette", "_syncMachineWithActionData:type:account:bag:",
+		    true, (IMP)hook_ams_ani_sync, (IMP *)&orig_ams_ani_sync) ? 1 : 0;
+	}
+	if (objc_getClass("AMSAnisetteProvisionTask") != Nil) {
+		cnt += hakios_swizzle_method("AMSAnisetteProvisionTask", "_startProvisioningWithOutputSessionID:error:",
+		    false, (IMP)hook_ams_prov_start, (IMP *)&orig_ams_prov_start) ? 1 : 0;
+		cnt += hakios_swizzle_method("AMSAnisetteProvisionTask", "_processFinishProvisioningResult:sessionID:error:",
+		    false, (IMP)hook_ams_prov_finish, (IMP *)&orig_ams_prov_finish) ? 1 : 0;
+	}
+	if (objc_getClass("AMSFairPlayContext") != Nil) {
+		cnt += hakios_swizzle_method("AMSFairPlayContext", "fairplayContextIDWithError:",
+		    false, (IMP)hook_ams_fp_unavailable, (IMP *)&orig_ams_fp_ctx) ? 1 : 0;
+	}
+	if (objc_getClass("AMSKeybag") != Nil) {
+		cnt += hakios_swizzle_method("AMSKeybag", "fairplayContextWithError:",
+		    false, (IMP)hook_ams_fp_unavailable, (IMP *)&orig_kb_fp_ctx) ? 1 : 0;
+		cnt += hakios_swizzle_method("AMSKeybag", "fairplayContextWithErrorForSwift:",
+		    false, (IMP)hook_ams_fp_unavailable, (IMP *)&orig_kb_fp_ctx_swift) ? 1 : 0;
+		cnt += hakios_swizzle_method("AMSKeybag", "importDiversityBagWithData:error:",
+		    false, (IMP)hook_kb_import_div, (IMP *)&orig_kb_import_div) ? 1 : 0;
+		cnt += hakios_swizzle_method("AMSKeybag", "keybagSyncDataWithAccountID:transactionType:error:",
+		    false, (IMP)hook_kb_sync_acct, (IMP *)&orig_kb_sync_acct) ? 1 : 0;
+		cnt += hakios_swizzle_method("AMSKeybag", "keybagSyncData:transactionType:outError:",
+		    false, (IMP)hook_kb_sync_legacy, (IMP *)&orig_kb_sync_legacy) ? 1 : 0;
+		cnt += hakios_swizzle_method("AMSKeybag", "keybagSyncDataWithAccountID:transactionType:errorForSwift:",
+		    false, (IMP)hook_kb_sync_swift, (IMP *)&orig_kb_sync_swift) ? 1 : 0;
+		cnt += hakios_swizzle_method("AMSKeybag", "importKeybagWithData:error:",
+		    false, (IMP)hook_kb_import_common, (IMP *)&orig_kb_import) ? 1 : 0;
+		cnt += hakios_swizzle_method("AMSKeybag", "importKeybagData:outError:",
+		    false, (IMP)hook_kb_import_common, (IMP *)&orig_kb_import_legacy) ? 1 : 0;
+	}
+	if (objc_getClass("AMSDefaults") != Nil) {
+		cnt += hakios_swizzle_method("AMSDefaults", "enableRemoteSecuritySigning",
+		    true, (IMP)hook_ams_no_remote_signing, (IMP *)&orig_ams_remote_signing_cls) ? 1 : 0;
+		cnt += hakios_swizzle_method("AMSDefaults", "reversePushEnabled",
+		    true, (IMP)hook_ams_rp_disabled, (IMP *)&orig_ams_rp_enabled) ? 1 : 0;
+	}
+	if (objc_getClass("AMSURLRequestEncoder") != Nil) {
+		cnt += hakios_swizzle_method("AMSURLRequestEncoder", "enableRemoteSecuritySigning",
+		    false, (IMP)hook_ams_no_remote_signing, (IMP *)&orig_ams_remote_signing_enc) ? 1 : 0;
+	}
+	if (objc_getClass("AMSURLProtocolHandler") != Nil) {
+		cnt += hakios_swizzle_method("AMSURLProtocolHandler", "shouldEnableReversePushForTask:",
+		    false, (IMP)hook_ams_should_rp_no, (IMP *)&orig_ams_should_rp) ? 1 : 0;
+	}
+	/* Only replace AMSUserAgent._sharedComponentFairPlayDeviceType in procs inject_store.c doesn't hook */
+	if ((g_is_preferences || g_is_accountsd || strcmp(g_proc, "itunesstored") == 0 ||
+	     strcmp(g_proc, "amsengagementd") == 0) && objc_getClass("AMSUserAgent") != Nil) {
+		cnt += hakios_swizzle_method("AMSUserAgent", "_sharedComponentFairPlayDeviceType",
+		    false, (IMP)hook_ams_ua_fp_devtype, (IMP *)&orig_ams_ua_fp_devtype) ? 1 : 0;
+	}
+	if (g_is_accountsd && objc_getClass("AMSURLSession") != Nil) {
+		cnt += hakios_swizzle_method("AMSURLSession",
+		    "createDataTaskWithRequest:signpostID:activity:dataTaskCreationCompletionHandler:requestCompletionHandler:",
+		    false, (IMP)hook_ams_sess_create, (IMP *)&orig_ams_sess_create) ? 1 : 0;
+		cnt += hakios_swizzle_method("AMSURLSession",
+		    "URLSession:dataTask:didReceiveResponse:completionHandler:",
+		    false, (IMP)hook_ams_sess_resp, (IMP *)&orig_ams_sess_resp) ? 1 : 0;
+		cnt += hakios_swizzle_method("AMSURLResult", "object",
+		    false, (IMP)hook_ams_res_object, (IMP *)&orig_ams_res_object) ? 1 : 0;
+	}
+	if (cnt > 0 && !s_logged_ams) {
+		s_logged_ams = true;
+		hakios_say("AMS Store/Anisette/Keybag hooks armed (%d)", cnt);
+	}
+}
+
+/* ============================================================================
  * Entrypoint & Lazy Image Loader Hook
  * ============================================================================ */
 
@@ -2700,6 +3676,9 @@ hakios_install_active_hooks(void)
 	}
 	if (g_is_icloud_auth_client && g_icloud_on) {
 		install_auth_hooks();
+	}
+	if ((g_is_store_proc || g_is_preferences || g_is_accountsd) && g_icloud_on) {
+		install_ams_store_hooks();
 	}
 	pthread_mutex_unlock(&g_hook_mu);
 }
@@ -2738,14 +3717,22 @@ hakios_apple_auth_hooks_init(void)
 	g_is_akd = (strcmp(g_proc, "akd") == 0);
 	g_is_apsd = (strcmp(g_proc, "apsd") == 0);
 	g_is_cloudd = (strcmp(g_proc, "cloudd") == 0);
+	g_is_preferences = (strcmp(g_proc, "Preferences") == 0);
+	g_is_accountsd = (strcmp(g_proc, "accountsd") == 0);
+	g_is_store_proc = (strcmp(g_proc, "AppStore") == 0 ||
+	                   strcmp(g_proc, "appstored") == 0 ||
+	                   strcmp(g_proc, "amsaccountsd") == 0 ||
+	                   strcmp(g_proc, "amsengagementd") == 0 ||
+	                   strcmp(g_proc, "itunesstored") == 0 ||
+	                   strcmp(g_proc, "storekitd") == 0);
 	g_is_icloud_auth_client = g_is_akd ||
-	                          strcmp(g_proc, "accountsd") == 0 ||
+	                          g_is_accountsd ||
 	                          strcmp(g_proc, "appleaccountd") == 0 ||
-	                          strcmp(g_proc, "Preferences") == 0 ||
+	                          g_is_preferences ||
 	                          strcmp(g_proc, "ind") == 0 ||
 	                          strcmp(g_proc, "familycircled") == 0;
 
-	bool kc_target = g_is_icloud_auth_client || g_is_cloudd ||
+	bool kc_target = g_is_icloud_auth_client || g_is_cloudd || g_is_store_proc ||
 	                 strcmp(g_proc, "cdpd") == 0 ||
 	                 strcmp(g_proc, "bird") == 0 ||
 	                 strcmp(g_proc, "cloudphotod") == 0 ||
@@ -2766,9 +3753,12 @@ hakios_apple_auth_hooks_init(void)
 	}
 	hakios_say("active icloud=%d apns=%d kc=%d", g_icloud_on ? 1 : 0, g_apns_on ? 1 : 0, g_needs_kc_interpose ? 1 : 0);
 
+	if (g_icloud_on && (g_is_preferences || g_is_accountsd || strcmp(g_proc, "amsengagementd") == 0)) {
+		hakios_install_fairplayd_guard();
+	}
 	hakios_install_active_hooks();
 	if ((g_is_cloudd && g_icloud_on) || (g_is_apsd && g_apns_on) ||
-	    (g_is_icloud_auth_client && g_icloud_on)) {
+	    ((g_is_icloud_auth_client || g_is_store_proc) && g_icloud_on)) {
 		__atomic_store_n(&g_in_add_image, 1, __ATOMIC_RELEASE);
 		_dyld_register_func_for_add_image(hakios_image_added);
 		__atomic_store_n(&g_in_add_image, 0, __ATOMIC_RELEASE);

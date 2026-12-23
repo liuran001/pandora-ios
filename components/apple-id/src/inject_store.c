@@ -8387,9 +8387,15 @@ local_account_of(id store, const char *who)
 static id
 new_active_account(id self, SEL cmd)
 {
-	(void)cmd;
 	if (g_opt_store_account && is_store_daemon_proc()) {
 		id real = signed_account_of(self);
+
+		if (real != NULL) {
+			return real;
+		}
+	}
+	if ((boot_arg_one("apple_auth") || boot_arg_one("apple_icloud")) && old_active_account != NULL) {
+		id real = old_active_account(self, cmd);
 
 		if (real != NULL) {
 			return real;
@@ -8405,6 +8411,10 @@ new_active_account_type(id self, SEL cmd, void *media_type)
 	Class promise_class;
 	const char *bare;
 
+	if (account == NULL && (boot_arg_one("apple_auth") || boot_arg_one("apple_icloud")) &&
+	    old_active_account != NULL) {
+		account = old_active_account(self, sel_registerName("ams_activeiTunesAccount"));
+	}
 	if (account == NULL) {
 		account = local_account_of(self, "ams_activeiTunesAccountForMediaType:");
 	}
@@ -10673,6 +10683,13 @@ hakios_store_init(void)
 		    replacements[i].replacement == (IMP)new_reverse_push) {
 			replacements[i].done = true;
 		}
+	}
+	if (name != NULL && strcmp(name, "itunesstored") == 0) {
+		slide = (uintptr_t)_dyld_get_shared_cache_range(&length) - CACHE_BASE;
+		who = name;
+		hook_fairplay();
+		hook_no_fairplayd();
+		return;
 	}
 	if (name == NULL || (strcmp(name, "appstored") != 0 && strcmp(name, "AppStore") != 0
 	    && strcmp(name, "jetpackassetd") != 0 && strcmp(name, "amsaccountsd") != 0
