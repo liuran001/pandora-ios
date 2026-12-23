@@ -1112,7 +1112,19 @@ __attribute__((constructor)) static void motion_start(void)
 	}
 	find_crash_getter();
 	cal_start();
-	hook_motion_manager();
+	/*
+	 * (12-24) motion_fusion=1: backboardd's service gives every OTHER program device motion through Apple's CoreMotion
+	 * (userland/userland/src/hid_fusion.h); here ours answers as before and never asks that service, so nothing is worked out
+	 * twice. motion_fusion=2, to compare the two: CMMotionManager is left to Apple here too, but for Compass and Maps, whose
+	 * device motion follows the north, which that service has not got. A program that may not read the boot-args keeps ours.
+	 */
+	char arguments[1024];
+	if (read_text("kern.bootargs", arguments, sizeof(arguments)) && strstr(arguments, "motion_fusion=2") != NULL &&
+	    strcmp(me, "Compass") != 0 && strcmp(me, "Maps") != 0) {
+		say("motion_fusion=2: CMMotionManager left to Apple's CoreMotion");
+	} else {
+		hook_motion_manager();
+	}
 	hook_altimeter();
 	hook_location_manager();
 	/* (12-09) our data objects answer every Apple getter (stubs where we have no value): Compass's 2nd crash */

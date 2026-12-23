@@ -845,6 +845,9 @@ struct service {
 	volatile long long report_interval;     /* the "ReportInterval" a client last set (microseconds; -1: none yet) */
 };
 
+/* told of each "ReportInterval" set, once hid_fusion.h (motion_fusion=1) waits for its own */
+static void (*volatile service_interval_changed)(void);
+
 /* The properties of a service of ours; the event server asks for them one at a time. */
 static CFTypeRef
 service_copy_property(__unused void *target, void *refcon, __unused IOHIDServiceClientRef service, CFStringRef key)
@@ -905,6 +908,9 @@ service_set_property(__unused void *target, void *refcon, __unused IOHIDServiceC
 
 		CFNumberGetValue(value, kCFNumberSInt64Type, &interval);
 		((struct service *)refcon)->report_interval = interval;
+		if (service_interval_changed != NULL) {
+			service_interval_changed();
+		}
 	}
 	/*
 	 * (2026-12-02) on a sensor service of ours (not the touch screen's nor the buttons'): every key a client sets, the first
@@ -1363,6 +1369,8 @@ cm_orientation_hooks(void)
 #include "hid_motion.h"
 /* ... and the gyroscope's rates, for the same, as a third */
 #include "hid_gyro.h"
+/* ... and the two put together, device motion for every program (boot-arg motion_fusion=1) */
+#include "hid_fusion.h"
 /* ... and the sensor hub's ambient light, proximity, compass and barometer (2026-12-02) */
 #include "hid_hub.h"
 /* ... and the keyboards bluetoothd connects, each as one more */
@@ -1440,6 +1448,7 @@ input_thread(__unused void *arg)
 		orientation_start(client);      /* (the phone's orientation, when the kernel follows it: hid_orientation.h) */
 		motion_start(client);           /* (the accelerometer's samples, when the kernel gives them: hid_motion.h) */
 		gyro_start(client);             /* (the gyroscope's rates, when the kernel gives them: hid_gyro.h) */
+		fusion_start(client);           /* (motion_fusion=1: device motion out of the two: hid_fusion.h) */
 		hid_start(client);              /* (Bluetooth keyboards, as they come: hid_devices.h) */
 		hub_start(client, buttons);     /* (light, proximity, compass, barometer, raise to wake: hid_hub.h; before the line below) */
 	}
