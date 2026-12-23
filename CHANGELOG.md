@@ -103,6 +103,18 @@ What changed in HakiOS, for people who use it, build it or port it to a phone. C
 what a reader does with the project, not by commit: `git log` has the detail. There are no release
 tags yet, so the current work is one section.
 
+## 2026-12-24 (built and tested on a computer, not yet run on the phone)
+
+Always on:
+
+- Metal: twenty-two corrections of metal2vulkan taken from its later commits
+- App Store: failed installs and sign-ins say why; missing apps are looked up again
+- `idle_probe=2` leaves the cores' cluster state alone (another SM8850 device reset itself by it); `=3` includes it
+
+Behind boot arguments, all off by default ([the list](Documentation/switches-2026-12-24.md)): threads that sleep until their
+interrupt, Wi-Fi scans of the channels asked for, frame times for CoreAnimation, device motion for every app, the earpiece for
+apps' own calls, memoryless textures that take no memory, and small kernel corrections.
+
 ## 2026-12-23
 
 - Faster Wi-Fi: 5 GHz, with Wi-Fi 6 on 80 MHz
