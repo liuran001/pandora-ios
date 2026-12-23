@@ -1,0 +1,74 @@
+Turnip: a feedback loop that a draw turns on in the middle of a dynamic rendering (metal2vulkan's framebuffer fetch), applied after
+mesa-gen8-fixes.patch as one more bit of boot-arg tu_gen8=MASK:
+  32  the draw is not left early before the pass is taken out of tile memory (it read memory while the pass was in GMEM), clears are flushed
+      before such reads, and what is still to be flushed at the pass's end is handed on.  akshaynexus/OneiOS 3a000d4, userland/metal/
+      turnip-dynamic-feedback-gmem.patch, its parts 2 to 4 (part 1, after UniXNU PR 332: our runtime sets the state in each pass).
+      Written for an Adreno 750; whether the 840 shows the fault is not known.
+Mesa's own code: MIT.
+
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -8375,7 +8375,9 @@
+ {
+    struct tu_shader *fs = cmd->state.shaders[MESA_SHADER_FRAGMENT];
+ 
+-   if (!fs->fs.dynamic_input_attachments_used)
++   if ((!fs || !fs->fs.dynamic_input_attachments_used) &&
++       !((tu_gen8_fixes & TU_GEN8_DYNAMIC_FEEDBACK) &&
++         cmd->vk.dynamic_graphics_state.feedback_loops))
+       return;
+ 
+    /* Input attachments may read data from a load op, so we have to invalidate
+@@ -8444,7 +8446,9 @@
+    if (cmd->vk.dynamic_graphics_state.ds.stencil.test_enable)
+       rp->drawcall_bandwidth_per_sample_sum += stencil_bandwidth * 2;
+ 
+-   if (cmd->state.dirty & TU_CMD_DIRTY_FS)
++   if ((cmd->state.dirty & TU_CMD_DIRTY_FS) ||
++       ((tu_gen8_fixes & TU_GEN8_DYNAMIC_FEEDBACK) &&
++        cmd->vk.dynamic_graphics_state.feedback_loops))
+       tu_flush_dynamic_input_attachments(cmd);
+ 
+    tu_emit_cache_flush_renderpass<CHIP>(cmd);
+@@ -8479,7 +8483,9 @@
+ 
+    /* Early exit if there is nothing to emit, saves CPU cycles */
+    uint32_t dirty = cmd->state.dirty;
+-   if (!dynamic_draw_state_dirty && !(dirty & ~TU_CMD_DIRTY_COMPUTE_DESC_SETS))
++   if (!dynamic_draw_state_dirty && !(dirty & ~TU_CMD_DIRTY_COMPUTE_DESC_SETS) &&
++       (!(tu_gen8_fixes & TU_GEN8_DYNAMIC_FEEDBACK) ||
++        BITSET_IS_EMPTY(cmd->vk.dynamic_graphics_state.dirty)))
+       return VK_SUCCESS;
+ 
+    struct tu_tess_params *tess_params = &cmd->state.tess_params;
+@@ -8557,7 +8563,8 @@
+       tu6_build_depth_plane_z_mode<CHIP>(cmd, &cs);
+    }
+ 
+-   if (BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
++   if ((tu_gen8_fixes & TU_GEN8_DYNAMIC_FEEDBACK) ||
++       BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
+                    MESA_VK_DYNAMIC_ATTACHMENT_FEEDBACK_LOOP_ENABLE)) {
+       if (cmd->vk.dynamic_graphics_state.feedback_loops &&
+           !cmd->state.rp.disable_gmem) {
+@@ -9881,6 +9888,10 @@
+          tu_disable_draw_states(cmd_buffer, &cmd_buffer->cs);
+       } else {
+          TU_CALLX(cmd_buffer->device, tu_cmd_render)(cmd_buffer, fdm_offsets);
++         if (tu_gen8_fixes & TU_GEN8_DYNAMIC_FEEDBACK) {
++            cmd_buffer->state.cache.pending_flush_bits |=
++               cmd_buffer->state.renderpass_cache.pending_flush_bits;
++         }
+       }
+ 
+       tu_reset_render_pass(cmd_buffer);
+--- a/src/freedreno/vulkan/tu_util.h
++++ b/src/freedreno/vulkan/tu_util.h
+@@ -492,6 +492,7 @@
+    TU_GEN8_UNUSED_XS_BASE = 1 << 2,      /* a stage without a shader gets a null base address */
+    TU_GEN8_LINEAR_GMEM_SWAP = 1 << 3,    /* a linear BGRA target is read from GMEM without its swap */
+    TU_GEN8_WHOLE_SUBMITS = 1 << 4,       /* a kernel submission ends where a command buffer does */
++   TU_GEN8_DYNAMIC_FEEDBACK = 1 << 5,    /* a feedback loop turned on in the middle of a dynamic rendering is acted on */
+ };
+ 
+ extern uint32_t tu_gen8_fixes;
