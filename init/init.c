@@ -999,6 +999,8 @@ set_aside_launchservices(void)
 	printf("  LaunchServices: %d .csstore files set aside (lsd builds its database anew)\n", find_csstores("/private/var", 7));
 }
 
+#include "ls_keep.h"            /* boot-arg ls_keep=1 or 2: LaunchServices' database after a stop that was not clean */
+
 /*
  * (popsicle, 2026-11-23) MobileGestalt's cache, made anew at every boot: /private/var is kept on the storage now, and the cache kept
  * with it answered from the device tree of the boot that made it -- the flashlight of torch=N (camera-flash) stayed unknown to
@@ -2498,6 +2500,7 @@ main(int argc, char **argv, char **envp)
 	mount_writable();
 	restore_var();
 	reset_layout();
+	ls_keep();
 	mg_cache_fresh();
 	clock_floor();
 	clock_rtc();

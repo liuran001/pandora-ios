@@ -317,6 +317,18 @@ bind(int fd, const void *address, unsigned length)
 	return (int)SC(SYS_bind, fd, address, length, 0, 0, 0);
 }
 
+long
+sem_open(const char *name, int flags, int mode, unsigned value)
+{
+	return SC(SYS_sem_open, name, flags, mode, value, 0, 0);
+}
+
+int
+sem_close(long sem)
+{
+	return (int)SC(SYS_sem_close, sem, 0, 0, 0, 0, 0);
+}
+
 int
 reboot(int howto)
 {

@@ -26,7 +26,7 @@ enum {
 	SYS_select = 93, SYS_fsync = 95, SYS_socket = 97, SYS_bind = 104, SYS_gettimeofday = 116, SYS_settimeofday = 122,
 	SYS_fchown = 123, SYS_rename = 128, SYS_mkdir = 136, SYS_rmdir = 137, SYS_utimes = 138, SYS_pread = 153, SYS_pwrite = 154,
 	SYS_mount = 167, SYS_mmap = 197, SYS_lseek = 199, SYS_ftruncate = 201, SYS_getxattr = 234,
-	SYS_setxattr = 236, SYS_listxattr = 240, SYS_lstat_extended = 280, SYS_chmod_extended = 282, SYS_sysctlbyname = 274, SYS_stat64 = 338, SYS_fstat64 = 339,
+	SYS_setxattr = 236, SYS_listxattr = 240, SYS_sem_open = 268, SYS_sem_close = 269, SYS_lstat_extended = 280, SYS_chmod_extended = 282, SYS_sysctlbyname = 274, SYS_stat64 = 338, SYS_fstat64 = 339,
 	SYS_lstat64 = 340, SYS_getdirentries64 = 344, SYS_lchown = 364,
 };
 
@@ -178,6 +178,9 @@ int     ftruncate(int fd, off_t length);
 int     fsync(int fd);
 ssize_t pread(int fd, void *buf, size_t count, off_t offset);
 ssize_t pwrite(int fd, const void *buf, size_t count, off_t offset);
+/* a named POSIX semaphore: what sem_open gives (-1: errno) goes to sem_close; the name stays until the kernel stops */
+long    sem_open(const char *name, int flags, int mode, unsigned value);
+int     sem_close(long sem);
 int     socket(int domain, int type, int protocol);
 int     bind(int fd, const void *address, unsigned length);
 
