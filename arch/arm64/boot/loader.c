@@ -89,9 +89,21 @@ efi_main(efi_handle image, efi_system_table *st)
 		SCREEN.width = GOP->mode->info->width;
 		SCREEN.height = GOP->mode->info->height;
 		SCREEN.stride = GOP->mode->info->pixels_per_scanline * 4;
-		for (unsigned i = 0; i < sizeof(platforms) / sizeof(platforms[0]); i++)
-			if (platforms[i]->fb_base == SCREEN.base)
+		/* Phones on the same SoC share the firmware's framebuffer address (popsicle and pandora: fc800000):
+		 * the width tells them apart. A board that names its width wins over one that does not. */
+		const struct platform *any_width = NULL;
+		for (unsigned i = 0; i < sizeof(platforms) / sizeof(platforms[0]); i++) {
+			if (platforms[i]->fb_base != SCREEN.base)
+				continue;
+			if (platforms[i]->fb_width == SCREEN.width) {
 				PLAT = platforms[i];
+				break;
+			}
+			if (platforms[i]->fb_width == 0 && any_width == NULL)
+				any_width = platforms[i];
+		}
+		if (PLAT == &platform_qemu_virt && any_width != NULL)
+			PLAT = any_width;
 		/* Only QEMU maps fw_cfg at 0x09020000. A real phone with an
 		 * unrecognized GOP base still has a usable firmware framebuffer;
 		 * don't probe QEMU MMIO just because no board profile matched. */

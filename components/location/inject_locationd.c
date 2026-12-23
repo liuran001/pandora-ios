@@ -52,6 +52,11 @@
  * message, as after the ~5-minute ends it has here anyway), the way the round-4 boot got its core back. And it says
  * whether locationd's main queue still runs a block (a client waiting on a held locationd is SpringBoard's
  * suspected stall at the lock, 2026-11-25).
+ * (boot-arg locd_pidpath=1, off without it) Guard against a client process that exits before CLDaemonClient
+ * registration finishes: proc_pidpath_audittoken() fails for a dead process, sending locationd down its nullCKP path
+ * where it passes NULL to strlen() (SIGSEGV). When enabled, a failed lookup returns a harmless stand-in executable
+ * path so registration completes and the closed connection tears down normally. Ported from
+ * oosexgang/hakios-xnu-kernel (components/location/inject_locationd_gnss.c, commit af2c289).
  */
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
@@ -71,6 +76,7 @@
 #include <string.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 
 /* -(id)initInSilo:(CLSilo *)silo, as the runtime spells it: the one shape this replacement is written for */
@@ -739,6 +745,61 @@ separate_silos(void)
 	say("locationd: no cohorts: each silo has a queue of its own\n");
 }
 
+/*
+ * (boot-arg locd_pidpath=1, off without it) Dead-client proc_pidpath_audittoken() guard.
+ * Ported from oosexgang/hakios-xnu-kernel (components/location/inject_locationd_gnss.c, commit af2c289).
+ */
+extern int proc_pidpath_audittoken(audit_token_t *audittoken, void *buffer, uint32_t buffersize);
+
+static bool pidpath_guard_enabled;
+
+static bool
+boot_arg_is_one(const char *name)
+{
+	char args[2048];
+	size_t len = sizeof(args) - 1;
+	size_t nlen = strlen(name);
+
+	if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) != 0) {
+		return false;
+	}
+	args[len] = '\0';
+	for (const char *p = args; (p = strstr(p, name)) != NULL; p += nlen) {
+		if ((p == args || p[-1] == ' ') && p[nlen] == '=' && p[nlen + 1] == '1' &&
+		    (p[nlen + 2] == '\0' || p[nlen + 2] == ' ')) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static int
+hakios_proc_pidpath_audittoken(audit_token_t *audittoken, void *buffer, uint32_t buffersize)
+{
+	static const char stand_in[] = "/usr/libexec/hakios-client-gone";
+	static unsigned logged;
+	int r = proc_pidpath_audittoken(audittoken, buffer, buffersize);
+
+	if (!pidpath_guard_enabled || r > 0 || buffer == NULL || buffersize <= sizeof(stand_in)) {
+		return r;
+	}
+	if (logged < 20) {
+		logged++;
+		say("locationd: locd_pidpath: dead client (pid=%d pidversion=%d), returning stand-in path\n",
+		    audittoken != NULL ? (int)audittoken->val[5] : -1,
+		    audittoken != NULL ? (int)audittoken->val[7] : -1);
+	}
+	memcpy(buffer, stand_in, sizeof(stand_in));
+	return (int)(sizeof(stand_in) - 1);
+}
+
+__attribute__((used)) static const struct {
+	const void *replacement;
+	const void *replaced;
+} pidpath_interpose[] __attribute__((section("__DATA,__interpose"))) = {
+	{ (const void *)hakios_proc_pidpath_audittoken, (const void *)proc_pidpath_audittoken },
+};
+
 __attribute__((constructor))
 static void
 locationd_silo_init(void)
@@ -752,6 +813,10 @@ locationd_silo_init(void)
 		return;
 	}
 	console = open("/dev/console", O_WRONLY | O_NOCTTY | O_CLOEXEC);
+	pidpath_guard_enabled = boot_arg_is_one("locd_pidpath");
+	if (pidpath_guard_enabled) {
+		say("locationd: locd_pidpath=1: dead-client proc_pidpath_audittoken stand-in active\n");
+	}
 	catch_crashes();
 	start_cpu_watch();
 	separate_silos();

@@ -23,6 +23,8 @@
  */
 #include <fts.h>
 #import <Foundation/Foundation.h>
+#import <Security/Security.h>
+#include <notify.h>
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
 #include <signal.h>
@@ -32,6 +34,7 @@ extern int proc_name(int pid, void *buffer, uint32_t buffersize);
 #include <objc/message.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <spawn.h>
 #include <stdio.h>
 #include <string.h>
@@ -44,6 +47,7 @@ extern int proc_name(int pid, void *buffer, uint32_t buffersize);
 #include <unistd.h>
 #include <zlib.h>
 #include "zipread.h"
+#include "../apple-id/src/storepriv.h"
 
 extern char **environ;
 int proc_pidpath(int pid, void *buffer, uint32_t buffersize);
@@ -75,6 +79,122 @@ static int g_prog_base = 0, g_prog_span = 100;
 static void prog(int pct, const char *text)
 {
 	printf("progress %d %s\n", g_prog_base + pct * g_prog_span / 100, text);
+}
+
+/* boot-arg check ("key=1" as a standalone token in kern.bootargs): OFF by default */
+static BOOL boot_arg_is_one(const char *key)
+{
+	char args[1024] = { 0 };
+	size_t len = sizeof(args) - 1;
+	size_t klen = strlen(key);
+
+	if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) != 0) return NO;
+	args[len] = '\0';
+	for (const char *p = args; (p = strstr(p, key)) != NULL; p += klen) {
+		if ((p == args || p[-1] == ' ' || p[-1] == '\t') && p[klen] == '=' && p[klen + 1] == '1' &&
+		    (p[klen + 2] == '\0' || p[klen + 2] == ' ' || p[klen + 2] == '\t')) {
+			return YES;
+		}
+	}
+	return NO;
+}
+
+/* read ipatool's own signed-in Account JSON from the shared dev.majd.ipatool keychain group (never logs token/password) */
+static NSDictionary *read_ipatool_account(void)
+{
+	NSDictionary *query = @{
+		(__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+		(__bridge id)kSecAttrService: @"ipatool-auth.service",
+		(__bridge id)kSecAttrAccount: @"account",
+		(__bridge id)kSecAttrAccessGroup: @"dev.majd.ipatool",
+		(__bridge id)kSecReturnData: @YES,
+		(__bridge id)kSecMatchLimit: (__bridge id)kSecMatchLimitOne,
+	};
+	CFTypeRef result = NULL;
+	OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query, &result);
+	if (status != errSecSuccess || result == NULL) {
+		if (status != errSecItemNotFound) {
+			fprintf(stderr, "installerd: ipatool keychain read failed (OSStatus %d)\n", (int)status);
+		}
+		if (result != NULL) CFRelease(result);
+		return nil;
+	}
+	NSData *data = (__bridge_transfer NSData *)result;
+	if (![data isKindOfClass:[NSData class]] || data.length == 0) return nil;
+	id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+	return [obj isKindOfClass:[NSDictionary class]] ? obj : nil;
+}
+
+/* extract one named entry (e.g. "iTunesMetadata.plist") from a zip IPA into raw NSData, or nil */
+static NSData *zip_read_entry(NSString *ipaPath, NSString *wantName)
+{
+	int fd = open(ipaPath.fileSystemRepresentation, O_RDONLY);
+	if (fd < 0) return nil;
+	struct stat st;
+	if (fstat(fd, &st) != 0 || st.st_size < 22) { close(fd); return nil; }
+	size_t size = (size_t)st.st_size;
+	const uint8_t *z = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
+	close(fd);
+	if (z == MAP_FAILED) return nil;
+	long eocd = -1;
+	for (long i = (long)size - 22; i >= 0 && i >= (long)size - 22 - 65535; i--) {
+		if (zr_le32(z + i) == 0x06054b50) { eocd = i; break; }
+	}
+	NSData *outData = nil;
+	if (eocd >= 0) {
+		uint64_t count = zr_le16(z + eocd + 10);
+		uint64_t cd = zr_le32(z + eocd + 16);
+		if ((cd == 0xffffffff || count == 0xffff) && eocd >= 20 && zr_le32(z + eocd - 20) == 0x07064b50) {
+			uint64_t z64 = zr_le64(z + eocd - 20 + 8);
+			if (z64 + 56 <= size && zr_le32(z + z64) == 0x06064b50) {
+				count = zr_le64(z + z64 + 32);
+				cd = zr_le64(z + z64 + 48);
+			}
+		}
+		uint64_t p = cd > size ? size : cd;
+		for (uint64_t n = 0; n < count && p + 46 <= size && zr_le32(z + p) == 0x02014b50; n++) {
+			uint16_t method = zr_le16(z + p + 10);
+			uint16_t nlen = zr_le16(z + p + 28), xlen = zr_le16(z + p + 30), clen = zr_le16(z + p + 32);
+			uint64_t csize = zr_le32(z + p + 20), usize = zr_le32(z + p + 24), local = zr_le32(z + p + 42);
+			if (p + 46 + nlen + xlen > size) break;
+			for (uint64_t x = p + 46 + nlen; x + 4 <= p + 46 + nlen + xlen;) {
+				uint16_t id = zr_le16(z + x), len = zr_le16(z + x + 2);
+				if (id == 0x0001 && x + 4 + 24 <= size) {
+					uint64_t q = x + 4;
+					if (usize == 0xffffffff) { usize = zr_le64(z + q); q += 8; }
+					if (csize == 0xffffffff) { csize = zr_le64(z + q); q += 8; }
+					if (local == 0xffffffff) { local = zr_le64(z + q); }
+				}
+				x += 4 + len;
+			}
+			NSString *name = [[NSString alloc] initWithBytes:z + p + 46 length:nlen encoding:NSUTF8StringEncoding];
+			p += 46 + nlen + xlen + clen;
+			if (![name isEqualToString:wantName] || usize == 0 || usize > (4u << 20)) continue;
+			if (local > size || size - local < 30) break;
+			uint64_t data = local + 30 + zr_le16(z + local + 26) + zr_le16(z + local + 28);
+			if (data > size || csize > size - data) break;
+			if (method == 0 && csize == usize) {
+				outData = [NSData dataWithBytes:z + data length:(NSUInteger)usize];
+			} else if (method == 8) {
+				NSMutableData *buf = [NSMutableData dataWithLength:(NSUInteger)usize];
+				z_stream s;
+				memset(&s, 0, sizeof s);
+				if (inflateInit2(&s, -15) == Z_OK) {
+					s.next_in = (Bytef *)(z + data);
+					s.avail_in = (uInt)csize;
+					s.next_out = (Bytef *)buf.mutableBytes;
+					s.avail_out = (uInt)usize;
+					int ir = inflate(&s, Z_FINISH);
+					uLong got = s.total_out;
+					inflateEnd(&s);
+					if (ir == Z_STREAM_END && got == usize) outData = buf;
+				}
+			}
+			break;
+		}
+	}
+	munmap((void *)z, size);
+	return outData;
 }
 
 /* the IPA's Info.plist: ipa_info() of zipread.h (shared with the SpringBoard part) */
@@ -620,7 +740,7 @@ static void owner_name(NSString *app, NSString *bid)
 
 /* ---- the worker ---- */
 
-static int install(NSString *ipa)
+static int install_with_meta(NSString *ipa, NSData *itunesMeta)
 {
 	NSFileManager *fm = [NSFileManager defaultManager];
 	if (![fm isReadableFileAtPath:ipa]) {
@@ -650,6 +770,10 @@ static int install(NSString *ipa)
 		printf("error Could not unpack the IPA%s\n", r < 0 ? "" : " (no Payload/*.app in it)");
 		[fm removeItemAtPath:tmp error:nil];
 		return 1;
+	}
+	if (itunesMeta == nil && boot_arg_is_one("store_account")) {
+		NSString *mp = [tmp stringByAppendingPathComponent:@"iTunesMetadata.plist"];
+		if ([fm isReadableFileAtPath:mp]) itunesMeta = [NSData dataWithContentsOfFile:mp];
 	}
 	NSString *app = [payload stringByAppendingPathComponent:appName];
 	/* (11-28 ~23:15) owner_name() no longer called: the owner wanted the full names in the picker, not on the home screen
@@ -692,6 +816,11 @@ static int install(NSString *ipa)
 	NSDictionary *meta = @{ @"MCMMetadataIdentifier": bid, @"MCMMetadataContentClass": @1,
 		@"MCMMetadataUUID": container.lastPathComponent, @"MCMMetadataSchemaVersion": @1, @"MCMMetadataVersion": @5 };
 	[meta writeToFile:[container stringByAppendingPathComponent:@".com.apple.mobile_container_manager.metadata.plist"] atomically:YES];
+	if (itunesMeta.length > 0 && boot_arg_is_one("store_account")) {
+		NSString *metaOut = [container stringByAppendingPathComponent:@"iTunesMetadata.plist"];
+		[itunesMeta writeToFile:metaOut atomically:YES];
+		chmod(metaOut.fileSystemRepresentation, 0644);
+	}
 	chown_tree(container, 33, 33);
 	chmod(container.fileSystemRepresentation, 0755);
 
@@ -700,10 +829,28 @@ static int install(NSString *ipa)
 		printf("error The app is in place but iOS did not take it (LaunchServices)\n");
 		return 1;
 	}
+	if (itunesMeta.length > 0 && boot_arg_is_one("store_account")) {
+		Class ws = NSClassFromString(@"LSApplicationWorkspace");
+		id w = ws != Nil ? [ws defaultWorkspace] : nil;
+		SEL upd = NSSelectorFromString(@"updateiTunesMetadataWithData:forApplicationAtURL:error:");
+		if (w != nil && [w respondsToSelector:upd]) {
+			NSError *me = nil;
+			BOOL (*uf)(id, SEL, id, id, NSError **) = (BOOL (*)(id, SEL, id, id, NSError **))objc_msgSend;
+			BOOL ok = uf(w, upd, itunesMeta, [NSURL fileURLWithPath:dest], &me);
+			fprintf(stderr, "installerd: iTunesMetadata for %s (%lu bytes): %s%s\n", bid.UTF8String,
+			    (unsigned long)itunesMeta.length, ok ? "registered" : "not applied",
+			    me != nil ? me.localizedDescription.UTF8String : "");
+		}
+	}
 	remember(bid);
 	fprintf(stderr, "installerd: %s %s in %s\n", bid.UTF8String, update ? "updated" : "installed", container.UTF8String);
 	printf("done %s\n", bid.UTF8String);
 	return 0;
+}
+
+static int install(NSString *ipa)
+{
+	return install_with_meta(ipa, nil);
 }
 
 /* ---- the App Store pipeline (2026-12-01): GET = ipatool download -> unfairplay decrypt -> install() ----
@@ -836,15 +983,18 @@ static NSString *reason_of(NSString *output)
 	return s.length > 300 ? [s substringToIndex:300] : s;
 }
 
+/* nobody signed in, or Apple wants the owner again ("auth code is required": the token ran out and signing in with the kept
+   password asks for a code). "failed to get account" alone is any keychain error, one that passes too: not that. */
 static BOOL says_not_signed_in(NSString *o)
 {
 	NSString *l = o.lowercaseString;
 	return [l containsString:@"not logged in"] || [l containsString:@"login required"] || [l containsString:@"auth login"] ||
-	    [l containsString:@"failed to read account"] || [l containsString:@"failed to get account"] ||
+	    [l containsString:@"could not be found in the keyring"] || [l containsString:@"auth code is required"] ||
 	    [l containsString:@"item not found"] || [l containsString:@"password token"] || [l containsString:@"unauthorized"];
 }
 
-/* ACCOUNT: who ipatool is signed in as ("done EMAIL"), or "error needlogin" */
+/* ACCOUNT: who ipatool is signed in as ("name X", "store 143480", "done EMAIL"), "error needlogin", or "error TEXT" when that
+   could not be found out (which is not "signed out") */
 static int account(void)
 {
 	NSString *ipa = tool(@"ipatool");
@@ -859,11 +1009,14 @@ static int account(void)
 		if ([name isKindOfClass:[NSString class]] && [name length] > 0) {
 			printf("name %s\n", [name UTF8String]);     /* (the store's avatar shows its initials) */
 		}
+		/* the country Apple has for this account: the one Get looks an app up in (ipatool-3b02b4c.patch) */
+		id front = json_field(o, @"storefront");
+		if ([front isKindOfClass:[NSString class]] && [front intValue] > 0) printf("store %d\n", [front intValue]);
 		printf("done %s\n", [email UTF8String]);
 		return 0;
 	}
 	fprintf(stderr, "installerd: account: %s\n", reason_of(o).UTF8String);
-	printf("error needlogin\n");
+	printf("error %s\n", says_not_signed_in(o) ? "needlogin" : reason_of(o).UTF8String);
 	return 1;
 }
 
@@ -899,6 +1052,7 @@ static int login(void)
 	BOOL asks_code = [o.lowercaseString containsString:@"2fa code is required"] || [o.lowercaseString containsString:@"auth-code"];
 	if (success && !asks_code) {
 		printf("done %s\n", [em isKindOfClass:[NSString class]] ? [em UTF8String] : email.UTF8String);
+		notify_post("com.hakios.store.accountChanged");
 		say("signed in to the App Store tools");
 		return 0;
 	}
@@ -916,6 +1070,17 @@ static BOOL have_model(void)
 	NSArray *items = [NSFileManager.defaultManager contentsOfDirectoryAtPath:MODEL_DIR error:nil];
 	return items.count > 0;
 }
+
+/* the bytes of the files in a folder */
+static long long folder_size(NSString *dir)
+{
+	long long all = 0;
+	NSDirectoryEnumerator *en = [NSFileManager.defaultManager enumeratorAtPath:dir];
+	for (NSString *n in en) { (void)n; all += (long long)[en.fileAttributes fileSize]; }
+	return all;
+}
+
+#define STALL_SECONDS 300      /* a download whose folder has not changed for so long is given up */
 
 /* GET BUNDLEID SIZE: download, decrypt, install. SIZE (bytes, from the catalog) only scales the download's progress. */
 static int get_app(NSString *bid, long long size)
@@ -944,6 +1109,9 @@ static int get_app(NSString *bid, long long size)
 		return 1;
 	}
 	int st = 0, last = -1;
+	long long before_it = -1;
+	time_t moved = time(NULL);
+	BOOL stalled = NO;
 	for (;;) {
 		pid_t w = waitpid(pid, &st, WNOHANG);
 		if (w == pid || (w < 0 && errno != EINTR)) break;
@@ -958,7 +1126,21 @@ static int get_app(NSString *bid, long long size)
 			printf("progress %d Downloading\n", pct);
 			last = pct;
 		}
+		/* ipatool has no limit of its own on a connection that goes quiet, and every other Get waits behind this one */
+		if (got != before_it) {
+			before_it = got;
+			moved = time(NULL);
+		} else if (!stalled && time(NULL) - moved > STALL_SECONDS) {
+			stalled = YES;
+			fprintf(stderr, "installerd: download %s: nothing for %d s at %lld bytes: ended\n", bid.UTF8String, STALL_SECONDS, got);
+			kill(pid, SIGKILL);
+		}
 		usleep(400000);
+	}
+	if (stalled) {
+		printf("error The download stopped: nothing arrived for %d minutes\n", STALL_SECONDS / 60);
+		[fm removeItemAtPath:dir error:nil];
+		return 1;
 	}
 	NSString *o = [NSString stringWithContentsOfFile:log encoding:NSUTF8StringEncoding error:nil] ?: @"";
 	id outPath = json_field(o, @"output");
@@ -997,40 +1179,230 @@ static int get_app(NSString *bid, long long size)
 	NSString *dec = [dir stringByAppendingPathComponent:@"decrypted.ipa"];
 	NSString *report = [dir stringByAppendingPathComponent:@".unfairplay-report.json"];
 	NSString *dout = nil;
-	int dr = run_capture(@[ ufp, @"decrypt", @"--input", enc, @"--output", dec, @"--report", report, @"--model", MODEL_DIR,
-		@"--force" ], &dout);
+	/* (minutes for a big app: what it has written so far moves the progress) */
+	long long whole = MAX(1, (long long)[[fm attributesOfItemAtPath:enc error:nil] fileSize]), before = folder_size(dir);
+	NSString *dlog = [dir stringByAppendingPathComponent:@".unfairplay.out"];
+	pid_t dpid = start_to_file(@[ ufp, @"decrypt", @"--input", enc, @"--output", dec, @"--report", report, @"--model", MODEL_DIR,
+		@"--force" ], dlog, nil, nil);
+	int dr = -1, dst = 0, dlast = 60;
+	while (dpid > 0) {
+		pid_t w = waitpid(dpid, &dst, WNOHANG);
+		if (w == dpid) dr = wait_status(dst);
+		if (w == dpid || (w < 0 && errno != EINTR)) break;
+		int pct = 60 + (int)MAX(0, MIN(9, (folder_size(dir) - before) * 10 / whole));
+		if (pct > dlast) {
+			printf("progress %d Decrypting\n", pct);
+			dlast = pct;
+		}
+		usleep(500000);
+	}
+	dout = [NSString stringWithContentsOfFile:dlog encoding:NSUTF8StringEncoding error:nil] ?: @"";
 	fprintf(stderr, "installerd: unfairplay decrypt: %d %s\n", dr, reason_of(dout).UTF8String);
 	if (dr != 0 || ![fm fileExistsAtPath:dec]) {
 		printf("error Decryption failed: %s\n", reason_of(dout).UTF8String);
 		[fm removeItemAtPath:dir error:nil];
 		return 1;
 	}
+	NSData *itunesMeta = boot_arg_is_one("store_account") ? zip_read_entry(enc, @"iTunesMetadata.plist") : nil;
 	[fm removeItemAtPath:enc error:nil];
 
 	/* 4. install (70-100 %) */
 	g_prog_base = 70;
 	g_prog_span = 30;
-	int ir = install(dec);
+	int ir = install_with_meta(dec, itunesMeta);
 	[fm removeItemAtPath:dir error:nil];
 	return ir;
 }
 
+/* PURCHASES (boot-arg store_owned=1): Apple's true owned iPhone apps for the signed-in ipatool account */
+static int purchases(void)
+{
+	if (!boot_arg_is_one("store_owned")) {
+		printf("error disabled\n");
+		return 1;
+	}
+	NSString *ipa = tool(@"ipatool");
+	if (ipa == nil) {
+		printf("error ipatool is not on this phone\n");
+		return 1;
+	}
+	NSDictionary *acct = read_ipatool_account();
+	id dsidObj = acct[@"directoryServicesIdentifier"];
+	if ([dsidObj isKindOfClass:[NSString class]] && [dsidObj longLongValue] > 0) {
+		printf("dsid %lld\n", [dsidObj longLongValue]);
+	}
+	NSISO8601DateFormatter *iso = [[NSISO8601DateFormatter alloc] init];
+	iso.formatOptions = NSISO8601DateFormatWithInternetDateTime | NSISO8601DateFormatWithFractionalSeconds;
+	NSISO8601DateFormatter *isoPlain = [[NSISO8601DateFormatter alloc] init];
+	isoPlain.formatOptions = NSISO8601DateFormatWithInternetDateTime;
+	NSMutableSet<NSNumber *> *seen = [NSMutableSet set];
+	int sent = 0;
+	int totalExpected = -1;
+	for (int page = 1; page <= 20; page++) {
+		NSString *o = nil;
+		int r = run_capture(@[ ipa, @"list-purchases", @"--platform", @"iphone", @"--max-results", @"100",
+			@"--page", [NSString stringWithFormat:@"%d", page], @"--format", @"json", @"--non-interactive" ], &o);
+		if (r != 0) {
+			if (page == 1) {
+				fprintf(stderr, "installerd: purchases: %s\n", reason_of(o).UTF8String);
+				printf("error %s\n", says_not_signed_in(o) ? "needlogin" : reason_of(o).UTF8String);
+				return 1;
+			}
+			break;
+		}
+		id appsObj = json_field(o, @"apps");
+		id totalObj = json_field(o, @"totalCount");
+		if ([totalObj respondsToSelector:@selector(intValue)] && [totalObj intValue] >= 0) {
+			totalExpected = [totalObj intValue];
+		}
+		if (![appsObj isKindOfClass:[NSArray class]]) break;
+		NSArray *apps = (NSArray *)appsObj;
+		for (id item in apps) {
+			if (![item isKindOfClass:[NSDictionary class]]) continue;
+			NSDictionary *d = (NSDictionary *)item;
+			long long itemID = [d[@"id"] respondsToSelector:@selector(longLongValue)] ? [d[@"id"] longLongValue] : 0;
+			NSString *bid = [d[@"bundleID"] isKindOfClass:[NSString class]] ? d[@"bundleID"] : @"";
+			NSString *name = [d[@"name"] isKindOfClass:[NSString class]] ? d[@"name"] : @"";
+			NSString *pdate = [d[@"purchaseDate"] isKindOfClass:[NSString class]] ? d[@"purchaseDate"] : nil;
+			if (itemID <= 0 || [seen containsObject:@(itemID)]) continue;
+			[seen addObject:@(itemID)];
+			long long epoch = 0;
+			if (pdate.length > 0) {
+				NSDate *dt = [iso dateFromString:pdate] ?: [isoPlain dateFromString:pdate];
+				if (dt != nil) epoch = (long long)[dt timeIntervalSince1970];
+			}
+			name = [[[name stringByReplacingOccurrencesOfString:@"\t" withString:@" "]
+			    stringByReplacingOccurrencesOfString:@"\n" withString:@" "]
+			    stringByReplacingOccurrencesOfString:@"\r" withString:@" "];
+			bid = [[[bid stringByReplacingOccurrencesOfString:@"\t" withString:@""]
+			    stringByReplacingOccurrencesOfString:@"\n" withString:@""]
+			    stringByReplacingOccurrencesOfString:@"\r" withString:@""];
+			printf("app %lld\t%s\t%lld\t%s\n", itemID, bid.UTF8String, epoch, name.UTF8String);
+			sent++;
+		}
+		if ((int)apps.count < 100 || (totalExpected >= 0 && sent >= totalExpected)) break;
+	}
+	printf("done %d\n", sent);
+	return 0;
+}
+
 /* ---- the daemon ---- */
 
-static BOOL from_springboard(int s)
+enum {
+	PEER_DENY = 0,
+	PEER_SPRINGBOARD = 1,
+	PEER_APPSTORE = 2,
+	PEER_STORE_DAEMON = 3,
+};
+
+static int peer_kind(int s)
 {
 	pid_t pid = 0;
 	socklen_t len = sizeof(pid);
-	if (getsockopt(s, SOL_LOCAL, LOCAL_PEERPID, &pid, &len) != 0 || pid <= 0) return NO;
+	if (getsockopt(s, SOL_LOCAL, LOCAL_PEERPID, &pid, &len) != 0 || pid <= 0) return PEER_DENY;
 	char path[1024] = { 0 };
-	if (proc_pidpath(pid, path, sizeof(path)) <= 0) return NO;
-	if (strcmp(path, "/System/Library/CoreServices/SpringBoard.app/SpringBoard") == 0) return YES;
+	if (proc_pidpath(pid, path, sizeof(path)) <= 0) return PEER_DENY;
+	if (strcmp(path, "/System/Library/CoreServices/SpringBoard.app/SpringBoard") == 0) return PEER_SPRINGBOARD;
 	/* (2026-12-01) the App Store app too: our pages inside it (components/store/storepages.m) install what they offer */
-	if (strcmp(path, "/Applications/AppStore.app/AppStore") == 0) return YES;
+	if (strcmp(path, "/Applications/AppStore.app/AppStore") == 0) return PEER_APPSTORE;
+	/* (store_account=1) Apple's own store daemons may ask for the signed-in ipatool iTunes account over this socket */
+	if (boot_arg_is_one("store_account") && (
+	    strcmp(path, "/System/Library/Frameworks/StoreKit.framework/Support/storekitd") == 0 ||
+	    strcmp(path, "/System/Library/PrivateFrameworks/AppStoreDaemon.framework/Support/appstored") == 0 ||
+	    strcmp(path, "/System/Library/PrivateFrameworks/iTunesStore.framework/Support/itunesstored") == 0 ||
+	    strcmp(path, "/System/Library/PrivateFrameworks/AppleMediaServices.framework/amsaccountsd") == 0)) {
+		return PEER_STORE_DAEMON;
+	}
 	say("refused a request from %s (pid %d)", path, pid);
-	return NO;
+	return PEER_DENY;
 }
 
+/* stream ipatool's signed-in account directly over the verified peer socket (token only for store daemons, never logged) */
+static void send_store_account(int s, BOOL withToken)
+{
+	NSDictionary *acct = read_ipatool_account();
+	NSString *email = [acct[@"email"] isKindOfClass:[NSString class]] ? acct[@"email"] : nil;
+	NSString *dsid = [acct[@"directoryServicesIdentifier"] isKindOfClass:[NSString class]] ? acct[@"directoryServicesIdentifier"] : nil;
+	NSString *storefront = [acct[@"storeFront"] isKindOfClass:[NSString class]] ? acct[@"storeFront"] : nil;
+	NSString *pod = [acct[@"pod"] isKindOfClass:[NSString class]] ? acct[@"pod"] : nil;
+	NSString *name = [acct[@"name"] isKindOfClass:[NSString class]] ? acct[@"name"] : nil;
+	NSString *token = withToken && [acct[@"passwordToken"] isKindOfClass:[NSString class]] ? acct[@"passwordToken"] : nil;
+	if (email.length == 0 || dsid.length == 0 || dsid.longLongValue <= 0) {
+		dprintf(s, "error needlogin\n");
+		return;
+	}
+	dprintf(s, "email=%s\n", email.UTF8String);
+	dprintf(s, "dsid=%lld\n", dsid.longLongValue);
+	if (storefront.length > 0) dprintf(s, "storefront=%s\n", storefront.UTF8String);
+	if (pod.length > 0) dprintf(s, "pod=%s\n", pod.UTF8String);
+	if (name.length > 0) dprintf(s, "name=%s\n", name.UTF8String);
+	if (token.length > 0) {
+		const char *ts = token.UTF8String;
+		if (ts != NULL && strchr(ts, '\n') == NULL) {
+			dprintf(s, "token=%s\n", ts);
+		}
+	}
+	dprintf(s, "done\n");
+}
+
+/*
+ * (store_session=1) The session cookies Apple's store gave the owner when they signed in with the App Store's own page
+ * (ipatool, which keeps them in $HOME/.ipatool/cookies as a JSON list): those still good, for Apple's hosts, of the
+ * account signed in now. Only over the socket, only to a store daemon, one line each; the log gets their number, never a
+ * name or a value. Nothing here is made up: with no jar there is no line.
+ */
+static void send_store_cookies(int s)
+{
+	NSDictionary *acct = read_ipatool_account();
+	NSString *dsid = [acct[@"directoryServicesIdentifier"] isKindOfClass:[NSString class]] ? acct[@"directoryServicesIdentifier"] : nil;
+	if (dsid.longLongValue <= 0) {
+		dprintf(s, "error needlogin\n");
+		return;
+	}
+	const char *home = getenv("HOME");   /* (as tool_env() has it for ipatool) */
+	NSString *jar = [@(home != NULL && *home != 0 ? home : "/var/root") stringByAppendingPathComponent:@".ipatool/cookies"];
+	NSData *data = [NSData dataWithContentsOfFile:jar];
+	id list = data.length > 0 && data.length < (1u << 20) ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+	NSISO8601DateFormatter *when = [[NSISO8601DateFormatter alloc] init];
+	NSMutableData *out = [NSMutableData data];
+	time_t now = time(NULL);
+	unsigned sent = 0, left = 0;
+	for (id one in [list isKindOfClass:[NSArray class]] ? list : @[]) {
+		if (![one isKindOfClass:[NSDictionary class]]) continue;
+		NSDictionary *c = one;
+		NSString *name = c[@"Name"], *value = c[@"Value"], *domain = c[@"Domain"], *path = c[@"Path"], *expires = c[@"Expires"];
+		if (![name isKindOfClass:[NSString class]] || ![value isKindOfClass:[NSString class]] ||
+		    ![domain isKindOfClass:[NSString class]] || ![path isKindOfClass:[NSString class]] ||
+		    ![expires isKindOfClass:[NSString class]]) { left++; continue; }
+		/* Go writes fractions of a second, which the formatter does not read */
+		NSRange dot = [expires rangeOfString:@"\\.[0-9]+" options:NSRegularExpressionSearch];
+		if (dot.location != NSNotFound) expires = [expires stringByReplacingCharactersInRange:dot withString:@""];
+		NSDate *end = [when dateFromString:expires];
+		if (end == nil) { left++; continue; }
+		struct storecookie k = {
+			.name = (char *)name.UTF8String, .value = (char *)value.UTF8String,
+			.domain = (char *)domain.lowercaseString.UTF8String, .path = (char *)path.UTF8String,
+			.secure = [c[@"Secure"] isEqual:@YES], .http_only = [c[@"HttpOnly"] isEqual:@YES], .host_only = [c[@"HostOnly"] isEqual:@YES],
+			.expires = (long long)end.timeIntervalSince1970,
+		};
+		/* (a NUL inside would cut the C string short: such a one is not a cookie) */
+		if (!storecookie_usable(&k, dsid.longLongValue, now) || strlen(k.name) != [name lengthOfBytesUsingEncoding:NSUTF8StringEncoding] ||
+		    strlen(k.value) != [value lengthOfBytesUsingEncoding:NSUTF8StringEncoding]) { left++; continue; }
+		NSData *row = [[NSString stringWithFormat:@"cookie\t%s\t%s\t%s\t%s\t-%s%s%s\t%lld\n", k.name, k.value, k.domain, k.path,
+		    k.secure ? "s" : "", k.http_only ? "h" : "", k.host_only ? "o" : "", k.expires] dataUsingEncoding:NSUTF8StringEncoding];
+		if (row == nil || out.length + row.length + 16 > STORECOOKIES_MAX) { left++; continue; }
+		[out appendData:row];
+		sent++;
+	}
+	[out appendBytes:"done\n" length:5];
+	for (size_t at = 0; at < out.length; ) {
+		ssize_t w = write(s, (const char *)out.bytes + at, out.length - at);
+		if (w <= 0) break;
+		at += (size_t)w;
+	}
+	memset(out.mutableBytes, 0, out.length);
+	say("store session: %u cookies given to a store daemon, %u left out", sent, left);
+}
 
 /* (12-12) KICKSTORE: end appstored (SIGKILL, as its crash loop did until 12-07); launchd starts it again on demand and the
    App Store's queries reload after the reconnect ("Forcing query refresh following broker connection") -> Open */
@@ -1050,7 +1422,7 @@ static int kick_appstored(void)
 	return k;
 }
 
-static void serve_one(int s)
+static void serve_one(int s, int peer)
 {
 	char line[2048];
 	ssize_t n = 0;
@@ -1060,10 +1432,22 @@ static void serve_one(int s)
 		n++;
 	}
 	line[n] = 0;
+	if (peer == PEER_STORE_DAEMON) {
+		if (strcmp(line, "STOREACCOUNT") == 0 && boot_arg_is_one("store_account")) {
+			send_store_account(s, YES);
+		} else if (strcmp(line, "STORECOOKIES") == 0 && boot_arg_is_one("store_account") && boot_arg_is_one("store_session")) {
+			send_store_cookies(s);
+		} else {
+			dprintf(s, "error Refused\n");
+		}
+		return;
+	}
 	/*
 	 * INSTALL /path.ipa        install a local IPA
 	 * GET BUNDLEID SIZE        App Store: download (ipatool) + decrypt (unfairplay) + install
 	 * ACCOUNT                  App Store: who the tools are signed in as
+	 * ACCOUNTMETA              App Store: signed-in email/dsid/storefront (no token), when store_owned=1 or store_account=1
+	 * PURCHASES                App Store: true owned iPhone apps from Apple (ipatool list-purchases), when store_owned=1
 	 * LOGIN BASE64             App Store: sign in; BASE64 of "EMAIL\nPASSWORD\n[CODE]" -- handed to the worker on its
 	 *                          standard input, never put in a command line or the log
 	 */
@@ -1086,6 +1470,13 @@ static void serve_one(int s)
 		return;
 	} else if (strcmp(line, "ACCOUNT") == 0) {
 		argv[1] = "account";
+	} else if (strcmp(line, "ACCOUNTMETA") == 0 && peer == PEER_APPSTORE &&
+	    (boot_arg_is_one("store_owned") || boot_arg_is_one("store_account"))) {
+		send_store_account(s, NO);
+		return;
+	} else if (strcmp(line, "PURCHASES") == 0 && peer == PEER_APPSTORE && boot_arg_is_one("store_owned")) {
+		argv[1] = "purchases";
+		say("purchases list requested");
 	} else if (strncmp(line, "LOGIN ", 6) == 0) {
 		argv[1] = "login";
 		secret = [[NSData alloc] initWithBase64EncodedString:@(line + 6) options:NSDataBase64DecodingIgnoreUnknownCharacters];
@@ -1099,22 +1490,50 @@ static void serve_one(int s)
 		dprintf(s, "error Unknown request\n");
 		return;
 	}
+	/*
+	 * (2026-12-22, "signing in turns for ever") one app at a time, but only the apps: a sign-in and "who is signed in" have
+	 * their own thread and do not wait for the nine minutes of a big one any more.
+	 */
+	static pthread_mutex_t one_app = PTHREAD_MUTEX_INITIALIZER;
+	static char got_last[256];      /* (under one_app) the bundle the last GET put in, "" if it failed */
+	BOOL app = strcmp(argv[1], "install") == 0 || strcmp(argv[1], "get") == 0;
+	if (app && pthread_mutex_trylock(&one_app) != 0) {
+		say("%s waits for the one before it", argv[1]);
+		dprintf(s, "progress 1 Waiting\n");
+		pthread_mutex_lock(&one_app);
+		/* the App Store was closed and opened again meanwhile, and the same app tapped again: it is in now */
+		if (strcmp(argv[1], "get") == 0 && strcmp(got_last, bid) == 0) {
+			pthread_mutex_unlock(&one_app);
+			say("get %s: the one before it was the same app", bid);
+			dprintf(s, "done %s\n", bid);
+			return;
+		}
+	}
+	if (app) got_last[0] = 0;
 	int in[2] = { -1, -1 };
 	posix_spawn_file_actions_t fa;
 	posix_spawn_file_actions_init(&fa);
 	if (secret != nil && pipe(in) == 0) {
 		posix_spawn_file_actions_adddup2(&fa, in[0], 0);
-		posix_spawn_file_actions_addclose(&fa, in[1]);
+	} else {
+		posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0);
 	}
+	/* nothing but its three streams for the worker: who asks waits for the end of its connection, and a copy of it in
+	   another request's worker would keep it open until that one is through */
+	posix_spawnattr_t at;
+	posix_spawnattr_init(&at);
+	posix_spawnattr_setflags(&at, POSIX_SPAWN_CLOEXEC_DEFAULT);
 	posix_spawn_file_actions_adddup2(&fa, s, 1);
 	posix_spawn_file_actions_adddup2(&fa, s, 2);
 	pid_t pid;
-	int r = posix_spawn(&pid, SELF, &fa, NULL, argv, environ);
+	int r = posix_spawn(&pid, SELF, &fa, &at, argv, environ);
 	posix_spawn_file_actions_destroy(&fa);
+	posix_spawnattr_destroy(&at);
 	if (in[0] >= 0) close(in[0]);
 	if (r != 0) {
 		if (in[1] >= 0) close(in[1]);
 		dprintf(s, "error Could not start the installer: %s\n", strerror(r));
+		if (app) pthread_mutex_unlock(&one_app);
 		return;
 	}
 	if (in[1] >= 0) {
@@ -1123,7 +1542,9 @@ static void serve_one(int s)
 		secret = nil;
 	}
 	int st = 0;
-	waitpid(pid, &st, 0);
+	while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+	if (strcmp(argv[1], "get") == 0 && WIFEXITED(st) && WEXITSTATUS(st) == 0) strlcpy(got_last, bid, sizeof got_last);
+	if (app) pthread_mutex_unlock(&one_app);
 	say("%s finished: %d", argv[1], WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st));
 }
 
@@ -1866,10 +2287,14 @@ static int serve(void)
 			sleep(1);
 			continue;
 		}
-		if (from_springboard(s)) {
-			@autoreleasepool { serve_one(s); }
-		}
-		close(s);
+		fcntl(s, F_SETFD, FD_CLOEXEC);
+		[NSThread detachNewThreadWithBlock:^{
+			int peer = peer_kind(s);
+			if (peer != PEER_DENY) {
+				@autoreleasepool { serve_one(s, peer); }
+			}
+			close(s);
+		}];
 	}
 }
 
@@ -1883,8 +2308,9 @@ int main(int argc, char **argv)
 			return get_app(@(argv[2]), argc >= 4 ? atoll(argv[3]) : 0);
 		if (argc == 2 && strcmp(argv[1], "reregister") == 0) return reregister();
 		if (argc == 2 && strcmp(argv[1], "account") == 0) return account();
+		if (argc == 2 && strcmp(argv[1], "purchases") == 0) return purchases();
 		if (argc == 2 && strcmp(argv[1], "login") == 0) return login();
-		fprintf(stderr, "usage: installerd serve | install FILE.ipa | get BUNDLEID [SIZE] | account | login (stdin)\n");
+		fprintf(stderr, "usage: installerd serve | install FILE.ipa | get BUNDLEID [SIZE] | account | purchases | login (stdin)\n");
 		return 2;
 	}
 }

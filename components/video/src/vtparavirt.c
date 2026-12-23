@@ -35,6 +35,11 @@
  *   Efds   ours: the stream's avcC, when its parameter sets are new (the guest makes the format description)
  *   Eemt   ours: one coded frame as a sample buffer (atoms), in pieces of 16 KiB at most; ,efl bit 1 = dropped
  * as UniXNU's VtHost.cpp has them for its iris encoder.
+ * (2026-12-23) And the phone's own video decoder (boot-arg iris=2: /dev/hakios-iris, iris_decoder.c), asked first for every
+ * decoder session: pictures go from its buffers into the guest's pixel buffers by the kernel's copy. A session FFmpeg decodes
+ * from the start is one the hardware does not take; one whose hardware fails goes on in FFmpeg, from the samples kept since the
+ * last key frame. Each session's line says which it is. Without the device, or with /private/var/tmp/vtpv-iris-off, it is
+ * FFmpeg alone, as before.
  * Off with /private/var/tmp/vtpv-off (VideoToolbox then keeps its own decoders and ours registered by videodec.c).
  * Log: "hakios: video: paravirtual ..." on /dev/console.
  */
@@ -59,6 +64,9 @@
 #include <libavutil/pixdesc.h>
 
 #include <wels/codec_api.h>
+
+#include "iris_decoder.h"
+#include "../../../userland/userland/src/board/iris.h"
 
 void vtpv_say(const char *format, ...) __attribute__((format(printf, 1, 2)));   /* videodec.c's console line */
 
@@ -319,7 +327,13 @@ struct session {
 	AVPacket *packet;
 	AVFrame *picture;
 	int width, height, depth;
-	/* frames given to FFmpeg, not out yet */
+	/* the hardware's session, while it has one, and what FFmpeg would need to take over */
+	struct iris_decoder *hw;
+	struct iris_history kept;
+	uint64_t hw_heard;              /* when it last took a sample or gave a picture (now_ms()) */
+	unsigned hw_late;               /* synchronous frames without a picture in time */
+	bool hw_uncopied;               /* a picture of it did not get into the guest's surface */
+	/* frames given to the decoder, not out yet */
 	struct { int64_t frame; uint64_t request; bool sync; } pending[PENDING_MAX];
 	int npending;
 	/* the host's request awaiting the guest's reply */
@@ -486,18 +500,45 @@ copy_into(IOSurfaceRef surface, const AVFrame *p, int depth)
 	return true;
 }
 
-/* Dbuf for a decoded picture, the copy, then Demt */
+/* the hardware's picture (NV12, or P010 as x420 has it) into the guest's surface, by the kernel */
+static bool
+hw_copy_into(struct session *s, IOSurfaceRef surface, const struct iris_event *e)
+{
+	size_t sample = e->depth > 8 ? 2 : 1;
+
+	s->hw_uncopied = true;
+	if (IOSurfaceLock(surface, 0, NULL) == 0) {
+		uint8_t *y = IOSurfaceGetBaseAddressOfPlane(surface, 0), *uv = IOSurfaceGetBaseAddressOfPlane(surface, 1);
+		size_t ys = IOSurfaceGetBytesPerRowOfPlane(surface, 0), uvs = IOSurfaceGetBytesPerRowOfPlane(surface, 1);
+
+		if (y != NULL && uv != NULL && IOSurfaceGetPlaneCount(surface) >= 2 && ys >= e->width * sample &&
+		    uvs >= ((e->width + 1) & ~1u) * sample && IOSurfaceGetHeightOfPlane(surface, 0) >= e->height &&
+		    IOSurfaceGetHeightOfPlane(surface, 1) >= (e->height + 1) / 2) {
+			s->hw_uncopied = iris_decoder_picture(s->hw, e, y, ys, uv, uvs) != IRIS_DONE;
+			IOSurfaceUnlock(surface, 0, NULL);
+			return !s->hw_uncopied;
+		}
+		IOSurfaceUnlock(surface, 0, NULL);
+	}
+	(void)iris_decoder_picture(s->hw, e, NULL, 0, NULL, 0);
+	return false;
+}
+
+/* Dbuf for a decoded picture, the copy, then Demt; the picture is FFmpeg's, or (picture NULL) the hardware's */
 static void
-emit_picture(struct session *s, int64_t frame, uint64_t request, bool sync, const AVFrame *picture)
+emit_picture(struct session *s, int64_t frame, uint64_t request, bool sync, const AVFrame *picture, const struct iris_event *event)
 {
 	/* only 4:2:0 planar pictures of the depth the session's surfaces were asked for (Dpba) */
-	const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(picture->format);
+	const AVPixFmtDescriptor *desc = picture != NULL ? av_pix_fmt_desc_get(picture->format) : NULL;
 	int depth = desc != NULL ? desc->comp[0].depth : 0;
-	bool fits = desc != NULL && desc->log2_chroma_w == 1 && desc->log2_chroma_h == 1 && desc->nb_components == 3 &&
-	    (desc->flags & AV_PIX_FMT_FLAG_PLANAR) && (depth > 8) == (s->depth > 8) && depth <= 10;
+	bool fits = picture == NULL || (desc != NULL && desc->log2_chroma_w == 1 && desc->log2_chroma_h == 1 && desc->nb_components == 3 &&
+	    (desc->flags & AV_PIX_FMT_FLAG_PLANAR) && (depth > 8) == (s->depth > 8) && depth <= 10);
 	if (!fits || now_ms() < s->dbuf_pause_until) {
 		if (!fits && s->frames_dropped < 3) {
 			vtpv_say("paravirtual: picture format %s not for this session: dropped", desc != NULL ? desc->name : "?");
+		}
+		if (picture == NULL) {
+			(void)iris_decoder_picture(s->hw, event, NULL, 0, NULL, 0);
 		}
 		hand_over_dropped(s, frame, request, sync);
 		return;
@@ -528,10 +569,13 @@ emit_picture(struct session *s, int64_t frame, uint64_t request, bool sync, cons
 		if (surface != NULL) {
 			CFRelease(surface);
 		}
+		if (picture == NULL) {
+			(void)iris_decoder_picture(s->hw, event, NULL, 0, NULL, 0);
+		}
 		hand_over_dropped(s, frame, request, sync);
 		return;
 	}
-	bool copied = copy_into(surface, picture, depth);
+	bool copied = picture != NULL ? copy_into(surface, picture, depth) : hw_copy_into(s, surface, event);
 	CFRelease(surface);
 
 	struct writer e = { 0 };
@@ -543,7 +587,8 @@ emit_picture(struct session *s, int64_t frame, uint64_t request, bool sync, cons
 	w_u32(&e, CC(',', 'i', 'n', 'f'), sync ? 0 : 1);
 	w_uuid(&e, CC(',', 'u', 'u', 'i'), pixel_buffer);
 	if (s->frames_out++ == 0) {
-		vtpv_say("paravirtual: first picture %dx%d (%d bits)", picture->width, picture->height, s->depth);
+		vtpv_say("paravirtual: first picture %dx%d (%d bits)%s", picture != NULL ? picture->width : (int)event->width,
+		    picture != NULL ? picture->height : (int)event->height, s->depth, picture != NULL ? "" : ", the hardware's");
 	}
 	if (sync) {
 		host_request(s, &e, emit);
@@ -582,7 +627,7 @@ receive_pictures(struct session *s)
 		bool sync = false;
 
 		if (take_pending(s, frame, &request, &sync)) {
-			emit_picture(s, frame, request, sync, s->picture);
+			emit_picture(s, frame, request, sync, s->picture, NULL);
 		}
 		av_frame_unref(s->picture);
 	}
@@ -603,15 +648,221 @@ drop_pending(struct session *s, int keep)
 	}
 }
 
+/* a sample to FFmpeg, its frame's ID with it */
+static int
+software_send(struct session *s, uint8_t *data, uint32_t size, int64_t frame)
+{
+	s->packet->data = data;
+	s->packet->size = (int)size;
+	s->packet->opaque = (void *)(intptr_t)frame;
+	int r = avcodec_send_packet(s->ctx, s->packet);
+	s->packet->data = NULL;
+	s->packet->size = 0;
+	return r;
+}
+
+/* ---- the hardware's part of a session, on its worker */
+#define HW_STALL_MS     2000    /* a unit that takes no sample, or does not end a drain, for so long is given up */
+#define HW_QUIET_MS     1000    /* frames without a picture and nothing new given: are they still coming? */
+#define HW_SYNC_MS      500     /* a synchronous frame's picture */
+#define HW_BEHIND       12      /* pictures come in decoding order, four samples are in the unit at most: older ones never will */
+
+static bool
+is_stopping(struct session *s)
+{
+	pthread_mutex_lock(&s->lock);
+	bool stopping = s->stopping;
+	pthread_mutex_unlock(&s->lock);
+	return stopping;
+}
+
+static bool
+is_pending(void *context, int64_t frame)
+{
+	const struct session *s = context;
+
+	for (int i = 0; i < s->npending; i++) {
+		if (s->pending[i].frame == frame) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/* which decoder the session has: the hardware when it takes the stream */
+static void
+hw_begin(struct session *s)
+{
+	bool hevc = s->ctx->codec_id == AV_CODEC_ID_HEVC;
+	char why[96] = "switched off";
+
+	if (access("/private/var/tmp/vtpv-iris-off", F_OK) != 0) {
+		s->hw = iris_decoder_open(hevc, (uint32_t)s->width, (uint32_t)s->height, s->ctx->extradata, (size_t)s->ctx->extradata_size, why);
+	}
+	s->hw_late = 0;
+	s->hw_uncopied = false;
+	s->hw_heard = now_ms();
+	vtpv_say("paravirtual: session %s %dx%d, %d bits: %s%s%s", hevc ? "HEVC" : "H.264", s->width, s->height, s->depth,
+	    s->hw != NULL ? "the hardware (iris)" : "FFmpeg (", s->hw != NULL ? "" : why, s->hw != NULL ? "" : ")");
+}
+
+/* the hardware given up: FFmpeg goes through the samples since the last key frame, and hands over the pictures still owed */
+static void
+hw_give_up(struct session *s, const char *why)
+{
+	vtpv_say("paravirtual: session %dx%d: FFmpeg from here on (%s), %llu pictures after its start, %u samples again", s->width, s->height,
+	    why, (unsigned long long)s->frames_out, s->kept.count);
+	iris_decoder_close(s->hw);
+	s->hw = NULL;
+	for (unsigned i = 0; i < s->kept.count && !is_stopping(s); i++) {
+		(void)software_send(s, s->kept.sample[i].data, s->kept.sample[i].size, s->kept.sample[i].frame);
+		receive_pictures(s);
+	}
+	iris_history_clear(&s->kept);
+}
+
+/* what the unit has finished, waiting `ms' for the first; NULL, or why it is to be given up. *ended: a drain is over. */
+static const char *
+hw_receive(struct session *s, unsigned ms, bool *ended)
+{
+	struct iris_event e;
+	int r;
+
+	while ((r = iris_decoder_receive(s->hw, &e, ms)) == IRIS_DONE) {
+		uint64_t request = 0;
+		bool sync = false;
+
+		ms = 0;
+		s->hw_heard = now_ms();
+		if (e.flags & HAKIOS_IRIS_LAST) {
+			*ended = true;
+			return NULL;
+		}
+		if (!(e.flags & HAKIOS_IRIS_DECODED)) {
+			if (s->frames_out == 0) {
+				return "a frame without a picture at the start";
+			}
+			if (take_pending(s, e.frame, &request, &sync)) {
+				hand_over_dropped(s, e.frame, request, sync);
+			}
+			continue;
+		}
+		if ((int)e.width > s->width || (int)e.height > s->height || (e.depth > 8) != (s->depth > 8)) {
+			(void)iris_decoder_picture(s->hw, &e, NULL, 0, NULL, 0);
+			return "pictures of another size or depth";
+		}
+		if (take_pending(s, e.frame, &request, &sync)) {
+			emit_picture(s, e.frame, request, sync, NULL, &e);
+			if (s->hw_uncopied) {
+				return "a picture that could not be copied";
+			}
+		} else {
+			(void)iris_decoder_picture(s->hw, &e, NULL, 0, NULL, 0);
+		}
+	}
+	return r == IRIS_LATER ? NULL : iris_decoder_why(s->hw);
+}
+
+/* everything given to the unit out; the frames still pending then have no picture */
+static const char *
+hw_finish(struct session *s)
+{
+	uint64_t until = now_ms() + HW_STALL_MS;
+	const char *wrong;
+	bool ended = false;
+
+	if (iris_decoder_drain(s->hw) != IRIS_DONE) {
+		return iris_decoder_why(s->hw);
+	}
+	while (!ended && !is_stopping(s)) {
+		if ((wrong = hw_receive(s, 50, &ended)) != NULL) {
+			return wrong;
+		}
+		if (now_ms() >= until && now_ms() - s->hw_heard >= HW_STALL_MS) {
+			return "no end of a drain";
+		}
+	}
+	return NULL;
+}
+
+/* a frame's sample, which is the history's from here on */
+static const char *
+hw_frame(struct session *s, struct item *it)
+{
+	bool hevc = s->ctx->codec_id == AV_CODEC_ID_HEVC, ended = false;
+	unsigned length_size = iris_record_length_size(hevc, s->ctx->extradata, (size_t)s->ctx->extradata_size);
+	int r = iris_decoder_prepare(s->hw, it->data, it->size);
+	uint64_t began = now_ms();
+	const char *wrong = NULL;
+
+	iris_history_add(&s->kept, it->data, it->size, it->frame, iris_sample_is_key(hevc, length_size, it->data, it->size));
+	it->data = NULL;
+	if (r != IRIS_DONE) {
+		return iris_decoder_why(s->hw);
+	}
+	while ((r = iris_decoder_submit(s->hw, it->frame, 5)) != IRIS_DONE) {
+		if (r != IRIS_LATER) {
+			return iris_decoder_why(s->hw);
+		}
+		if ((wrong = hw_receive(s, 0, &ended)) != NULL || is_stopping(s)) {
+			return wrong;
+		}
+		if (now_ms() - began >= HW_STALL_MS && now_ms() - s->hw_heard >= HW_STALL_MS) {
+			return "no sample taken";
+		}
+	}
+	began = s->hw_heard = now_ms();
+	wrong = hw_receive(s, 0, &ended);
+	while (wrong == NULL && it->sync && is_pending(s, it->frame) && !is_stopping(s)) {
+		/* (its sender waits for it before it gives the next) */
+		if (now_ms() - began >= HW_SYNC_MS) {
+			if (++s->hw_late >= 2) {
+				return "synchronous frames without a picture in time";
+			}
+			wrong = hw_finish(s);
+			break;
+		}
+		wrong = hw_receive(s, 10, &ended);
+	}
+	iris_history_trim(&s->kept, is_pending, s);
+	return wrong;
+}
+
+/* nothing new to give the unit, and frames without their pictures: they are waited for a little */
+static void
+hw_idle(struct session *s)
+{
+	bool ended = false;
+	const char *wrong = hw_receive(s, 10, &ended);
+
+	if (wrong == NULL && s->npending != 0 && now_ms() - s->hw_heard >= HW_QUIET_MS) {
+		wrong = hw_finish(s);
+		if (wrong == NULL) {
+			drop_pending(s, 0);
+		}
+	}
+	if (wrong != NULL) {
+		hw_give_up(s, wrong);
+		drop_pending(s, 8);
+	}
+}
+
 static void *
 worker_main(void *argument)
 {
 	struct session *s = argument;
 
 	pthread_setname_np("vtpv decoder");
+	hw_begin(s);
 	for (;;) {
 		pthread_mutex_lock(&s->lock);
 		while (s->head == NULL && !s->stopping) {
+			if (s->hw != NULL && s->npending != 0) {
+				pthread_mutex_unlock(&s->lock);
+				hw_idle(s);
+				pthread_mutex_lock(&s->lock);
+				continue;
+			}
 			pthread_cond_wait(&s->wake, &s->lock);
 		}
 		if (s->stopping) {
@@ -633,38 +884,54 @@ worker_main(void *argument)
 			s->pending[s->npending].request = it->request;
 			s->pending[s->npending].sync = it->sync;
 			s->npending++;
-			s->packet->data = it->data;
-			s->packet->size = (int)it->size;
-			s->packet->opaque = (void *)(intptr_t)it->frame;
-			int r = avcodec_send_packet(s->ctx, s->packet);
-			s->packet->data = NULL;
-			s->packet->size = 0;
-			if (r < 0 && r != AVERROR(EAGAIN)) {
-				uint64_t request = 0;
-				bool sync = false;
+			bool in_hardware = s->hw != NULL;
 
-				if (take_pending(s, it->frame, &request, &sync)) {
-					hand_over_dropped(s, it->frame, request, sync);
+			if (in_hardware) {
+				const char *wrong = hw_frame(s, it);
+
+				if (wrong != NULL) {
+					hw_give_up(s, wrong);
 				}
+			} else {
+				int r = software_send(s, it->data, it->size, it->frame);
+
+				if (r < 0 && r != AVERROR(EAGAIN)) {
+					uint64_t request = 0;
+					bool sync = false;
+
+					if (take_pending(s, it->frame, &request, &sync)) {
+						hand_over_dropped(s, it->frame, request, sync);
+					}
+				}
+				receive_pictures(s);
 			}
-			receive_pictures(s);
 			/*
 			 * Our FFmpeg gives each picture out in decode order, at once: a frame that gave none now (parameter sets
 			 * only, an error) never will. A synchronous one is handed over dropped at once -- its sender waits for the
-			 * answer before it sends the next -- and asynchronous ones left behind long are given up too.
+			 * answer before it sends the next -- and asynchronous ones left behind long are given up too. (The hardware
+			 * works on several at a time: hw_frame() has waited for a synchronous one.)
 			 */
 			uint64_t request = 0;
 			bool sync = false;
 			if (it->sync && take_pending(s, it->frame, &request, &sync)) {
 				hand_over_dropped(s, it->frame, request, sync);
 			}
-			drop_pending(s, 8);
+			drop_pending(s, s->hw != NULL ? HW_BEHIND : 8);
 		} else {
 			/* dfin: every frame given so far out, the decoder ready for more, then the answer */
-			avcodec_send_packet(s->ctx, NULL);
-			receive_pictures(s);
+			if (s->hw != NULL && s->npending != 0) {
+				const char *wrong = hw_finish(s);
+
+				if (wrong != NULL) {
+					hw_give_up(s, wrong);
+				}
+			}
+			if (s->hw == NULL) {
+				avcodec_send_packet(s->ctx, NULL);
+				receive_pictures(s);
+				avcodec_flush_buffers(s->ctx);
+			}
 			drop_pending(s, 0);
-			avcodec_flush_buffers(s->ctx);
 			struct header h = { .type = CC('d', 'f', 'i', 'n'), .request = it->request };
 			memcpy(h.uuid, s->uuid, 16);
 			reply_status(&h, 0);
@@ -720,6 +987,10 @@ teardown(struct session *s)
 		}
 	}
 	s->npending = 0;
+	bool hardware = s->hw != NULL;
+	iris_decoder_close(s->hw);
+	s->hw = NULL;
+	iris_history_clear(&s->kept);
 	if (s->ctx != NULL) {
 		avcodec_free_context(&s->ctx);
 	}
@@ -747,8 +1018,8 @@ teardown(struct session *s)
 		    (unsigned long long)(s->frames_out ? s->encode_us / s->frames_out / 1000 : 0),
 		    (unsigned long long)(s->frames_out ? s->bytes_out / s->frames_out / 1024 : 0));
 	} else if (s->frames_in) {
-		vtpv_say("paravirtual: session ended: %llu frames in, %llu out, %llu dropped", (unsigned long long)s->frames_in,
-		    (unsigned long long)s->frames_out, (unsigned long long)s->frames_dropped);
+		vtpv_say("paravirtual: session ended%s: %llu frames in, %llu out, %llu dropped", hardware ? " (the hardware's)" : "",
+		    (unsigned long long)s->frames_in, (unsigned long long)s->frames_out, (unsigned long long)s->frames_dropped);
 	}
 	s->frames_in = s->frames_out = s->frames_dropped = s->encode_us = s->bytes_out = 0;
 }
@@ -1773,7 +2044,6 @@ start_session(struct session *s, const uint8_t *m, uint32_t n)
 		return -12904;
 	}
 	s->worker_made = true;
-	vtpv_say("paravirtual: session %s %ux%u, %d bits", id == AV_CODEC_ID_H264 ? "H.264" : "HEVC", width, height, depth);
 	pixel_buffer_attributes(s);
 	return 0;
 }

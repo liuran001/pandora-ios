@@ -174,7 +174,7 @@ BOARD_SCHEMA = {
              'dsp_memory_size': (int, False), 'pins': ([int], False), 'supplies': ([str], False)},
     'storage': {'type_guid': (str, True), 'unique_guid': (str, True), 'first_lba': (U64, True), 'last_lba': (U64, True),
                 'write_first': (U64, True)},
-    'loader': {'fb_base': (U64, False), 'log_other_cpu': (bool, False), 'uefi_charger': (bool, False),
+    'loader': {'fb_base': (U64, False), 'fb_width': (int, False), 'log_other_cpu': (bool, False), 'uefi_charger': (bool, False),
                'no_watchdog': (bool, False), 'dsu_darwin': (U64, False)},
     'uefi': {'fd_base': (U64, True), 'fd_size': (int, True), 'header_version': (int, False)},
     'boot': {'fastboot_product': (str, True), 'cpus': (int, True), 'bootargs': ([str], True)},
@@ -192,12 +192,12 @@ FEATURE_NEEDS = {'bluetooth-wcn-uart': ('pins', 'clocks', 'rpmh', 'spmi'), 'virt
                  # for a part's supply, and give a device its addresses in the SMMU
                  'touch-goodix': ('pins', 'clocks', 'rpmh'), 'touch-ft3658u': ('pins', 'clocks', 'rpmh'),
                  'touch-ft5x06': ('pins',),      # (and rpmh, if its touch_i2c names a supply: feature_needs())
-                 'speaker-aw88261': ('pins', 'clocks', 'rpmh', 'smmu'), 'haptic-aw86927': ('pins',), 'haptic-cs40l26': ('pins',),
+                 'speaker-aw88261': ('pins', 'clocks', 'rpmh', 'smmu'), 'haptic-aw86927': ('pins',), 'haptic-cs40l26': ('pins',), 'haptic-pmih010x': ('spmi',),
                  'imu-lsm6dso': ('pins',), 'imu-bmi160': ('pins',),
                  'adsp': ('rpmh', 'ipc'), 'wifi-wcn6750': ('rpmh', 'pins', 'spmi', 'ipc', 'smmu'), 'mic-wcd938x': ('pins', 'lpass')}
 # ... and the stream of the SMMU that a part's DMA comes in on: [stream ID, mask], from the device tree's iommus
 STREAM_OF = {'speaker-aw88261': 'audio_stream', 'wifi-wcn6750': 'wifi_stream', 'camera-sm7325': 'camera_stream'}
-WRITES_TO_PMIC = ('bluetooth-wcn-uart', 'torch-pm8350c', 'camera-sm7325')    # ... these through the arbiter's channels as well
+WRITES_TO_PMIC = ('bluetooth-wcn-uart', 'torch-pm8350c', 'camera-sm7325', 'haptic-pmih010x')    # ... these through the arbiter's channels as well
 # The boot arguments that start a feature's driver, as a porter is to try them: the level that only looks
 # first where there is one. (Documentation/boot-args.md has every argument; a test holds these names to it.)
 FEATURE_BOOTARGS = {
@@ -218,6 +218,7 @@ FEATURE_BOOTARGS = {
     'gpu-gen8': 'gpu=1 (all phases, kept); gpu8=N one phase at a time',
     'speaker-aw88261': 'speaker_probe=N looks; sound=N with adsp=1',
     'haptic-aw86927': 'haptic=N',
+    'haptic-pmih010x': 'haptic=1 looks; haptic=4 one tap and one vibration; haptic=5 the motor for Darwin',
     'haptic-cs40l26': 'haptic=1 looks; haptic=2 out of reset, read; haptic=4 one ROM effect; haptic=5 the motor for Darwin',
     'imu-lsm6dso': 'sensors=1 looks; sensors=2 follows the orientation',
     'imu-bmi160': 'sensors=1 looks; sensors=2 follows the orientation',
@@ -944,8 +945,18 @@ def load(problems=None):
     seen = {}
     for name, data in boards.items():
         base = data.get('loader', {}).get('fb_base')
-        if base is not None and seen.setdefault(base, name) != name:
-            problems.add(f'{shown(DEVICES / name / "board.dts")} [loader]', f'fb_base {base:#x} is also that of {seen[base]}')
+        if base is not None:
+            seen.setdefault(base, []).append((name, data['loader'].get('fb_width', 0)))
+    for base, shared in seen.items():
+        if len(shared) < 2:
+            continue
+        widths = [width for _, width in shared]
+        if 0 in widths or len(set(widths)) != len(widths):
+            # two phones with the same framebuffer (the same SoC's firmware): the loader tells them apart by its width
+            for name, width in shared:
+                problems.add(f'{shown(DEVICES / name / "board.dts")} [loader]',
+                             f'fb_base {base:#x} is also that of ' + ', '.join(n for n, _ in shared if n != name) +
+                             ': give each a different fb-width')
     if own and problems:
         raise SystemExit('\n'.join(problems))
     return socs, boards
@@ -1286,7 +1297,8 @@ def platforms_text(socs, boards):
                    f'.small_cores = {platform.get("small_cores", 0):#x}',
                    *( [f'.mpidr = (const uint64_t[]){{ {", ".join(f"{m:#x}" for m in platform["mpidr"])} }}']
                       if platform.get('mpidr') else []),
-                   f'.fb_base = {loader.get("fb_base", 0):#010x}']
+                   f'.fb_base = {loader.get("fb_base", 0):#010x}',
+                   f'.fb_width = {loader.get("fb_width", 0)}']
         own = board.get('storage')
         if own:
             fields.append(f'.own = {{ .type = {c_guid(own["type_guid"])}, .unique = {c_guid(own["unique_guid"])},\n'

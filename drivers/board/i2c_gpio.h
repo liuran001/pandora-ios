@@ -16,6 +16,18 @@
 
 #include "time.h"
 
+/* more bits of a pin's configuration, for a driver whose bus wants them (the SoC's strong pull-up); none otherwise */
+#ifndef I2C_GPIO_CFG_MORE
+#define I2C_GPIO_CFG_MORE       0
+#endif
+
+/* how long a device may hold the clock low, in looks of 5 us (for a driver whose device takes longer than most) */
+#ifndef I2C_GPIO_HELD_MOST
+#define I2C_GPIO_HELD_MOST      100
+#endif
+/* the clock was still held when the wait for it ended: what this transfer read is not the device's. False again at a new take */
+static bool i2c_gpio_held;
+
 struct i2c_gpio {
 	unsigned sda, scl;              /* the two pins, by number */
 	uint32_t found_cfg[2], found_io[2];     /* as they were when the bus was taken */
@@ -32,7 +44,7 @@ static inline void
 i2c_gpio_line(unsigned pin, bool high)
 {
 	wr(GPIO_IO(pin), 0);
-	wr(GPIO_CFG(pin), CFG_PULL_UP | (high ? 0 : CFG_OUTPUT));
+	wr(GPIO_CFG(pin), CFG_PULL_UP | I2C_GPIO_CFG_MORE | (high ? 0 : CFG_OUTPUT));
 }
 
 static inline bool
@@ -41,16 +53,39 @@ i2c_gpio_level(unsigned pin)
 	return rd(GPIO_IO(pin)) & 1;
 }
 
-static inline void
+/* the clock let go, and up: a device may hold it low until it is ready */
+static inline bool
+i2c_gpio_clock_up(const struct i2c_gpio *bus)
+{
+	i2c_gpio_line(bus->scl, true);
+	for (unsigned looks = 0; !i2c_gpio_level(bus->scl); looks++) {
+		if (looks == I2C_GPIO_HELD_MOST) {
+			i2c_gpio_held = true;
+			return false;
+		}
+		i2c_gpio_half_bit();
+	}
+	return true;
+}
+
+/*
+ * A start, also a repeated one. The data line falls only once the clock IS up: while a device holds it low (a fuel gauge after a
+ * register's number, 2026-12-22) that would be no start, and the read's address after it a byte to be written.
+ * False, and the data line left alone, if the clock does not come up.
+ */
+static inline bool
 i2c_gpio_start(const struct i2c_gpio *bus)
 {
 	i2c_gpio_line(bus->sda, true);
-	i2c_gpio_line(bus->scl, true);
+	if (!i2c_gpio_clock_up(bus)) {
+		return false;
+	}
 	i2c_gpio_half_bit();
 	i2c_gpio_line(bus->sda, false);
 	i2c_gpio_half_bit();
 	i2c_gpio_line(bus->scl, false);
 	i2c_gpio_half_bit();
+	return true;
 }
 
 static inline void
@@ -72,10 +107,7 @@ i2c_gpio_bit(const struct i2c_gpio *bus, bool out)
 
 	i2c_gpio_line(bus->sda, out);
 	i2c_gpio_half_bit();
-	i2c_gpio_line(bus->scl, true);
-	for (unsigned stretched = 0; !i2c_gpio_level(bus->scl) && stretched < 100; stretched++) {
-		i2c_gpio_half_bit();    /* (a device may hold the clock low until it is ready) */
-	}
+	(void)i2c_gpio_clock_up(bus);
 	i2c_gpio_half_bit();
 	in = i2c_gpio_level(bus->sda);
 	i2c_gpio_line(bus->scl, false);
@@ -122,6 +154,7 @@ i2c_gpio_give_back(const struct i2c_gpio *bus)
 static inline bool
 i2c_gpio_take(struct i2c_gpio *bus)
 {
+	i2c_gpio_held = false;
 	bus->found_cfg[0] = rd(GPIO_CFG(bus->sda));
 	bus->found_cfg[1] = rd(GPIO_CFG(bus->scl));
 	bus->found_io[0] = rd(GPIO_IO(bus->sda));

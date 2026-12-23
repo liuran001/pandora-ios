@@ -20,7 +20,9 @@
  *                      this program instead. Never Apple's labels or ours, nor those of the list below or of
  *                      /var/jb/etc/ioshyper/daemons.deny (a label a line).
  *   jbsetup job PLIST  (AirDrop) one job of the boot image's own, /hakios/LaunchDaemons/NAME.plist, submitted whatever
- *                      its label: iOS's airplayd (2026-12-20) and, only with the boot-arg awdl=1, wifip2pd, which the
+ *                      its label: iOS's airplayd (2026-12-20), with the boot-arg hotspot=1 or 2 bootpd (Personal Hotspot's
+ *                      DHCP server), with powerlog=1 PerfPowerServices (the power log, for Settings > Battery:
+ *                      components/power/battery_page.m) and, only with the boot-arg awdl=1, wifip2pd, which the
  *                      system image's jobs leave out (userland/userland/mkjobs.py: its DENY word "wifi"), so that
  *                      nothing could ever start it and AirDrop never asked for its interface.
  *   jbsetup boot       both, then stays: every 20 s it looks whether TweakInject or LaunchDaemons changed
@@ -956,6 +958,24 @@ submit_one(const char *path)
 	}
 	if (strstr(path, "wifip2pd") != NULL && !boot_arg("awdl=1")) {
 		return 0;               /* (not this boot: said nothing) */
+	}
+	if (strstr(path, "bootpd") != NULL && !boot_arg("hotspot=1") && !boot_arg("hotspot=2")) {
+		return 0;
+	}
+	if (strstr(path, "PerfPowerServices") != NULL && !boot_arg("powerlog=1")) {
+		return 0;
+	}
+	if (strstr(path, "dropbear") != NULL && !boot_arg("ssh=1")) {
+		return 0;
+	}
+	if (strstr(path, "anisetted") != NULL) {
+		struct stat st;
+
+		if (lstat("/private/var/db/hakios-auth/disable_auth_compat", &st) == 0 ||
+		    (!boot_arg("apple_auth=1") && !boot_arg("apple_icloud=1") &&
+		     lstat("/private/var/db/hakios-auth/enable_auth_compat", &st) != 0)) {
+			return 0;
+		}
 	}
 	if (!launch_api()) {
 		return 1;

@@ -1026,3 +1026,35 @@ set_as_root(const char *name, int32_t value)
 		*(volatile int32_t *)oid->arg1 = value;
 	}
 }
+
+/*
+ * The rear screen's side of the touch drivers (board/input.c, board/rear.c, iokit/MiniIOMobileFramebuffer.cpp), for a test that
+ * brings none of its own: nobody takes a rear finger, the screen is on, nothing is mirrored.
+ */
+__attribute__((weak)) void
+hakios_rear_touch_post(uint32_t type __unused, uint32_t finger __unused, uint32_t x __unused, uint32_t y __unused)
+{
+}
+
+__attribute__((weak)) void
+hakios_rear_touch_device(void)
+{
+}
+
+__attribute__((weak)) bool
+hakios_rear_touch_wanted(void)
+{
+	return true;
+}
+
+__attribute__((weak)) bool
+hakios_rear_mirror_touch(uint32_t *x __unused, uint32_t *y __unused)
+{
+	return false;
+}
+
+__attribute__((weak)) int
+kernel_sysctlbyname(const char *name __unused, void *old __unused, size_t *old_size __unused, void *new __unused, size_t new_size __unused)
+{
+	return 2;       /* ENOENT */
+}

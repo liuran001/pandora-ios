@@ -23,6 +23,26 @@
  * The minutes are battery.c's (board/battery_core.h: the charge at the current averaged over a minute); with
  * battery_time=0 none of the three is there, as before. After the idea of the OnePlus Nord 2 port's piece 0701
  * (frxncyyy/ios-denniz), which found these the keys to say it by; nothing of its code is here.
+ *
+ * Boot-arg batthealth=1 (2026-12-22, off without it): the battery's pack as well, for Settings > Battery > Battery
+ * Health. iOS 27's powerd makes that page's figures from services of the class AppleSmartBatteryPack, one per pack
+ * ("ID", counted from 0), when the power source says how many there are ("BatteryPackCount"), and takes a pack's figures
+ * from its BatteryData. In it is what the phone's gauge measured and nothing else: the cycles, the capacity it was
+ * designed for, the full charge it has learnt, the charge and the voltage now. The pack's dates are not there, because the
+ * gauge has none to give (powerd reads the date of manufacture out of a serial of Apple's form, 17 or 18 characters).
+ * Neither has it a serial, but powerd keeps no health at all for a pack without one ("Failed to create pack health data":
+ * then the page has neither capacity nor state, 2026-12-22): Serial says "unknown", which is what it is. powerd only
+ * compares it, to tell a battery that was changed.
+ * powerd's "Maximum Capacity" is then NominalChargeCapacity over DesignCapacity, and the pack is not one of Apple's:
+ * nothing vouches for it.
+ *
+ * Boot-arg batt_intel=1 (off without it): publish BatteryData (with a LifetimeData sub-dictionary and real gauge
+ * readings) and ChargerData dictionaries on HakiosBattery (IOPMPowerSource). iOS 27's batteryintelligenced checks in
+ * -[BatteryAlgorithmsInit init] that BatteryData, ChargerData and BatteryData["LifetimeData"] on IOPMPowerSource are
+ * all dictionaries; without them self.smcKeys stays nil and the daemon aborts with NSInvalidArgumentException in a
+ * launchd loop. Only values already in hakios_battery_state are reported; missing leaf keys fall back to NSNull in
+ * the daemon. Adapted from iola1999/hackios-redmi-k90-annibale (docs/progress/2026-11-23-batteryintelligenced-smc.md,
+ * commit 6df923a).
  */
 
 #include <IOKit/IOLib.h>
@@ -33,6 +53,24 @@
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSSymbol.h>
+#include <pexpert/pexpert.h>
+#include <libkern/c++/OSString.h>
+#include <stdarg.h>
+
+extern "C" void loader_log_line(const char *line);     /* (osfmk/arm64/loader_return.c: the log seen while the phone runs) */
+
+static void __printflike(1, 2)
+say(const char * format, ...)
+{
+	char line[200];
+	va_list list;
+
+	va_start(list, format);
+	vsnprintf(line, sizeof(line), format, list);
+	va_end(list);
+	loader_log_line(line);
+	IOLog("%s", line);
+}
 
 /* The same as struct hakios_battery_state in bsd/sys/board/input.h, which is not seen from here. */
 struct hakios_battery_state {
@@ -65,7 +103,68 @@ private:
 
 OSDefineMetaClassAndStructors(HakiosBattery, IOPMPowerSource);
 
+/* (batthealth=1) the pack as powerd looks for it, by the name of Apple's class: it holds properties and does nothing. */
+class AppleSmartBatteryPack : public IOService
+{
+	OSDeclareDefaultStructors(AppleSmartBatteryPack);
+
+public:
+	void report(const struct hakios_battery_state * b);
+};
+
+OSDefineMetaClassAndStructors(AppleSmartBatteryPack, IOService);
+
 static HakiosBattery * battery;
+static AppleSmartBatteryPack * pack;
+static bool batt_intel;
+static bool batt_intel_checked;
+
+static void
+put_number(OSDictionary * in, const char * key, long long value)
+{
+	OSNumber * n = OSNumber::withNumber((unsigned long long) value, 32);
+
+	if (n != NULL) {
+		in->setObject(key, n);
+		n->release();
+	}
+}
+
+void
+AppleSmartBatteryPack::report(const struct hakios_battery_state * b)
+{
+	OSDictionary * data = OSDictionary::withCapacity(8);
+	OSString * serial = OSString::withCString("unknown");
+	int percent = (b->percent_hundredths + 50) / 100;
+
+	if (data == NULL || serial == NULL) {
+		OSSafeReleaseNULL(data);
+		OSSafeReleaseNULL(serial);
+		return;
+	}
+	data->setObject("Serial", serial);      /* (see the top: no serial, said in a word, or powerd has no health for it) */
+	serial->release();
+	/* (what is not known, 0 or below, is left out: no figure is better than a wrong one) */
+	if (b->cycles > 0) {
+		put_number(data, "CycleCount", b->cycles);
+	}
+	if (b->design_uah > 0) {
+		put_number(data, "DesignCapacity", b->design_uah / 1000);
+	}
+	if (b->full_uah > 0) {
+		put_number(data, "NominalChargeCapacity", b->full_uah / 1000);
+		put_number(data, "MaxCapacity", b->full_uah / 1000);
+	}
+	if (b->charge_uah > 0) {
+		put_number(data, "RemainingCapacity", b->charge_uah / 1000);
+	}
+	if (b->voltage_uv > 0) {
+		put_number(data, "Voltage", b->voltage_uv / 1000);
+	}
+	put_number(data, "StateOfCharge", percent < 0 ? 0 : percent > 100 ? 100 : percent);
+	setProperty("BatteryData", data);
+	data->release();
+}
 
 void
 HakiosBattery::number(const char * key, long long value)
@@ -199,7 +298,91 @@ HakiosBattery::report(const struct hakios_battery_state * b)
 		OSSafeReleaseNULL(n);
 		OSSafeReleaseNULL(none);
 	}
+	if (pack != NULL) {
+		pack->report(b);        /* (before powerd is told to read) */
+	}
+	if (!batt_intel_checked) {
+		uint32_t wanted = 0;
+
+		batt_intel_checked = true;
+		/* Boot-arg batt_intel=1 (off without it): BatteryData/LifetimeData/ChargerData for batteryintelligenced. */
+		batt_intel = PE_parse_boot_argn("batt_intel", &wanted, sizeof(wanted)) && wanted != 0;
+		if (batt_intel) {
+			say("HakiosBattery: batt_intel=1: publishing BatteryData/LifetimeData/ChargerData on IOPMPowerSource\n");
+		}
+	}
+	if (batt_intel) {
+		OSDictionary * bdata = OSDictionary::withCapacity(8);
+		OSDictionary * lifetime = OSDictionary::withCapacity(2);
+		OSDictionary * cdata = OSDictionary::withCapacity(4);
+
+		if (bdata != NULL && lifetime != NULL) {
+			bdata->setObject("LifetimeData", lifetime);
+			if (b->cycles > 0) {
+				put_number(bdata, "CycleCount", b->cycles);
+			}
+			if (b->design_uah > 0) {
+				put_number(bdata, "DesignCapacity", b->design_uah / 1000);
+			}
+			if (b->full_uah > 0) {
+				put_number(bdata, "NominalChargeCapacity", b->full_uah / 1000);
+			}
+			if (b->voltage_uv > 0) {
+				put_number(bdata, "Voltage", b->voltage_uv / 1000);
+			}
+			put_number(bdata, "StateOfCharge", percent);
+			object("BatteryData", bdata);
+		}
+		OSSafeReleaseNULL(lifetime);
+		OSSafeReleaseNULL(bdata);
+		if (cdata != NULL) {
+			if (b->external) {
+				if (b->usb_voltage_uv > 0) {
+					put_number(cdata, "ChargingVoltage", b->usb_voltage_uv / 1000);
+				}
+				if (b->usb_current_ua > 0) {
+					put_number(cdata, "ChargingCurrent", b->usb_current_ua / 1000);
+				}
+			}
+			object("ChargerData", cdata);
+			cdata->release();
+		}
+	}
 	updateStatus();
+}
+
+/* (batthealth=1) The pack, below the battery, there before anybody hears of the battery. */
+static void
+make_pack(HakiosBattery * on, const struct hakios_battery_state * b)
+{
+	AppleSmartBatteryPack * made;
+	uint32_t wanted = 0;
+
+	if (!PE_parse_boot_argn("batthealth", &wanted, sizeof(wanted)) || wanted == 0) {
+		return;
+	}
+	made = OSTypeAlloc(AppleSmartBatteryPack);
+	if (made == NULL || !made->init()) {
+		OSSafeReleaseNULL(made);
+		return;
+	}
+	made->setProperty("ID", 0ULL, 32);
+	made->report(b);
+	if (!made->attach(on)) {
+		made->release();
+		return;
+	}
+	made->setName("HakiosBatteryPack");
+	if (!made->start(on)) {
+		made->detach(on);
+		made->release();
+		return;
+	}
+	made->registerService();
+	pack = made;
+	on->setProperty("BatteryPackCount", 1ULL, 32);
+	say("HakiosBattery: batthealth: a pack for powerd: %d cycles, full %d of %d mAh by design\n", b->cycles,
+	    b->full_uah / 1000, b->design_uah / 1000);
 }
 
 /* With every reading of the battery (bsd/dev/board/battery.c); the first one makes the service. One caller at a time. */
@@ -237,9 +420,10 @@ HakiosBatteryReport(const void * state, unsigned size)
 			made->release();
 			return;
 		}
+		make_pack(made, b);
 		made->registerService();
 		battery = made;
-		IOLog("HakiosBattery: the battery's power source is up: %d%%, %s\n", (b->percent_hundredths + 50) / 100,
+		say("HakiosBattery: the battery's power source is up: %d%%, %s\n", (b->percent_hundredths + 50) / 100,
 		    b->external ? (b->status == 1 ? "charging" : "on a charger, not charging") : "not on a charger");
 		return;
 	}

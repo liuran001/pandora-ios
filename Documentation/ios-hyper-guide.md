@@ -1,15 +1,15 @@
-# ios-hyper: the step-by-step guide
+# pandora-ios: the step-by-step guide
 
-iOS 27 next to HyperOS on the Xiaomi 17 Pro Max (popsicle). Read it all once before you start.
+iOS 27 next to HyperOS on the Xiaomi 17 Pro (`pandora`) and Xiaomi 17 Pro Max (`popsicle`). Read it all once before you start.
 
 > **Warning.** This needs an unlocked bootloader and root, it writes to your phone's storage, and it is unofficial and
 > experimental. Back up what matters. Every step says how to undo it; the last section is the way back to plain HyperOS.
 
 ## 0. What you need
 
-- **Only this phone:** the Xiaomi 17 Pro Max (*popsicle*). Not the Xiaomi 17, 17 Pro or 17 Ultra: they have other
-  screens, cameras and firmware, and the scripts refuse them. A port to one of them would need its own device package.
-- **The phone:** Xiaomi 17 Pro Max (*popsicle*), bootloader unlocked, any HyperOS version (the build takes what depends
+- **Supported phones:** the Xiaomi 17 Pro (*pandora*) and Xiaomi 17 Pro Max (*popsicle*). Not the Xiaomi 17 or 17 Ultra:
+  they have other screens, cameras and firmware, and the scripts refuse them. A port to another phone would need its own device package.
+- **The phone:** Xiaomi 17 Pro (*pandora*) or Xiaomi 17 Pro Max (*popsicle*), bootloader unlocked, any HyperOS version (the build takes what depends
   on it from your own phone in step 3), rooted with **KernelSU** (Magisk should do too), USB debugging on. Free space in
   HyperOS: as much as you want to give iOS (64, 128 or 256 GB) plus about 20 GB.
 - **Memory.** Nothing to set: at each start the boot menu gives iOS the largest free block of the phone's memory, at most
@@ -91,8 +91,8 @@ On Windows, `adb` and `fastboot` also come with Android's platform-tools for Win
 ## 2. Get this repository
 
 ```sh
-git clone https://github.com/MelvinCarroz/ios-hyper.git
-cd ios-hyper
+git clone https://github.com/liuran001/pandora-ios.git
+cd pandora-ios
 ```
 
 ## 3. Copy your phone's files
@@ -114,6 +114,7 @@ Tell the build where your files are, in a file `ios-hyper.conf` in the repositor
 cat > ios-hyper.conf <<EOF
 IPSW=$HOME/Downloads/iPhone12,1_27.0_24A437_Restore.ipsw
 PHONE_PULL=$HOME/ios-hyper-phone
+BOARD=pandora   # pandora (Xiaomi 17 Pro) or popsicle (Xiaomi 17 Pro Max)
 EOF
 ./ios-hyper-build.sh
 ```
@@ -131,7 +132,7 @@ What comes out, in `build/ios-hyper/out/`:
 | `test-boot.img` | The same, to try from memory first |
 
 Your phone gets its own identity (serial number, addresses) from a seed made on the first build and kept in
-`~/.config/hakios/identity/popsicle`: keep that file, and the phone stays the same device to iOS and your apps.
+`~/.config/hakios/identity/<BOARD>` (e.g. `pandora` or `popsicle`): keep that file, and the phone stays the same device to iOS and your apps.
 
 ## 5. Put iOS on the phone's storage
 

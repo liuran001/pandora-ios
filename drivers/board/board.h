@@ -72,6 +72,7 @@ enum {
 	HAKIOS_HAS_REAR_DISPLAY    = 1u << 25,  /* popsicle's rear panel on DSI 1, the bootloader's pipeline (board/rear.c) */
 	HAKIOS_HAS_HAPTIC_CS40L26  = 1u << 27,  /* a Cirrus CS40L26/27 vibration motor driver at 0x43 on the bus of popsicle's
 	                                         * CS35L43s, its ROM's effects (board/haptic_cs40l26.c, board/cs35l43.c) */
+	HAKIOS_HAS_HAPTIC_PMIH010X = 1u << 29,  /* the PMIH010x's own haptics module, as pandora has it (board/haptic_pmih.c) */
 	HAKIOS_HAS_CAMERA_SM8850   = 1u << 26,  /* the four cameras of an SM8850 as popsicle has them wired (board/camera_sm8850.c) */
 	HAKIOS_HAS_WIFI_PEACH      = 1u << 28,  /* Qualcomm's peach (WCN7860) on PCIe 0 with the ath12k runtime, as popsicle has it
 	                                         * (board/pcie.c, board/nw.c) */
@@ -421,6 +422,10 @@ struct hakios_board {
 
 /* The board this kernel runs on; NULL when the loader named none, or one the table has not got. */
 const struct hakios_board *hakios_board(void);
+/* the Wi-Fi radio's board data in fw/ as the phone's Android picks it: bd_p2.elf (popsicle), bd_q200.elf (pandora) */
+const char *hakios_peach_board_file(void);
+/* the board is NAME ("pandora", "popsicle"): /chosen/darwin-board */
+bool hakios_board_named(const char *name);
 
 /* Has this board the feature (one HAKIOS_HAS_*)? Never, on a board that is not known. */
 bool hakios_board_has(uint32_t feature);

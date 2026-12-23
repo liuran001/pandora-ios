@@ -36,6 +36,8 @@
 #include <sys/param.h>
 #include <sys/systm.h>
 
+#include "board.h"
+
 /* (12377, 2026-11-24: ported from 16.5's bsd/dev/hakios.cs35l43.c as it is; called by sm8850_dsp.c) */
 bool hakios_cs35l43_prepare(uint32_t gain);
 bool hakios_cs35l43_start(int32_t volume);
@@ -105,6 +107,26 @@ static vm_offset_t tlmm;
 static bool fault;                      /* a byte nobody acknowledged, or a value that did not read back */
 static bool option_dump;                /* hakios_cs35l43_report() with the registers that decide the power-up (boot-arg
                                          * amp_dump=1; slow: ~30 registers by hand, which stalls the samples' loop) */
+
+/*
+ * (2026-12-21) The Xiaomi 17 Pro (pandora) has the same two amplifiers on the same bus, but its primary TDM runs two
+ * slots of 32 bits at 48 kHz: a bit clock of 3.072 MHz (its tree's qcom,tdm-max-slots = 2; sm8850_dsp.c's DEEP_BUFFER
+ * graph). The PLL is then set as Android sets it for 3.072 MHz (data-a-live's wsl/pandora_amp.c): reference 0x21, the
+ * FS monitor 0x3c024 and bit 16 of REFCLK_INPUT cleared; with popsicle's 6.144 MHz values it never locked ("PLL NOT
+ * LOCKED", 2026-12-18). Every other board keeps popsicle's.
+ */
+static bool
+is_pandora(void)
+{
+	static int pandora = -1;
+
+	if (pandora < 0) {
+		const struct hakios_board *board = hakios_board();
+
+		pandora = board != NULL && board->name != NULL && strcmp(board->name, "pandora") == 0;
+	}
+	return pandora != 0;
+}
 
 static int say(const char *format, ...) __printflike(1, 2);
 
@@ -468,6 +490,7 @@ hakios_cs35l43_prepare(uint32_t gain)
 {
 	unsigned found = 0;
 	uint32_t boost_mv = 11000;
+	bool pll_3072 = is_pandora();           /* the bit clock: 3.072 MHz on pandora, 6.144 MHz on popsicle (see is_pandora()) */
 
 	{
 		uint32_t dump = 0;
@@ -486,6 +509,9 @@ hakios_cs35l43_prepare(uint32_t gain)
 	 */
 	wr(GPIO_IO(SPEAKER_SWITCH), 2);
 	wr(GPIO_CFG(SPEAKER_SWITCH), PULL_UP | 0u << 6 | 1u << 9);
+	if (pll_3072) {
+		say("cs35l43: pandora: the PLL for a 3.072 MHz bit clock (reference 0x21, FS monitor 0x3c024)\n");
+	}
 	for (unsigned i = 0; i < 2; i++) {
 		struct amplifier *a = &amplifiers[i];
 
@@ -567,12 +593,15 @@ hakios_cs35l43_prepare(uint32_t gain)
 		reg_update(a, CS35L43_GLOBAL_SAMPLE_RATE, 0x1f, 0x03);
 		/* the PLL from the bit clock (cs35l43_pll_config: open loop, frequency, reference off, source, closed, on) */
 		reg_update(a, CS35L43_REFCLK_INPUT, 1u << 11, 1u << 11);
-		reg_update(a, CS35L43_REFCLK_INPUT, 0x3fu << 5, 0x28u << 5);
+		reg_update(a, CS35L43_REFCLK_INPUT, 0x3fu << 5, (pll_3072 ? 0x21u : 0x28u) << 5);
 		reg_update(a, CS35L43_REFCLK_INPUT, 1u << 4, 0);
 		reg_update(a, CS35L43_REFCLK_INPUT, 0x7, 0);
 		reg_update(a, CS35L43_REFCLK_INPUT, 1u << 11, 0);
 		reg_update(a, CS35L43_REFCLK_INPUT, 1u << 4, 1u << 4);
-		reg_write(a, CS35L43_FS_MON_0, 18 | 33u << 12);
+		reg_write(a, CS35L43_FS_MON_0, pll_3072 ? 0x3c024u : (18 | 33u << 12));
+		if (pll_3072) {
+			reg_update(a, CS35L43_REFCLK_INPUT, 1u << 16, 0);      /* (pandora: as Android's, 2026-12-18) */
+		}
 		reg_update(a, CS35L43_AMP_GAIN, 0x1fu << 5, MIN(gain, 20u) << 5);
 		/* the volume at its lowest, the soft ramp 4 ms */
 		reg_update(a, CS35L43_AMP_CTRL, 0x7ffu << 3 | 7u, CS35L43_VOLUME_LOWEST << 3 | 4u);

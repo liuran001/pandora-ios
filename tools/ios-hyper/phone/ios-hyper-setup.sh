@@ -31,8 +31,19 @@ die() { echo "ios-hyper-setup: STOP: $*"; exit 1; }
 
 [ "$(id -u)" = 0 ] || die "not root"
 # (12-13) only the phone this is made for: another one (a Xiaomi 17 Pro, say) has other screens, cameras and firmware
-[ "$(getprop ro.product.device)" = popsicle ] ||
-	die "this is not a Xiaomi 17 Pro Max (popsicle) but '$(getprop ro.product.device)': nothing was changed"
+# (2026-12-21) and the Xiaomi 17 Pro (pandora): the same SoC and partitions; the image must be the one built for this phone
+# (ios-hyper-build.sh BOARD=, written into the image's label "ios-hyper BOARD DATE"; an image from before has no board in it)
+DEVICE=$(getprop ro.product.device)
+case "$DEVICE" in
+popsicle|pandora) ;;
+*) die "this is not a Xiaomi 17 Pro Max (popsicle) or 17 Pro (pandora) but '$DEVICE': nothing was changed" ;;
+esac
+for other in popsicle pandora; do
+	[ "$other" = "$DEVICE" ] && continue
+	if [ -f "$IMG" ] && grep -q -F "ios-hyper $other " "$IMG"; then
+		die "$IMG was built for $other (BOARD=$other), this phone is $DEVICE: nothing was changed"
+	fi
+done
 case $(getprop ro.boot.slot_suffix) in
 	_a) H=a; M=b ;;        # H: HyperOS's slot, only read; M: the menu's
 	_b) H=b; M=a ;;

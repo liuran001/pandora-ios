@@ -2282,7 +2282,12 @@ hm_m2v_missing(const char *class, const char *selector)
  * for a moment, then the lock screen kept only its empty glass container (owner, 12-10). */
 /* (2026-12-12) Weather: on the boot line's metal_procs=Weather since 12-08 (its animated backgrounds); built in here at the
  * owner's word ("it should be built into the image"), the boot line drops it. */
-#define HM_SHOWN        "cameracaptured,PosterBoard,faceunlockd,Preferences,AppStore,Maps,com.apple.WebKit.GPU,MediaRemoteUI,Weather," HM_POSTERS
+/* (2026-12-22) ScreenshotServicesService: the screenshot editor. PencilKit makes its paint kernels as it opens (setLabel "Paint
+ * kernel", newFunctionWithName:, setComputeFunction:); without a device the function is nil and Metal aborts the process
+ * (run dual, right after "is not shown the device"). Not yet seen to draw. metal_not=ScreenshotServicesService undoes. */
+/* (2026-12-23) com.apple.MapKit.SnapshotService: draws the still maps of other programs (Weather's air quality tile), and
+ * without a device each asks for ever (run hot1). Not yet seen to draw. metal_not=com.apple.MapKit.SnapshotService undoes. */
+#define HM_SHOWN        "cameracaptured,PosterBoard,faceunlockd,Preferences,AppStore,Maps,com.apple.WebKit.GPU,MediaRemoteUI,Weather,ScreenshotServicesService,com.apple.MapKit.SnapshotService," HM_POSTERS
 
 /*
  * (2026-11-28, wallpaper) The processes whose Metal no-copy buffers (newBufferWithBytesNoCopy) Turnip imports as they are,
@@ -2696,6 +2701,104 @@ hmd_blit_bt(id self, SEL cmd, id s, NSUInteger o, NSUInteger row, NSUInteger ima
 	    row, image, z, d, slice, level, dO);
 }
 
+static void hmd_unstick(void *layer, uint64_t blocked_ms);
+
+/*
+ * (pandora, 2026-12-23) Layer by layer, for the views that draw a frame or two and no more (the Astronomy wallpapers, Weather's
+ * moon): the first drawables each layer hands out, and what is in them 0.7 s later. They ask -isDrawableAvailable before every
+ * frame and leave the frame out where the answer is NO; a NO that lasts 250 ms is helped as a blocked -nextDrawable is.
+ */
+static struct hmd_per_layer {
+	void *layer;                            /* (compared, not retained) */
+	unsigned handed, yes, no;
+	uint64_t no_since;
+} hmd_layers[16];
+static unsigned hmd_layers_next;
+static IMP hmd_orig_available;
+
+static struct hmd_per_layer *
+hmd_layer_locked(void *layer)
+{
+	struct hmd_per_layer *l;
+
+	for (unsigned i = 0; i < 16; i++) {
+		if (hmd_layers[i].layer == layer) return &hmd_layers[i];
+	}
+	l = &hmd_layers[hmd_layers_next++ % 16];
+	*l = (struct hmd_per_layer){ .layer = layer };
+	return l;
+}
+
+static void
+hmd_look_later(id layer, id drawable)
+{
+	IOSurfaceRef surface = hmd_surface_of(drawable);
+	unsigned nth;
+
+	os_unfair_lock_lock(&hmd_lock);
+	nth = ++hmd_layer_locked((void *)layer)->handed;
+	os_unfair_lock_unlock(&hmd_lock);
+	if (nth > 3 || surface == NULL) return;
+	hm_print("drawables: layer %p, its drawable %u: surface %u, %zux%zu, %zu bytes a pixel\n", (void *)layer, nth, IOSurfaceGetID(surface),
+	    IOSurfaceGetWidth(surface), IOSurfaceGetHeight(surface), IOSurfaceGetBytesPerElement(surface));
+	CFRetain(surface);
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 700 * NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+		if (IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess) {
+			const uint8_t *b = (const uint8_t *)IOSurfaceGetBaseAddress(surface);
+			const size_t w = IOSurfaceGetWidth(surface), h = IOSurfaceGetHeight(surface), row = IOSurfaceGetBytesPerRow(surface);
+			unsigned some = 0;
+			uint32_t middle = 0;
+
+			if (b != NULL && IOSurfaceGetBytesPerElement(surface) == 4) {
+				for (unsigned y = 0; y < 16; y++) {
+					for (unsigned x = 0; x < 16; x++) {
+						uint32_t px;
+
+						memcpy(&px, b + (h * y / 16) * row + (w * x / 16) * 4, 4);
+						some += px != 0;
+						if (x == 8 && y == 8) middle = px;
+					}
+				}
+			}
+			IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
+			hm_print("drawables: surface %u later: %u of 256 pixels not empty, the middle %08x\n", IOSurfaceGetID(surface), some, middle);
+		}
+		CFRelease(surface);
+	});
+}
+
+static BOOL
+hmd_available(id self, SEL cmd)
+{
+	BOOL yes = ((BOOL (*)(id, SEL))hmd_orig_available)(self, cmd);
+	uint64_t now = mach_absolute_time(), ms = 0;
+	unsigned y, n;
+	struct hmd_per_layer *l;
+
+	os_unfair_lock_lock(&hmd_lock);
+	l = hmd_layer_locked((void *)self);
+	if (yes) {
+		l->yes++;
+		l->no_since = 0;
+	} else {
+		l->no++;
+		if (l->no_since == 0) l->no_since = now;
+		ms = hmd_us(now - l->no_since) / 1000;
+		if (ms >= 250) l->no_since = now;
+	}
+	y = l->yes, n = l->no;
+	os_unfair_lock_unlock(&hmd_lock);
+	if (!yes && ms >= 250 && hmd_unstick_on) {
+		hmd_unstick((void *)self, ms);
+		yes = ((BOOL (*)(id, SEL))hmd_orig_available)(self, cmd);
+	}
+	if ((y + n) <= 2 || (y + n) % 512 == 0 || (ms >= 250 && n < 200)) {
+		hm_print("drawables: layer %p asked whether one is free: yes %u, no %u (no for %llu ms, now %s)\n", (void *)self, y, n,
+		    (unsigned long long)ms, yes ? "yes" : "no");
+	}
+	return yes;
+}
+
 static id
 hmd_next(id self, SEL cmd)
 {
@@ -2739,6 +2842,7 @@ hmd_next(id self, SEL cmd)
 		atomic_fetch_add(seen ? &hmd_back : &hmd_made, 1);
 	}
 	hmd_note_drawable_texture(drawable);
+	hmd_look_later(self, drawable);
 	return drawable;
 }
 
@@ -2904,6 +3008,9 @@ hmd_install(void)
 	}
 	if ((m = class_getInstanceMethod(layer, @selector(nextDrawable))) == NULL) return;
 	hmd_orig_next = method_setImplementation(m, (IMP)hmd_next);
+	if ((m = class_getInstanceMethod(layer, sel_registerName("isDrawableAvailable"))) != NULL) {
+		hmd_orig_available = method_setImplementation(m, (IMP)hmd_available);
+	}
 	if ((m = class_getInstanceMethod(drawable, @selector(present))) != NULL) hmd_orig_present = method_setImplementation(m, (IMP)hmd_present);
 	if ((m = class_getInstanceMethod(drawable, @selector(presentAtTime:))) != NULL)
 		hmd_orig_present_at = method_setImplementation(m, (IMP)hmd_present_at);
@@ -3049,6 +3156,15 @@ hm_own_cache_dir(const char *dir)
 			if (strstr(args, "m2v_ml_inline=0") != NULL) {
 				setenv("METAL2VULKAN_INLINE_MEMORYLESS", "0", 1);
 				hm_print("metal2vulkan: METAL2VULKAN_INLINE_MEMORYLESS=0 (m2v_ml_inline=0: memoryless passes not inline)\n");
+			}
+			/* (copy-gfx 2026-12-23) m2v_aegir=1: the Astronomy wallpapers draw their glow: the frontend answers
+			 * MTLGPUFamilyApple4 with YES to NanoUniverse.framework alone (NMB_NANOUNIVERSE_APPLE4), and says so on stderr */
+			if (strstr(args, "m2v_aegir=1") != NULL && !hm_window_server()) {
+				setenv("NMB_NANOUNIVERSE_APPLE4", "1", 1);
+				if (dlopen("/System/Library/PrivateFrameworks/NanoUniverse.framework/NanoUniverse", RTLD_NOLOAD) != NULL) {
+					setenv("NMB_LOG_STDERR", "1", 0);
+					hm_print("metal2vulkan: NMB_NANOUNIVERSE_APPLE4=1 (m2v_aegir=1)\n");
+				}
 			}
 			if (strstr(args, "tu_host=1") != NULL) {
 				setenv("TU_DARWIN_HOST_IMPORT", "1", 1);

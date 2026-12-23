@@ -93,7 +93,10 @@ bool thread_call_cancel(thread_call_t call);
 #define kalloc_data(size, flags)        calloc(1, (size))
 #define kfree_data(pointer, size)       free(pointer)
 #define Z_ZERO                          0
-#define kalloc_type(type, flags)        ((type *)calloc(1, sizeof(type)))
+#define FAKE_KALLOC_ONE(type, flags)    ((type *)calloc(1, sizeof(type)))
+#define FAKE_KALLOC_MANY(type, n, flags) ((type *)calloc((n), sizeof(type)))
+#define FAKE_KALLOC(a, b, c, which, ...) which
+#define kalloc_type(...)                FAKE_KALLOC(__VA_ARGS__, FAKE_KALLOC_MANY, FAKE_KALLOC_ONE, 0)(__VA_ARGS__)
 #define kfree_type(type, pointer)       free(pointer)
 #define __DECONST(type, var)            ((type)(uintptr_t)(const void *)(var))
 #define os_atomic_add(pointer, value, order)    __sync_add_and_fetch((pointer), (value))
@@ -396,6 +399,7 @@ extern unsigned fake_delay_divisor;     /* a driver's waits are this many times 
 extern const char *boot_args;
 extern const char *board;               /* /chosen/darwin-board; NULL: the loader named none */
 bool logged(const char *text);
+int kernel_sysctlbyname(const char *name, void *old, size_t *old_size, void *new, size_t new_size);
 uint32_t get(const char *name);
 const char *get_string(const char *name);
 void set(const char *name, uint32_t value);

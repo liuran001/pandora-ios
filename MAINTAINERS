@@ -424,6 +424,14 @@ T:	workbench/touch_ft5x06_test.c
 T:	workbench/synaptics_report_test.c
 K:	touch-goodix, touch-ft3658u, touch-ft5x06; touchscreen=
 
+VIDEO DECODER
+F:	drivers/board/iris_*
+F:	include/board/iris.h
+F:	components/video/
+T:	workbench/iris_sm8850_test.c
+D:	Documentation/drivers.md
+K:	iris=
+
 WI-FI AND THE NETWORK
 F:	drivers/board/wifi.c
 F:	drivers/board/wlfw.c

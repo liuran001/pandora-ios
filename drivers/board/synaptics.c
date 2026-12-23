@@ -789,6 +789,41 @@ hakios_touch_smmu_share(uint64_t iova, uint64_t l3, uint32_t *bank)
 	return true;
 }
 
+/* what the bank remembers of its tables is forgotten: after an entry of a sharer's own level-3 or level-2 table was taken back */
+void
+hakios_touch_smmu_flush(void)
+{
+	if (smmu_table == NULL) {
+		return;
+	}
+	__asm__ volatile ("dsb sy" ::: "memory");
+	wr(smmu_cb + CB_TLBIALL, 0);
+	wr(smmu_cb + CB_TLBSYNC, 0);
+	for (int i = 0; i < 1000 && (rd(smmu_cb + CB_TLBSTATUS) & 1); i++) {
+		sleep_us(10);
+	}
+}
+
+/*
+ * A whole gigabyte of the bank's four, 1 to 3 (0 is this driver's own and the 2 MB sharers'), with a level-2 table of the sharer's
+ * (l2, physical, 4 KB; its entries and the tables under it written by the sharer): the video decoder's buffers are more than
+ * 2 MB slots are left for (iris_sm8850.c). False while the bank is not set up, or for a gigabyte that is another's. l2 0 takes it back.
+ */
+bool
+hakios_touch_smmu_share_gigabyte(uint32_t gigabyte, uint64_t l2, uint32_t *bank)
+{
+	if (smmu_table == NULL || gigabyte == 0 || gigabyte > 3 || gigabyte == (SMMU_IOVA >> 30) ||
+	    (l2 != 0 && smmu_table[gigabyte] != 0 && smmu_table[gigabyte] != (l2 | 3))) {
+		return false;
+	}
+	smmu_table[gigabyte] = l2 != 0 ? l2 | 3 : 0;
+	hakios_touch_smmu_flush();
+	*bank = smmu_bank;
+	hakios_say("syna: SMMU: bank %u %s gigabyte %u (level 2 at %#llx)\n", smmu_bank, l2 != 0 ? "shared:" : "no longer shares",
+	    gigabyte, l2);
+	return true;
+}
+
 static void
 smmu_fault_report(const char *when)
 {
@@ -1541,12 +1576,25 @@ touch_start(void)
 		hakios_say("syna: touch: no identify report after the reset\n");
 	}
 	/* application info: 16 bytes of sizes, the 16-byte customer config id, then max x and max y */
-	if (tcm_command(TCM_CMD_GET_APP_INFO, NULL, 0, &len) == TCM_STATUS_OK && len >= 36) {
-		touch_max_x = tcm_in[4 + 32] | tcm_in[4 + 33] << 8;
-		touch_max_y = tcm_in[4 + 34] | tcm_in[4 + 35] << 8;
+	{
+		int app_rc = tcm_command(TCM_CMD_GET_APP_INFO, NULL, 0, &len);
+
+		hakios_say("syna: touch: GET_APP_INFO status %d, len %u\n", app_rc, len);
+		if (app_rc == TCM_STATUS_OK && len >= 36) {
+			touch_max_x = tcm_in[4 + 32] | tcm_in[4 + 33] << 8;
+			touch_max_y = tcm_in[4 + 34] | tcm_in[4 + 35] << 8;
+			hakios_say("syna: touch: app info raw max %u x %u\n", touch_max_x, touch_max_y);
+		} else {
+			touch_max_x = 0;
+			touch_max_y = 0;
+		}
 		if (touch_max_x < 2 || touch_max_y < 2) {
-			touch_max_x = 1200;
-			touch_max_y = 2608;
+			/* the panel's pixels: popsicle 1200 x 2608, pandora 1220 x 2656 (its Android: max 121999 x 265599, x100) */
+			extern bool hakios_board_named(const char *name);
+			bool pandora = hakios_board_named("pandora");
+
+			touch_max_x = pandora ? 1220 : 1200;
+			touch_max_y = pandora ? 2656 : 2608;
 		}
 	}
 	report = TCM_REPORT_THP;

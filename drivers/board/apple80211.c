@@ -53,6 +53,7 @@ extern task_t current_task(void);
 
 #include "log.h"
 #include "awdl_link.h"              /* (AirDrop) awdl0, made on wifip2pd's request */
+#include "hotspot_link.h"           /* (Personal Hotspot) ap1 and the access point behind it */
 
 #define SIOCSA80211             0x802869c8u     /* _IOW('i', 200, struct apple80211req) */
 #define SIOCGA80211             0xc02869c9u     /* _IOWR('i', 201, struct apple80211req) */
@@ -275,8 +276,8 @@ _Static_assert(sizeof(struct apple80211_scan_result) == 1164 && offsetof(struct 
     "a scan's result as Darwin 16.5 has it");
 
 /* Apple80211's events (APPLE80211_M_...) */
-enum { EVENT_POWER_CHANGED = 1, EVENT_SSID_CHANGED = 2, EVENT_BSSID_CHANGED = 3, EVENT_LINK_CHANGED = 4, EVENT_ASSOC_DONE = 9,
-       EVENT_SCAN_DONE = 10 };
+enum { EVENT_POWER_CHANGED = 1, EVENT_SSID_CHANGED = 2, EVENT_BSSID_CHANGED = 3, EVENT_LINK_CHANGED = 4, EVENT_MODE_CHANGED = 8,
+       EVENT_ASSOC_DONE = 9, EVENT_SCAN_DONE = 10, EVENT_STATION_ARRIVED = 12, EVENT_STATION_LEFT = 13 };
 
 _Static_assert(offsetof(struct apple80211_assoc_27, ssid_length) == 0x10 && offsetof(struct apple80211_assoc_27, bssid) == 0x34 &&
     offsetof(struct apple80211_assoc_27, key_length) == 0x40 && offsetof(struct apple80211_assoc_27, key_cipher) == 0x44 &&
@@ -438,6 +439,15 @@ get(struct apple80211req *request)
 		if (board_awdl_capable()) {
 			bits[4] |= 1u;          /* (AirDrop) bit 32: AWDL, what wifip2pd makes awdl0 for (drivers/board/awdl0.c) */
 		}
+		if (board_hotspot_capable()) {
+			/*
+			 * (Personal Hotspot, boot-arg hotspot) bit 39: an access point beside the station, without which wifid starts
+			 * none; bit 61: the card does the WPA2 handshake with the clients itself (hotspot_core.c), so wifid hands
+			 * over the key and no hostapd is run. Not 75 (SAE): what is started is WPA2.
+			 */
+			bits[4] |= 0x80u;
+			bits[7] |= 0x20u;
+		}
 		return give(request, bits, sizeof(bits));
 	}
 	case 19: {                              /* the radio's power: one radio. Until the driver is up it counts as on: it */
@@ -447,8 +457,8 @@ get(struct apple80211req *request)
 
 		return give(request, &answer, sizeof(answer));
 	}
-	case 15:                                /* the mode: a station (APPLE80211_M_STA) */
-		request->req_val = 1;
+	case 15:                                /* the mode: a station (1), and (Personal Hotspot) an access point while it runs (8) */
+		request->req_val = 1 | (board_hotspot_running() ? 8 : 0);
 		return 0;
 	case 106: {
 		/*
@@ -841,10 +851,90 @@ set_vif(const struct apple80211req *request, char *said, size_t said_size)
 	return error;
 }
 
+/*
+ * (Personal Hotspot) HOST_AP_MODE: wifid starts the access point (value 1, with the network it is to be) or stops it. The
+ * request as iOS 27's WiFiDeviceManager fills it; what is not named here is not looked at. Asked is not started: that is event
+ * 8, with OP_MODE's bit 8 saying which way.
+ */
+struct apple80211_host_ap_27 {
+	uint32_t version;
+	uint16_t mode;                          /* 2: an access point; with 0x200: its name is not in the beacon */
+	uint16_t pad_6;
+	uint32_t auth_lower, auth_upper;        /* the upper: 8 WPA2-PSK, 0x1000 SAE */
+	struct apple80211_channel channel;
+	uint32_t ssid_length;                   /* 0x1c */
+	uint8_t ssid[32];
+	uint8_t pad_40[4];
+	uint32_t key_length;                    /* 0x44 */
+	uint32_t key_cipher;                    /* 6: the PMK, 10: the passphrase */
+	uint8_t pad_4c[4];
+	uint8_t key[64];                        /* 0x50 */
+};
+_Static_assert(offsetof(struct apple80211_host_ap_27, ssid_length) == 0x1c && offsetof(struct apple80211_host_ap_27, key_length) == 0x44 &&
+    offsetof(struct apple80211_host_ap_27, key) == 0x50, "the access point's request as iOS 27 has it");
+
+static int
+set_host_ap(const struct apple80211req *request, char *said, size_t said_size)
+{
+	struct apple80211_host_ap_27 asked;
+	struct hotspot_config config;
+	bool passphrase, pmk;
+	int error;
+
+	if (!board_hotspot_capable()) {
+		return EOPNOTSUPP;
+	}
+	if (request->req_val != 1) {
+		snprintf(said, said_size, " (the access point: off)");
+		return board_hotspot_off();
+	}
+	if (!hakios_sta_present()) {
+		return EBUSY;                   /* (the radio is still being brought up: wifid tries again) */
+	}
+	if (request->req_data == USER_ADDR_NULL || request->req_len < 0x6e0) {
+		return EINVAL;
+	}
+	if ((error = copyin(request->req_data, &asked, sizeof(asked))) != 0) {
+		return error;
+	}
+	bzero(&config, sizeof(config));
+	pmk = asked.key_cipher == 6 && asked.key_length == sizeof(config.pmk);
+	passphrase = asked.key_cipher == 10 && asked.key_length >= 8 && asked.key_length < sizeof(asked.key);
+	if ((asked.mode & 0xff) != 2 || asked.ssid_length == 0 || asked.ssid_length > sizeof(config.ssid)) {
+		error = EINVAL;
+	} else if (asked.auth_upper != 0 && !(asked.auth_upper & 8)) {
+		error = EOPNOTSUPP;             /* (WPA3 or the old WPA alone) */
+	} else if (asked.auth_upper != 0 ? !pmk && !passphrase : asked.key_length != 0) {
+		error = EINVAL;                 /* (never an open network where one with a key was asked for) */
+	} else {
+		config.ssid_length = (uint8_t)asked.ssid_length;
+		memcpy(config.ssid, asked.ssid, asked.ssid_length);
+		config.hidden = (asked.mode & 0x200) != 0;
+		config.secured = asked.auth_upper != 0;
+		config.frequency = (uint16_t)channel_frequency(&asked.channel);
+		if (config.frequency == 0) {
+			config.frequency = 2437;
+		}
+		if (pmk) {
+			memcpy(config.pmk, asked.key, sizeof(config.pmk));
+		}
+		error = board_hotspot_ask(&config, config.secured && passphrase ? asked.key : NULL, asked.key_length);
+	}
+	/* (neither the network's name nor its key) */
+	snprintf(said, said_size, " (the access point: on; mode %#x, protection %#x/%#x, channel %u flags %#x, a name of %u bytes, a key of "
+	    "%u, kind %u)", asked.mode, asked.auth_lower, asked.auth_upper, asked.channel.channel, asked.channel.flags,
+	    asked.ssid_length, asked.key_length, asked.key_cipher);
+	memset_s(&asked, sizeof(asked), 0, sizeof(asked));
+	memset_s(&config, sizeof(config), 0, sizeof(config));
+	return error;
+}
+
 static int
 set(const struct apple80211req *request, char *said, size_t said_size)
 {
 	switch (request->req_type) {
+	case 25:
+		return set_host_ap(request, said, said_size);
 	case 94:
 	case 95:
 	case 503:
@@ -890,6 +980,23 @@ post(uint32_t code, const void *data, uint32_t length)
 		message.dv[1].data_ptr = __DECONST(void *, data);
 	}
 	kev_post_msg(&message);
+}
+
+/* (Personal Hotspot) what the access point says: it runs, or no longer (OP_MODE says which); a client came or left */
+void
+hakios_apple80211_hotspot_state(void)
+{
+	post(EVENT_MODE_CHANGED, NULL, 0);
+}
+
+void
+hakios_apple80211_hotspot_client(const uint8_t mac[6], int arrived, unsigned count)
+{
+	uint8_t station[16] = { 0 };            /* its address, at 8 how many there are now, at 12 a reason */
+
+	memcpy(station, mac, 6);
+	station[8] = (uint8_t)count;
+	post(arrived ? EVENT_STATION_ARRIVED : EVENT_STATION_LEFT, station, sizeof(station));
 }
 
 /* What the station side says has happened (drivers/wifi/hakios_sta.c calls this, on its thread or the station's). */

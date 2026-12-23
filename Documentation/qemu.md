@@ -55,6 +55,7 @@ The commands, by what of the kernel they try (one file of `tools/qemu-init/` eac
 | **The shell** (`main.c`) | |
 | `help`, `echo WORDS...`, `clear` | The commands, by group; words said back; the screen emptied (VT100's, which the kernel's video console takes). |
 | `time COMMAND...` | How long a command took on the clock, and of the processors' time in user space and in the kernel (getrusage). |
+| `bench [WHAT] [COUNT]` | Times common kernel operations (`syscall`, `time`, `pipe`, `switch`, `fork`, `fault`, `zero`, `mach`; `bench.c`) in nanoseconds for comparing two kernels (`tools/qemu-bench.sh`). |
 | `as UID:GID COMMAND...` | The command in a child that has become that user and group (setgroups, setgid, setuid): what the kernel lets a user who is not root do, and what it does not (EACCES, EPERM). |
 | `nice N COMMAND...` | The command in a child of that priority (setpriority, getpriority): -20 runs first, 20 last; only root may put a process sooner. |
 | `cd [DIR]`, `pwd` | The directory relative paths start from (chdir), and the kernel's path of it (F_GETPATH, as getcwd() asks it). |
@@ -92,6 +93,7 @@ The commands, by what of the kernel they try (one file of `tools/qemu-init/` eac
 | `mmap-private FILE` | The file mapped private and every byte turned over through the mapping: the mapping has the turned bytes (its own copies of the pages), and the file, through a shared mapping and through read(), what it had. |
 | `mmap-coherent FILE` | The file mapped shared and every page of it read through the mapping, then written with pwrite in a page and across two: the mapping has the bytes at once (ramfs brings the cached pages up to date in place); and what is written through the mapping, read() has at once, no msync between. |
 | `memory MB` | That much memory of its own (anonymous mmap), a word on every page written and read back; the kernel's free memory before, with it and after. |
+| `idle_daemon [SECONDS]` | A child above its inactive memory limit that goes clean: checks whether memorystatus warns it on going idle (`memstat_idle_warn`). |
 | **The network** (`net.c`) | |
 | `ifconfig [NAME ADDRESS]` | The interfaces and their addresses; brings one up with an address. |
 | `ping ADDRESS` | ICMP echo on a datagram socket, through the virtio network driver. |
@@ -114,6 +116,7 @@ The commands, by what of the kernel they try (one file of `tools/qemu-init/` eac
 | `pipe WORDS...` | The words through a pipe: a child writes them into it (`/sbin/launchd >N echo ...`, its descriptor N), the shell reads them. |
 | `unix FILE` | FILE opened, its descriptor sent over a socket pair with a word (sendmsg, SCM_RIGHTS), and the file read through the descriptor that comes out. |
 | `threads [COUNT]` | Threads of its own (bsdthread_create) sharing some counting, timed against one thread doing it all: on two processors two take about half the time. |
+| `workloop [plain]` | Waits on a workloop (`kevent_id`) after hinting its owner, as iOS 27's libdispatch does (`wl_hint`; `plain` omits the hint). |
 | `locks [COUNT]` | Threads adding to one count under one lock, as `os_unfair_lock` makes one: a word, and the kernel's `ulock_wait` and `ulock_wake` for those that must wait. None of the count is lost. |
 | `mach [COUNT]` | Messages sent to a Mach port of its own and received back (`mach_msg2`), and the time each took. |
 | `fifo PATH` | A named pipe made in ramfs (mkfifo): a forked child opens it to write, the shell to read, each open waiting for the other's. |

@@ -363,7 +363,20 @@ diff --git a/osfmk/arm/caches_internal.h b/osfmk/arm/caches_internal.h
 diff --git a/osfmk/arm/commpage/commpage.c b/osfmk/arm/commpage/commpage.c
 --- a/osfmk/arm/commpage/commpage.c
 +++ b/osfmk/arm/commpage/commpage.c
-@@ -449,6 +449,22 @@ commpage_init_arm_optional_features_isar0(uint64_t *commpage_bits)
+@@ -93,6 +93,12 @@ extern user32_addr_t commpage_text32_location;
+ #include <arm/arm_features.inc>
+ #undef ARM_FEATURE_FLAG
+ 
++/*
++ * Enable PSTATE.SSBS=1 by default for EL0 threads when the CPU advertises
++ * FEAT_SSBS, while keeping EL1 at SSBS=0. Only with boot-arg user-ssbs=1 (from UniXNU, 484b8a6: arm64-user-ssbs-default).
++ */
++uint32_t arm64_user_ssbs64 = 0;
++
+ extern int      gUCNormalMem;
+ 
+ void
+@@ -449,6 +455,22 @@ commpage_init_arm_optional_features_isar0(uint64_t *commpage_bits)
  	gARM_FEAT_AES = 1;
  	gARM_FEAT_SHA256 = 1;
  	bits |= kHasARMv8Crypto;
@@ -386,6 +399,156 @@ diff --git a/osfmk/arm/commpage/commpage.c b/osfmk/arm/commpage/commpage.c
  #endif /* __ARM_V8_CRYPTO_EXTENSIONS__ */
  
  	*commpage_bits |= bits;
+@@ -639,6 +661,11 @@ commpage_init_arm_optional_features_pfr1(uint64_t *commpage_bits)
+ 
+ 	if ((pfr1 & ID_AA64PFR1_EL1_SSBS_MASK) >= ID_AA64PFR1_EL1_SSBS_EN) {
+ 		gARM_FEAT_SSBS = 1;
++		uint32_t user_ssbs = 0;         /* (hakios: off unless asked for; "set=main" asks) */
++		(void)PE_parse_boot_argn("user-ssbs", &user_ssbs, sizeof(user_ssbs));
++		arm64_user_ssbs64 = user_ssbs ? PSR64_SSBS_64 : 0;
++		printf("arm64: user SSBS default=%u (user-ssbs=%u)\n",
++		    arm64_user_ssbs64 ? 1u : 0u, user_ssbs);
+ 	}
+ 
+ 	if ((pfr1 & ID_AA64PFR1_EL1_BT_MASK) >= ID_AA64PFR1_EL1_BT_EN) {
+diff --git a/osfmk/arm/cpuid.c b/osfmk/arm/cpuid.c
+--- a/osfmk/arm/cpuid.c
++++ b/osfmk/arm/cpuid.c
+@@ -411,9 +411,63 @@ arm_mvfp_info(void)
+ }
+ 
+ 
++/*
++ * hakios: CCSIDR_EL1 of a core with FEAT_CCIDX has the number of sets in bits 55:32 and three to 23 the ways; read as
++ * the old layout it says one set. With the boot-arg ccidx=1 the layout the core has is used (page colours, hw.l*cachesize);
++ * without it only the line in the log tells. After UniXNU/UniXNU 484b8a6, patches/xnu-12377/arm64-ccidx-cache-info.patch.
++ */
++struct ccsidr_geometry {
++	const char *which;
++	uint64_t raw;
++	uint32_t linesz, assoc, numsets;
++	bool wide, ccidx;
++};
++
++static struct ccsidr_geometry ccsidr_seen[6];   /* (read before there is a console: said by ccsidr_say) */
++static uint32_t ccsidr_seen_count;
++
++static struct ccsidr_geometry
++read_ccsidr_geometry(const char *which)
++{
++	const uint64_t raw = __builtin_arm_rsr64("CCSIDR_EL1");
++	const bool wide = ((__builtin_arm_rsr64("ID_AA64MMFR2_EL1") >> 20) & 0xf) != 0;
++	uint32_t use = 0;
++	struct ccsidr_geometry g = { .which = which, .raw = raw, .wide = wide };
++
++	(void)PE_parse_boot_argn("ccidx", &use, sizeof(use));
++	g.ccidx = wide && use != 0;
++	g.linesz = 4 * (1 << ((raw & 7) + 2));
++	if (g.ccidx) {
++		g.assoc = (uint32_t)((raw >> 3) & 0x1fffff) + 1;
++		g.numsets = (uint32_t)((raw >> 32) & 0xffffff) + 1;
++	} else {
++		g.assoc = (uint32_t)((raw >> 3) & 0x3ff) + 1;
++		g.numsets = (uint32_t)((raw >> 13) & 0x7fff) + 1;
++	}
++	const uint32_t at = os_atomic_inc_orig(&ccsidr_seen_count, relaxed);
++	if (at < sizeof(ccsidr_seen) / sizeof(ccsidr_seen[0])) {
++		ccsidr_seen[at] = g;
++	}
++	return g;
++}
++
++static void
++ccsidr_say(void)
++{
++	for (uint32_t i = 0; i < sizeof(ccsidr_seen) / sizeof(ccsidr_seen[0]) && ccsidr_seen[i].which; i++) {
++		const struct ccsidr_geometry *g = &ccsidr_seen[i];
++		printf("ccidx: %s CCSIDR 0x%llx, FEAT_CCIDX %d, read %s: %u sets, %u ways, %u byte lines, %llu KB\n",
++		    g->which, g->raw, g->wide, g->ccidx ? "so" : "as the old layout", g->numsets, g->assoc, g->linesz,
++		    (uint64_t)g->numsets * g->assoc * g->linesz / 1024);
++	}
++	printf("ccidx: %u page colours by the cache, %u in use\n", vm_cache_geometry_colors, vm_colors);
++}
++STARTUP(EARLY_BOOT, STARTUP_RANK_MIDDLE, ccsidr_say);
++
+ void
+ do_cacheid(void)
+ {
++	struct ccsidr_geometry geo;
+ 	arm_cache_clidr_info_t arm_cache_clidr_info;
+ 	arm_cache_ccsidr_info_t arm_cache_ccsidr_info;
+ 
+@@ -445,10 +499,11 @@ do_cacheid(void)
+ 
+ 	machine_write_csselr(CSSELR_L1, CSSELR_DATA_UNIFIED);
+ 	arm_cache_ccsidr_info.value = machine_read_ccsidr();
++	geo = read_ccsidr_geometry("L1D");
+ 
+ 	cpuid_cache_info_p->c_unified = (arm_cache_clidr_info.bits.Ctype1 == 0x4) ? 1 : 0;
+ 
+-	switch (arm_cache_ccsidr_info.bits.c_type) {
++	switch (geo.ccidx ? 0x4 /* that layout does not say */ : arm_cache_ccsidr_info.bits.c_type) {
+ 	case 0x1:
+ 		cpuid_cache_info_p->c_type = CACHE_WRITE_ALLOCATION;
+ 		break;
+@@ -465,14 +520,14 @@ do_cacheid(void)
+ 		cpuid_cache_info_p->c_type = CACHE_UNKNOWN;
+ 	}
+ 
+-	cpuid_cache_info_p->c_linesz = 4 * (1 << (arm_cache_ccsidr_info.bits.LineSize + 2));
+-	cpuid_cache_info_p->c_assoc = (arm_cache_ccsidr_info.bits.Assoc + 1);
++	cpuid_cache_info_p->c_linesz = geo.linesz;
++	cpuid_cache_info_p->c_assoc = geo.assoc;
+ 
+ 	/* I cache size */
+-	cpuid_cache_info_p->c_isize = (arm_cache_ccsidr_info.bits.NumSets + 1) * cpuid_cache_info_p->c_linesz * cpuid_cache_info_p->c_assoc;
++	cpuid_cache_info_p->c_isize = geo.numsets * cpuid_cache_info_p->c_linesz * cpuid_cache_info_p->c_assoc;
+ 
+ 	/* D cache size */
+-	cpuid_cache_info_p->c_dsize = (arm_cache_ccsidr_info.bits.NumSets + 1) * cpuid_cache_info_p->c_linesz * cpuid_cache_info_p->c_assoc;
++	cpuid_cache_info_p->c_dsize = geo.numsets * cpuid_cache_info_p->c_linesz * cpuid_cache_info_p->c_assoc;
+ 
+ 
+ 	if ((arm_cache_clidr_info.bits.Ctype3 == 0x4) ||
+@@ -485,11 +540,11 @@ do_cacheid(void)
+ 			/* Select L2 data cache */
+ 			machine_write_csselr(CSSELR_L2, CSSELR_DATA_UNIFIED);
+ 		}
+-		arm_cache_ccsidr_info.value = machine_read_ccsidr();
++		geo = read_ccsidr_geometry("L2/L3");
+ 
+-		cpuid_cache_info_p->c_linesz = 4 * (1 << (arm_cache_ccsidr_info.bits.LineSize + 2));
+-		cpuid_cache_info_p->c_assoc = (arm_cache_ccsidr_info.bits.Assoc + 1);
+-		cpuid_cache_info_p->c_l2size = (arm_cache_ccsidr_info.bits.NumSets + 1) * cpuid_cache_info_p->c_linesz * cpuid_cache_info_p->c_assoc;
++		cpuid_cache_info_p->c_linesz = geo.linesz;
++		cpuid_cache_info_p->c_assoc = geo.assoc;
++		cpuid_cache_info_p->c_l2size = geo.numsets * cpuid_cache_info_p->c_linesz * cpuid_cache_info_p->c_assoc;
+ 		cpuid_cache_info_p->c_inner_cache_size = cpuid_cache_info_p->c_dsize;
+ 		cpuid_cache_info_p->c_bulksize_op = cpuid_cache_info_p->c_l2size;
+ 
+@@ -507,7 +562,7 @@ do_cacheid(void)
+ 		 * TODO: Are there any special considerations for our unusual
+ 		 * cache geometries (3MB)?
+ 		 */
+-		vm_cache_geometry_colors = ((arm_cache_ccsidr_info.bits.NumSets + 1) * cpuid_cache_info_p->c_linesz) / PAGE_SIZE;
++		vm_cache_geometry_colors = (geo.numsets * cpuid_cache_info_p->c_linesz) / PAGE_SIZE;
+ 		kprintf(" vm_cache_geometry_colors: %d\n", vm_cache_geometry_colors);
+ 	} else {
+ 		cpuid_cache_info_p->c_l2size = 0;
+@@ -518,11 +573,9 @@ do_cacheid(void)
+ 
+ 	if (cpuid_cache_info_p->c_unified == 0) {
+ 		machine_write_csselr(CSSELR_L1, CSSELR_INSTR);
+-		arm_cache_ccsidr_info.value = machine_read_ccsidr();
+-		uint32_t c_linesz = 4 * (1 << (arm_cache_ccsidr_info.bits.LineSize + 2));
+-		uint32_t c_assoc = (arm_cache_ccsidr_info.bits.Assoc + 1);
++		geo = read_ccsidr_geometry("L1I");
+ 		/* I cache size */
+-		cpuid_cache_info_p->c_isize = (arm_cache_ccsidr_info.bits.NumSets + 1) * c_linesz * c_assoc;
++		cpuid_cache_info_p->c_isize = geo.numsets * geo.linesz * geo.assoc;
+ 	}
+ 
+ 	if (cpuid_cache_info_p == cpuid_cache_info_boot_cpu) {
 diff --git a/osfmk/arm/machine_cpuid.c b/osfmk/arm/machine_cpuid.c
 --- a/osfmk/arm/machine_cpuid.c
 +++ b/osfmk/arm/machine_cpuid.c
@@ -423,7 +586,19 @@ diff --git a/osfmk/arm/model_dep.c b/osfmk/arm/model_dep.c
  #include <libkern/OSKextLibPrivate.h>
  #include <vm/vm_kern.h>
  #include <kern/kern_cdata.h>
-@@ -1368,6 +1371,13 @@ wait_while_mp_kdp_trap(bool check_SIGPdebug)
+@@ -948,7 +951,10 @@ SavePanicInfo(
+ 	 * and see your PC here, look down a few frames to see your
+ 	 * early-boot panic there.
+ 	 */
+-	while (!panic_info || panic_info->eph_panic_log_offset == 0) {
++	if (!panic_info) {              /* (UniXNU 484b8a6: no panic region here; do not hang) */
++		return;
++	}
++	while (panic_info->eph_panic_log_offset == 0) {
+ 		// rdar://87170225 (PanicHardening: audit panic code for naked spinloops)
+ 		// rdar://88094367 (Add test hooks for panic at different stages in XNU)
+ 		;
+@@ -1368,6 +1374,13 @@ wait_while_mp_kdp_trap(bool check_SIGPdebug)
  			found_SIGPdebug = true;
  			break;
  		}
@@ -1244,7 +1419,11 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  __attribute__((noreturn))
  void
  halt_all_cpus(boolean_t reboot)
-@@ -917,7 +921,11 @@ halt_all_cpus(boolean_t reboot)
+@@ -914,10 +918,15 @@ halt_all_cpus(boolean_t reboot)
+ 	if (reboot) {
+ 		printf("MACH Reboot\n");
+ 		PEHaltRestart(kPERestartCPU);
++		loader_return_why = 4;  /* (ios-hyper 2026-12-22) a restart asked for, not a run that ended with a log to be fetched */
  	} else {
  		printf("CPU halted\n");
  		PEHaltRestart(kPEHaltCPU);
@@ -1256,7 +1435,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  	while (1) {
  		;
  	}
-@@ -1140,6 +1148,61 @@ ml_read_chip_revision(unsigned int *rev __unused)
+@@ -1140,6 +1149,61 @@ ml_read_chip_revision(unsigned int *rev __unused)
  #endif
  }
  
@@ -1318,7 +1497,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  void
  ml_parse_cpu_topology(void)
  {
-@@ -1153,6 +1216,7 @@ ml_parse_cpu_topology(void)
+@@ -1153,6 +1217,7 @@ ml_parse_cpu_topology(void)
  	int64_t cluster_max_cpu_phys_id[MAX_CPU_CLUSTER_PHY_ID + 1];
  	const boolean_t cpus_boot_arg_present = PE_parse_boot_argn("cpus", &cpu_boot_arg, sizeof(cpu_boot_arg));
  	const boolean_t cpumask_boot_arg_present = PE_parse_boot_argn("cpumask", &cpumask_boot_arg, sizeof(cpumask_boot_arg));
@@ -1326,7 +1505,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  
  	// The cpus=N and cpumask=N boot args cannot be used simultaneously. Flag this
  	// so that we trigger a panic later in the boot process, once serial is enabled.
-@@ -1218,6 +1282,11 @@ ml_parse_cpu_topology(void)
+@@ -1218,6 +1283,11 @@ ml_parse_cpu_topology(void)
  
  		cpu->phys_id = (uint32_t)ml_readprop(child, "reg", ML_READPROP_MANDATORY);
  
@@ -1338,7 +1517,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  		cpu->l2_cache_size = (uint32_t)ml_readprop(child, "l2-cache-size", 0);
  		cpu->l2_cache_id = (uint32_t)ml_readprop(child, "l2-cache-id", 0);
  		cpu->l3_cache_size = (uint32_t)ml_readprop(child, "l3-cache-size", 0);
-@@ -1334,6 +1403,7 @@ ml_parse_cpu_topology(void)
+@@ -1334,6 +1404,7 @@ ml_parse_cpu_topology(void)
  	cluster_offsets[0] = 0;
  #endif
  	assert(topology_info.boot_cpu != NULL);
@@ -1346,7 +1525,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  	ml_read_chip_revision(&topology_info.chip_revision);
  	ml_cluster_power_override(&topology_info.cluster_power_down);
  
-@@ -1414,7 +1484,7 @@ ml_get_boot_cluster_type(void)
+@@ -1414,7 +1485,7 @@ ml_get_boot_cluster_type(void)
  int
  ml_get_cpu_number(uint32_t phys_id)
  {
@@ -1355,7 +1534,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  
  	for (unsigned i = 0; i < topology_info.num_cpus; i++) {
  		if (topology_info.cpus[i].phys_id == phys_id) {
-@@ -1705,6 +1775,12 @@ ml_processor_register(ml_processor_info_t *in_processor_info,
+@@ -1705,6 +1776,12 @@ ml_processor_register(ml_processor_info_t *in_processor_info,
  
  	processor_t processor = PERCPU_GET_WITH_BASE(other_percpu_base(this_cpu_datap->cpu_number), processor);
  	*processor_out = processor;
@@ -1368,7 +1547,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  	if (!is_boot_cpu) {
  		smr_cpu_init(*processor_out);
  	}
-@@ -2708,11 +2784,19 @@ _enable_virtual_timer(void)
+@@ -2708,11 +2785,19 @@ _enable_virtual_timer(void)
  	uint64_t cntvctl = CNTV_CTL_EL0_ENABLE; /* One wants to use 32 bits, but "mrs" prefers it this way */
  
  	__builtin_arm_wsr64(KERNEL_CNTV_CTL_EL0, cntvctl);
@@ -1388,7 +1567,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  }
  
  void
-@@ -3394,6 +3478,17 @@ ml_unsafe_kernel_text_init(void)
+@@ -3394,6 +3479,17 @@ ml_unsafe_kernel_text_init(void)
  	    size == sizeof(int)) {
  		_unsafe_kernel_text_initialized = true;
  		_unsafe_kernel_text = (0 == *(const int *)value);
@@ -1493,6 +1672,14 @@ diff --git a/osfmk/arm64/machine_routines_asm.s b/osfmk/arm64/machine_routines_a
  #endif /* HAS_PARAVIRTUALIZED_PAC */
  
  #endif /* defined(HAS_APPLE_PAC) */
+@@ -458,6 +495,7 @@ LEXT(mmu_kvtop_wpreflight)
+ 	mrs		x2, DAIF									// Load current DAIF
+ 	msr		DAIFSet, #(DAIFSC_STANDARD_DISABLE)		// Disable all asynchronous exceptions
+ 	at		s1e1w, x0									// Translation Stage 1 EL1
++	isb		sy											// PAR_EL1 holds the result only after a context synchronization, as in mmu_kvtop
+ 	mrs		x1, PAR_EL1									// Read result
+ 	msr		DAIF, x2									// Restore interrupt state
+ 	tbnz	x1, #0, L_mmu_kvtop_wpreflight_invalid		// Test Translation not valid
 diff --git a/osfmk/arm64/pac_asm.h b/osfmk/arm64/pac_asm.h
 --- a/osfmk/arm64/pac_asm.h
 +++ b/osfmk/arm64/pac_asm.h
@@ -2072,6 +2259,36 @@ diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
  	// Return to arm_init()
  	ret
  
+diff --git a/osfmk/arm64/status.c b/osfmk/arm64/status.c
+--- a/osfmk/arm64/status.c
++++ b/osfmk/arm64/status.c
+@@ -2063,6 +2063,8 @@ machine_thread_reset_pc(thread_t thread, mach_vm_address_t pc)
+ 	set_user_saved_state_pc(get_user_regs(thread), (register_t)pc);
+ }
+ 
++extern uint32_t arm64_user_ssbs64; /* osfmk/arm/commpage/commpage.c */
++
+ /*
+  * Routine: machine_thread_state_initialize
+  *
+@@ -2087,7 +2089,7 @@ machine_thread_state_initialize(thread_t thread)
+ 		} else {
+ 			context->ns.ns_32.fpcr = FPCR_DEFAULT_32;
+ 		}
+-		context->ss.ss_64.cpsr = PSR64_USER64_DEFAULT;
++		context->ss.ss_64.cpsr = PSR64_USER64_DEFAULT | arm64_user_ssbs64;
+ 	}
+ 
+ 	thread->machine.DebugData = NULL;
+@@ -2736,7 +2738,7 @@ thread_set_wq_state64(thread_t       thread,
+ 	 * like sp.
+ 	 */
+ 	thread_state64_to_saved_state(state, saved_state);
+-	set_user_saved_state_cpsr(saved_state, PSR64_USER64_DEFAULT);
++	set_user_saved_state_cpsr(saved_state, PSR64_USER64_DEFAULT | arm64_user_ssbs64);
+ 
+ 	if (curth != thread) {
+ 		thread_unlock(thread);
 diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
 --- a/osfmk/console/serial_console.c
 +++ b/osfmk/console/serial_console.c
@@ -2184,7 +2401,7 @@ diff --git a/osfmk/prng/prng_random.c b/osfmk/prng/prng_random.c
 diff --git a/pexpert/arm/pe_bootargs.c b/pexpert/arm/pe_bootargs.c
 --- a/pexpert/arm/pe_bootargs.c
 +++ b/pexpert/arm/pe_bootargs.c
-@@ -3,10 +3,116 @@
+@@ -3,10 +3,163 @@
   */
  #include <pexpert/pexpert.h>
  #include <pexpert/boot.h>
@@ -2202,20 +2419,41 @@ diff --git a/pexpert/arm/pe_bootargs.c b/pexpert/arm/pe_bootargs.c
 + * NOT here (the loader reads them itself, arch/arm64/boot/src run.c + payload.c): -v bootcpu cpus torch cam island
 + * buttons identity ufs ufs_write untethered. Before the device tree is up the line is given as it came (and the
 + * copy is made at the first call after: the TUNABLEs come after PE_init_platform(FALSE), which sets the tree up).
++ *
++ * (2026-12-23) SETS: "set=NAME" on the line adds that set's switches as well, before the board's defaults (so that a set
++ * may change one of them); a switch on the line still wins (set=main fb_comp=0). And what ONLY the kernel reads comes last,
++ * behind the word HAKIOS_BOOTARGS_QUIET: the sysctl kern.bootargs ends there. For user space reads the line into 1024
++ * bytes (launchd, Apple's daemons, our libraries), and a longer line is an error there, not a cut one: every switch
++ * would look absent at once.
 + */
++#define HAKIOS_BOOTARGS_QUIET "kernel_only=1"   /* (also in sysctl_sysctl_bootargs) */
 +#define HAKIOS_BOOTARGS_MAX 1536        /* (also in bsd/kern/kern_sysctl.c, sysctl_sysctl_bootargs) */
 +
 +__attribute__((used)) static const char hakios_bootargs_marker[] = "hakios: boot-arg defaults v1 (pe_bootargs.c)";
 +
 +static const struct {
 +	const char *board;
++	const char *set;        /* NULL: always; or only with "set=" this */
++	bool quiet;             /* only the kernel reads these: not shown to user space (the quiet ones last) */
 +	const char *args;
 +} hakios_bootargs_defaults[] = {
-+	{ "popsicle",
++	/* everything that is ready for a day's use of the phone (the package pandora-main) */
++	{ "pandora", "main", false,
++	  "haptic=5 dual_sim=1 powerlog=1 batthealth=1 hotspot=1 maps_widget=1 locd_pidpath=1" },
++	{ "popsicle", NULL, false,
 +	  "gpu=1 metal=1 metal_m2v=1 fb_double=1 fbscale=2 backlight=2 backlight_dma=1 vbat=1 wifi=0 park_small=0 "
 +	  "gpu8_speed=14 adsp=1 spk=1 adsp_mic_ios=1 haptic=5 sensors=0 touchscreen=1 battery=0 launchd_unsecure_cache=1 "
 +	  "var_flash=ufs cell=1 scmi_perf=2 bt=2 m2v_tele=0 m2v_block=16 m2v_pools=96 root_apfs=ufs_darwin frpc=1 ssc=3 "
 +	  "nw=1 nw_pk=1" },
++	/* (2026-12-21) pandora: popsicle's, without its CS40L26 haptics (board.dts lists no haptic: haptic=0) */
++	{ "pandora", NULL, false,
++	  "gpu=1 metal=1 metal_m2v=1 fb_double=1 fbscale=2 backlight=2 backlight_dma=1 vbat=1 wifi=0 park_small=0 "
++	  "gpu8_speed=14 adsp=1 spk=1 adsp_mic_ios=1 haptic=0 sensors=0 touchscreen=1 battery=0 launchd_unsecure_cache=1 "
++	  "var_flash=ufs cell=1 scmi_perf=2 bt=2 m2v_tele=0 m2v_block=16 m2v_pools=96 root_apfs=ufs_darwin frpc=1 ssc=3 "
++	  "nw=1 nw_pk=1" },
++	{ "pandora", "main", true,
++	  "haptic_brake=0 voice_rx=1 soccp=2 gauge=1 th_gclear=770 cx_idle=1 idle_scan=1 promotion=1 cpu_ease=1 gpu8_ease=1 "
++	  "spk_nap=1 cam8_lazy=1 fb_comp=1 shutdown_guard=1 ipa_v55_fix=1 necp_signid=1 batt_intel=1 user-ssbs=1" },
 +};
 +
 +static char hakios_bootargs[HAKIOS_BOOTARGS_MAX];
@@ -2235,10 +2473,25 @@ diff --git a/pexpert/arm/pe_bootargs.c b/pexpert/arm/pe_bootargs.c
 +	return false;
 +}
 +
++/* LINE has "set=SET" as a whole word */
++static bool
++hakios_bootargs_has_set(const char *line, const char *set)
++{
++	size_t n = strlen(set);
++
++	for (const char *c = line; *c != '\0'; c++) {
++		if ((c == line || c[-1] == ' ') && strncmp(c, "set=", 4) == 0) {
++			return strncmp(c + 4, set, n) == 0 && (c[4 + n] == ' ' || c[4 + n] == '\0');
++		}
++	}
++	return false;
++}
++
 +static void
 +hakios_bootargs_make(const char *given, const char *board, unsigned int boardlen)
 +{
 +	size_t used = strlcpy(hakios_bootargs, given, sizeof(hakios_bootargs));
++	bool quiet = false;
 +
 +	for (unsigned int i = 0; i < sizeof(hakios_bootargs_defaults) / sizeof(hakios_bootargs_defaults[0]); i++) {
 +		const char *p = hakios_bootargs_defaults[i].args;
@@ -2246,6 +2499,17 @@ diff --git a/pexpert/arm/pe_bootargs.c b/pexpert/arm/pe_bootargs.c
 +		if (strlen(hakios_bootargs_defaults[i].board) + 1 != boardlen ||
 +		    memcmp(hakios_bootargs_defaults[i].board, board, boardlen) != 0) {
 +			continue;
++		}
++		if (hakios_bootargs_defaults[i].set != NULL && !hakios_bootargs_has_set(given, hakios_bootargs_defaults[i].set)) {
++			continue;
++		}
++		if (hakios_bootargs_defaults[i].quiet && !quiet) {
++			if (used + 1 + sizeof(HAKIOS_BOOTARGS_QUIET) >= sizeof(hakios_bootargs)) {
++				break;
++			}
++			hakios_bootargs[used++] = ' ';
++			used += strlcpy(hakios_bootargs + used, HAKIOS_BOOTARGS_QUIET, sizeof(hakios_bootargs) - used);
++			quiet = true;
 +		}
 +		while (*p != '\0') {
 +			const char *word = p;

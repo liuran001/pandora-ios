@@ -1,0 +1,421 @@
+Corrections for gen8 (Adreno 8xx) that Mesa and other ports got after our pin (85fda3b), applied after mesa-85fda3b-popsicle.patch.
+Each is a bit of boot-arg tu_gen8=MASK (or TU_GEN8_FIXES=MASK in one process); without it the command stream is the old one:
+  1   TEX_LINE_OFFSET is in bits, not bytes: framebuffer fetch from GMEM.  Mesa 7ea5e51c (Rob Clark, 2026-09-02)
+  2   the bindless descriptor caches are invalidated by registers of their own; SP_UPDATE_CNTL has no such fields on gen8, so nothing
+      was.  Mesa c88b6ebd (tu6_emit_flushes) and akshaynexus/OneiOS 3a000d4, userland/metal/turnip-a8xx-bindless-invalidate.patch
+      (tu_init_hw, tu6_emit_descriptor_sets, r3d_common)
+  4   stages without a shader get a null base address.  Mesa 78fd465c (2026-11-09)
+  8   a linear BGRA target is read from GMEM without its swap.  UniXNU/UniXNU patches/mesa/turnip-gmem-mutable-swap.patch and
+      turnip-gmem-memory-side-swap.patch: what is left of the two together, for the view alone
+  16  a kernel submission ends where a command buffer does.  Droid-VM/UniXNU fb9fb47, as OneiOS 3a000d4 userland/metal/
+      turnip-submit-split.patch carries it (BSD-2-Clause-Patent)
+Without a switch: descriptor sets stay aligned to 64 bytes after vkResetDescriptorPool (Mesa cd38201d, in the form of OneiOS 3a000d4
+userland/metal/turnip-descriptor-set-align.patch; metal2vulkan resets no pool, OpenGL through zink may).
+Mesa's own code: MIT.
+
+diff --git a/src/freedreno/vulkan/tu_clear_blit.cc b/src/freedreno/vulkan/tu_clear_blit.cc
+index 1d33085..9b3a077 100644
+--- a/src/freedreno/vulkan/tu_clear_blit.cc
++++ b/src/freedreno/vulkan/tu_clear_blit.cc
+@@ -1098,11 +1098,19 @@ r3d_common(struct tu_cmd_buffer *cmd, struct tu_cs *cs, enum r3d_type type,
+          .gfx_shared_const = true,
+          .cs_bindless = CHIP == A6XX ? 0x1f : 0xff,
+          .gfx_bindless = CHIP == A6XX ? 0x1f : 0xff,));
++   /* as in tu6_emit_flushes (OneiOS turnip-a8xx-bindless-invalidate.patch) */
++   if (CHIP >= A8XX && (tu_gen8_fixes & TU_GEN8_BINDLESS_INVALIDATE)) {
++      tu_cs_emit_regs(cs, A6XX_SP_CS_BINDLESS_INVALIDATE(1));
++      tu_cs_emit_regs(cs, A6XX_SP_GFX_BINDLESS_INVALIDATE(1));
++   }
+ 
+-   with_crb (cs, 2 * 5 + 2 * 12) {
++   with_crb (cs, 2 * 5 + 2 * 12 + 2 * 3) {
+       tu6_emit_xs_config<CHIP>(crb, { .vs = vs, .fs = fs });
+       struct tu_pvtmem_config pvtmem = {};
+       tu6_emit_xs<CHIP>(crb, cs->device, MESA_SHADER_VERTEX, vs, &pvtmem, vs_iova);
++      tu6_emit_xs<CHIP>(crb, cs->device, MESA_SHADER_TESS_CTRL, NULL, &pvtmem, 0);
++      tu6_emit_xs<CHIP>(crb, cs->device, MESA_SHADER_TESS_EVAL, NULL, &pvtmem, 0);
++      tu6_emit_xs<CHIP>(crb, cs->device, MESA_SHADER_GEOMETRY, NULL, &pvtmem, 0);
+       tu6_emit_xs<CHIP>(crb, cs->device, MESA_SHADER_FRAGMENT, fs, &pvtmem, fs_iova);
+    }
+ 
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+index 37d9184..030e3d3 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -387,6 +387,11 @@ tu6_emit_flushes(struct tu_cmd_buffer *cmd_buffer,
+             .cs_bindless = CHIP == A6XX ? 0x1f : 0xff,
+             .gfx_bindless = CHIP == A6XX ? 0x1f : 0xff,
+       ));
++      /* gen8's SP_UPDATE_CNTL has no bindless fields: the write above invalidates nothing there (Mesa c88b6ebd) */
++      if (CHIP >= A8XX && (tu_gen8_fixes & TU_GEN8_BINDLESS_INVALIDATE)) {
++         tu_cs_emit_regs(cs, A6XX_SP_CS_BINDLESS_INVALIDATE(1));
++         tu_cs_emit_regs(cs, A6XX_SP_GFX_BINDLESS_INVALIDATE(1));
++      }
+    }
+    if (CHIP >= A7XX && flushes & TU_CMD_FLAG_BLIT_CACHE_CLEAN)
+       /* On A7XX, blit cache flushes are required to ensure blit writes are visible
+@@ -2452,6 +2457,11 @@ tu_init_hw(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
+          .gfx_shared_const = true,
+          .cs_bindless = CHIP == A6XX ? 0x1f : 0xff,
+          .gfx_bindless = CHIP == A6XX ? 0x1f : 0xff,));
++   /* as in tu6_emit_flushes (OneiOS turnip-a8xx-bindless-invalidate.patch) */
++   if (CHIP >= A8XX && (tu_gen8_fixes & TU_GEN8_BINDLESS_INVALIDATE)) {
++      tu_cs_emit_regs(cs, A6XX_SP_CS_BINDLESS_INVALIDATE(1));
++      tu_cs_emit_regs(cs, A6XX_SP_GFX_BINDLESS_INVALIDATE(1));
++   }
+ 
+    tu_cs_emit_wfi(cs);
+ 
+@@ -4746,10 +4756,20 @@ tu6_emit_descriptor_sets(struct tu_cmd_buffer *cmd,
+       }
+    }
+ 
+-   tu_cs_emit_regs(cs, SP_UPDATE_CNTL(CHIP,
+-      .cs_bindless = bind_point == VK_PIPELINE_BIND_POINT_COMPUTE ? CHIP == A6XX ? 0x1f : 0xff : 0,
+-      .gfx_bindless = bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS ? CHIP == A6XX ? 0x1f : 0xff : 0,
+-   ));
++   /* The gen8 registers in place of SP_UPDATE_CNTL, which has no bindless fields there, not beside it: one register either way, so
++    * the draw state keeps its size (OneiOS turnip-a8xx-bindless-invalidate.patch).
++    */
++   if (CHIP >= A8XX && (tu_gen8_fixes & TU_GEN8_BINDLESS_INVALIDATE)) {
++      if (bind_point == VK_PIPELINE_BIND_POINT_COMPUTE)
++         tu_cs_emit_regs(cs, A6XX_SP_CS_BINDLESS_INVALIDATE(1));
++      else
++         tu_cs_emit_regs(cs, A6XX_SP_GFX_BINDLESS_INVALIDATE(1));
++   } else {
++      tu_cs_emit_regs(cs, SP_UPDATE_CNTL(CHIP,
++         .cs_bindless = bind_point == VK_PIPELINE_BIND_POINT_COMPUTE ? CHIP == A6XX ? 0x1f : 0xff : 0,
++         .gfx_bindless = bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS ? CHIP == A6XX ? 0x1f : 0xff : 0,
++      ));
++   }
+ 
+    if (bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+       assert(cs->cur == cs->end); /* validate draw state size */
+diff --git a/src/freedreno/vulkan/tu_darwin_split.h b/src/freedreno/vulkan/tu_darwin_split.h
+new file mode 100644
+index 0000000..7d82061
+--- /dev/null
++++ b/src/freedreno/vulkan/tu_darwin_split.h
+@@ -0,0 +1,36 @@
++/*
++ * SPDX-License-Identifier: MIT
++ *
++ * Where the Darwin backend ends a kernel submission when a queue submission has more buffers than one takes (128). After
++ * Droid-VM/UniXNU fb9fb47 (turnip-darwin-submit-split-at-command-buffers.patch), as OneiOS carries it (turnip-submit-split.patch).
++ *
++ * The kernel begins each submission with CP_THREAD_CONTROL BOTH. A command buffer cut in two goes on there on BR and BV alike, until
++ * its next thread control: BV, with nothing set up for it, stops at the first cache event or blit, BR waits for it, and the GPU is
++ * hung (seen there on an Adreno 840, in 5 to 10 % of the compositor's starts). So it ends before a buffer that begins a command buffer.
++ */
++#ifndef TU_DARWIN_SPLIT_H
++#define TU_DARWIN_SPLIT_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++/* How many of the buffers from at on go into the next submission: 1 to most. inside: a command buffer continues after them. */
++static inline unsigned
++tu_darwin_split(const uint8_t *starts, unsigned at, unsigned total, unsigned most, bool whole, bool *inside)
++{
++   *inside = false;
++   if (total - at <= most)
++      return total - at;
++   if (starts[at + most])
++      return most;
++   if (whole) {
++      for (unsigned count = most - 1; count > 0; count--) {
++         if (starts[at + count])
++            return count;
++      }
++   }
++   *inside = true; /* one command buffer of more than most buffers: no better place */
++   return most;
++}
++
++#endif
+diff --git a/src/freedreno/vulkan/tu_descriptor_set.cc b/src/freedreno/vulkan/tu_descriptor_set.cc
+index 2ff6826..77c436b 100644
+--- a/src/freedreno/vulkan/tu_descriptor_set.cc
++++ b/src/freedreno/vulkan/tu_descriptor_set.cc
+@@ -655,12 +655,12 @@ tu_descriptor_set_create(struct tu_device *device,
+ 
+       if (!pool->host_memory_base) {
+          uint64_t pool_vma_offset =
+-            util_vma_heap_alloc(&pool->bo_heap, set->size, 1);
++            util_vma_heap_alloc(&pool->bo_heap, set->size, TU_DESCRIPTOR_SET_ALIGNMENT);
+          if (!pool_vma_offset)
+             return VK_ERROR_FRAGMENTED_POOL;
+ 
+          assert(pool_vma_offset >= TU_POOL_HEAP_OFFSET &&
+-                pool_vma_offset <= pool->size + TU_POOL_HEAP_OFFSET);
++                pool_vma_offset + set->size <= pool->size + TU_POOL_HEAP_OFFSET);
+          set->offset = pool_vma_offset - TU_POOL_HEAP_OFFSET;
+          current_offset = set->offset;
+       } else {
+@@ -801,8 +801,7 @@ tu_CreateDescriptorPool(VkDevice _device,
+       pool->host_memory_end = (uint8_t*)pool + size;
+    } else {
+       if (bo_size) {
+-         util_vma_heap_init(&pool->bo_heap, TU_POOL_HEAP_OFFSET,
+-                            bo_size + TU_POOL_HEAP_OFFSET);
++         util_vma_heap_init(&pool->bo_heap, TU_POOL_HEAP_OFFSET, bo_size);
+          pool->bo_heap.alloc_high = false;
+       }
+    }
+@@ -898,8 +897,8 @@ tu_ResetDescriptorPool(VkDevice _device,
+ 
+    if (!pool->host_memory_base && pool->size) {
+       util_vma_heap_finish(&pool->bo_heap);
+-      util_vma_heap_init(&pool->bo_heap, TU_POOL_HEAP_OFFSET,
+-                         pool->size + TU_POOL_HEAP_OFFSET);
++      util_vma_heap_init(&pool->bo_heap, TU_POOL_HEAP_OFFSET, pool->size);
++      pool->bo_heap.alloc_high = false;
+    }
+ 
+    pool->entry_count = 0;
+diff --git a/src/freedreno/vulkan/tu_descriptor_set.h b/src/freedreno/vulkan/tu_descriptor_set.h
+index 6a6a1ff..fc3383a 100644
+--- a/src/freedreno/vulkan/tu_descriptor_set.h
++++ b/src/freedreno/vulkan/tu_descriptor_set.h
+@@ -7,6 +7,7 @@
+ #define TU_DESCRIPTOR_SET_H
+ 
+ #include "tu_common.h"
++#include "tu_util.h"
+ 
+ #include "util/vma.h"
+ #include "vk_descriptor_set_layout.h"
+@@ -28,11 +29,16 @@
+  */
+ #define MAX_SET_SIZE ((1 << 28) * 4)
+ 
++/* The bindless base address of a descriptor set must be 64-byte aligned (Mesa cd38201d; this form: OneiOS
++ * turnip-descriptor-set-align.patch).
++ */
++#define TU_DESCRIPTOR_SET_ALIGNMENT 64
++
+ /* The vma heap reserves 0 to mean NULL; we have to offset by some amount to
+- * ensure we can allocate the entire BO without hitting zero. The actual
+- * amount doesn't matter.
++ * ensure we can allocate the entire BO without hitting zero. A multiple of the
++ * alignment, so that aligned heap offsets are aligned BO offsets.
+  */
+-#define TU_POOL_HEAP_OFFSET 32
++#define TU_POOL_HEAP_OFFSET TU_DESCRIPTOR_SET_ALIGNMENT
+ 
+ struct tu_descriptor_set_binding_layout
+ {
+@@ -426,6 +432,11 @@ static inline void
+ tu_desc_set_tex_line_offset(uint32_t *desc, uint32_t tex_line_offset)
+ {
+    if (CHIP >= A8XX) {
++      /* TEX_LINE_OFFSET is in bits (Mesa 7ea5e51c; fd6_view.cc writes pitch * 8). In bytes, a framebuffer fetch from GMEM and
++       * a resolve out of GMEM read lines an eighth of the way apart.
++       */
++      if (tu_gen8_fixes & TU_GEN8_TEX_LINE_OFFSET)
++         tex_line_offset *= 8;
+       desc[6] = pkt_field_set(A8XX_TEX_MEMOBJ_6_TEX_LINE_OFFSET, desc[6], tex_line_offset);
+    } else {
+       desc[2] = pkt_field_set(A6XX_TEX_MEMOBJ_2_PITCH, desc[2], tex_line_offset);
+diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
+index e50d150..6a303e0 100644
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -1686,6 +1686,8 @@ tu_physical_device_init(struct tu_physical_device *device,
+    const struct fd_dev_info info = fd_dev_info(&device->dev_id);
+    assert(info.chip);
+ 
++   tu_gen8_fixes_init();
++
+    /* Print a suffix if raytracing is disabled by the SW fuse, in an attempt
+     * to avoid confusion when apps don't work.
+     */
+diff --git a/src/freedreno/vulkan/tu_image.cc b/src/freedreno/vulkan/tu_image.cc
+index 8b0aef1..9755965 100644
+--- a/src/freedreno/vulkan/tu_image.cc
++++ b/src/freedreno/vulkan/tu_image.cc
+@@ -281,6 +281,15 @@ tu_image_view_init(struct tu_device *device,
+ 
+    TU_CALLX(device, fdl6_view_init)(&iview->view, layouts, &args, device->use_z24uint_s8uint);
+ 
++   /* A render target applies a swap in GMEM only with MUTABLEEN, which fdl6_view_init sets for TILE6_3 alone (see
++    * store_cp_blit). A linear image of a mutable format was "mutable" here all the same, so what reads it from GMEM
++    * (framebuffer fetch, resolves) took its swap and exchanged red and blue. UniXNU turnip-gmem-mutable-swap.patch and
++    * turnip-gmem-memory-side-swap.patch, which measured it on an Adreno 7xx; the memory side keeps the image's swap.
++    */
++   if ((tu_gen8_fixes & TU_GEN8_LINEAR_GMEM_SWAP) &&
++       fdl_tile_mode(layouts[0], range->baseMipLevel) == TILE6_LINEAR)
++      iview->view.is_mutable = false;
++
+    if (image->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
+       struct fdl_layout *layout = &image->layout[0];
+       iview->depth_base_addr = image->iova +
+diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
+index b98404e..44f1a36 100644
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -27,6 +27,7 @@
+ #include "tu_cmd_buffer.h"
+ #include "tu_cs.h"
+ #include "tu_darwin_any.h"
++#include "tu_darwin_split.h"
+ #include "tu_device.h"
+ #include "tu_dynamic_rendering.h"
+ #include "tu_knl.h"
+@@ -685,6 +686,7 @@ darwin_bo_finish(struct tu_device *dev, struct tu_bo *bo)
+ 
+ struct tu_darwin_queue_submit {
+    struct util_dynarray commands; /* NativeAdrenoAbiSubmitBuffer */
++   struct util_dynarray starts;   /* uint8_t for each of them: a command buffer begins with it (tu_darwin_split.h) */
+ };
+ 
+ static void *
+@@ -699,14 +701,28 @@ darwin_submit_finish(struct tu_device *device, void *_submit)
+ {
+    struct tu_darwin_queue_submit *submit = (struct tu_darwin_queue_submit *)_submit;
+    util_dynarray_fini(&submit->commands);
++   util_dynarray_fini(&submit->starts);
+    vk_free(&device->vk.alloc, submit);
+ }
+ 
++/* The stream's first packet is a CP_THREAD_CONTROL, as every command buffer's is since a7xx (tu_init_hw). */
++static bool
++darwin_entry_sets_thread(const struct tu_cs_entry *entry)
++{
++   if (!entry->bo->map || entry->size < 2 * sizeof(uint32_t))
++      return false;
++   const uint32_t *words = (const uint32_t *)((const char *)entry->bo->map + entry->offset);
++   return words[0] == pm4_pkt7_hdr(CP_THREAD_CONTROL, 1);
++}
++
+ static void
+ darwin_submit_add_entries(struct tu_device *device, void *_submit,
+                           struct tu_cs_entry *entries, unsigned num_entries)
+ {
+    struct tu_darwin_queue_submit *submit = (struct tu_darwin_queue_submit *)_submit;
++   uint8_t *starts = (uint8_t *)util_dynarray_grow(&submit->starts, uint8_t, num_entries);
++   for (unsigned i = 0; i < num_entries; i++)
++      starts[i] = i == 0 && darwin_entry_sets_thread(&entries[0]);
+    NativeAdrenoAbiSubmitBuffer *cmds = (NativeAdrenoAbiSubmitBuffer *)
+       util_dynarray_grow(&submit->commands, NativeAdrenoAbiSubmitBuffer, num_entries);
+    for (unsigned i = 0; i < num_entries; i++) {
+@@ -1078,8 +1094,19 @@ darwin_queue_submit(struct tu_queue *queue, void *_submit,
+    if (total) {
+       const NativeAdrenoAbiSubmitBuffer *all =
+          util_dynarray_element(&submit->commands, NativeAdrenoAbiSubmitBuffer, 0);
+-      for (unsigned at = 0; at < total; at += NativeAdrenoAbiMaxBuffers) {
+-         unsigned count = MIN2(total - at, (unsigned)NativeAdrenoAbiMaxBuffers);
++      const uint8_t *starts = util_dynarray_element(&submit->starts, uint8_t, 0);
++      const bool whole = tu_gen8_fixes & TU_GEN8_WHOLE_SUBMITS;
++      for (unsigned at = 0, count; at < total; at += count) {
++         bool inside;
++         count = tu_darwin_split(starts, at, total, NativeAdrenoAbiMaxBuffers, whole, &inside);
++         if (inside) {
++            static bool warned;
++            if (!warned) {
++               warned = true;
++               mesa_logw("darwin: a kernel submission of %u of %u buffers ends inside a command buffer%s",
++                         count, total, whole ? "" : " (tu_gen8=16 would end it before)");
++            }
++         }
+          uint32_t chunk_fence = 0;
+          VkResult result = darwin_submit_chunk(queue, all + at, count, &chunk_fence);
+          if (result != VK_SUCCESS)
+diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.cc
+index d99d55c..0f4f090 100644
+--- a/src/freedreno/vulkan/tu_shader.cc
++++ b/src/freedreno/vulkan/tu_shader.cc
+@@ -1881,7 +1881,31 @@ tu6_emit_xs(struct tu_crb &crb,
+             uint64_t binary_iova)
+ {
+    if (!xs) {
+-      /* shader stage disabled */
++      /* shader stage disabled. gen8 may still fetch from its last base address, another process's in the end (Mesa 78fd465c). */
++      if (CHIP >= A8XX && (tu_gen8_fixes & TU_GEN8_UNUSED_XS_BASE)) {
++         switch (stage) {
++         case MESA_SHADER_VERTEX:
++            crb.add(A6XX_SP_VS_BASE());
++            break;
++         case MESA_SHADER_TESS_CTRL:
++            crb.add(A6XX_SP_HS_BASE());
++            break;
++         case MESA_SHADER_TESS_EVAL:
++            crb.add(A6XX_SP_DS_BASE());
++            break;
++         case MESA_SHADER_GEOMETRY:
++            crb.add(A6XX_SP_GS_BASE());
++            break;
++         case MESA_SHADER_FRAGMENT:
++            crb.add(A6XX_SP_PS_BASE());
++            break;
++         case MESA_SHADER_COMPUTE:
++            crb.add(A6XX_SP_CS_BASE());
++            break;
++         default:
++            break;
++         }
++      }
+       return;
+    }
+ 
+diff --git a/src/freedreno/vulkan/tu_util.cc b/src/freedreno/vulkan/tu_util.cc
+index 598c3dc..d8879f5 100644
+--- a/src/freedreno/vulkan/tu_util.cc
++++ b/src/freedreno/vulkan/tu_util.cc
+@@ -18,6 +18,31 @@
+ #include "tu_device.h"
+ #include "tu_pass.h"
+ 
++#ifdef __APPLE__
++#include <sys/sysctl.h>
++#endif
++
++uint32_t tu_gen8_fixes = 0;
++
++void
++tu_gen8_fixes_init(void)
++{
++   const char *value = getenv("TU_GEN8_FIXES");
++#ifdef __APPLE__
++   char args[1024] = " ";
++   size_t size = sizeof(args) - 2;
++   if (!value && sysctlbyname("kern.bootargs", args + 1, &size, NULL, 0) == 0) {
++      args[sizeof(args) - 1] = 0;
++      value = strstr(args, " tu_gen8=");
++      if (value)
++         value += strlen(" tu_gen8=");
++   }
++#endif
++   tu_gen8_fixes = value ? strtoul(value, NULL, 0) : 0;
++   if (tu_gen8_fixes)
++      mesa_logi("gen8 fixes 0x%x (tu_gen8)", tu_gen8_fixes);
++}
++
+ static const struct debug_control tu_debug_options[] = {
+    { "startup", TU_DEBUG_STARTUP },
+    { "nir", TU_DEBUG_NIR },
+diff --git a/src/freedreno/vulkan/tu_util.h b/src/freedreno/vulkan/tu_util.h
+index f73c1f9..7a47ab1 100644
+--- a/src/freedreno/vulkan/tu_util.h
++++ b/src/freedreno/vulkan/tu_util.h
+@@ -483,4 +483,20 @@ tu_dbg_log_gmem_load_store_skips(struct tu_device *device);
+ #define offsetof_arr(s, field, idx)                                          \
+    (offsetof(s, field) + sizeof_field(s, field[0]) * (idx))
+ 
++/* (hakios, copy-gfx) Corrections for gen8 (Adreno 8xx) that Mesa or other ports got after our pin, each its own bit so that the phone can tell them
++ * apart: boot-arg tu_gen8=MASK for every process, TU_GEN8_FIXES=MASK for one. 0, or neither given: the command stream of before.
++ */
++enum tu_gen8_fix {
++   TU_GEN8_TEX_LINE_OFFSET = 1 << 0,     /* the pitch of a texture read from GMEM is in bits */
++   TU_GEN8_BINDLESS_INVALIDATE = 1 << 1, /* the bindless descriptor caches have their own registers */
++   TU_GEN8_UNUSED_XS_BASE = 1 << 2,      /* a stage without a shader gets a null base address */
++   TU_GEN8_LINEAR_GMEM_SWAP = 1 << 3,    /* a linear BGRA target is read from GMEM without its swap */
++   TU_GEN8_WHOLE_SUBMITS = 1 << 4,       /* a kernel submission ends where a command buffer does */
++};
++
++extern uint32_t tu_gen8_fixes;
++
++void
++tu_gen8_fixes_init(void);
++
+ #endif /* TU_UTIL_H */

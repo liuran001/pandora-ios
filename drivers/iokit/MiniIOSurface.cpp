@@ -188,6 +188,8 @@ static thread_call_t    gSurfaceClearing;
 static uint32_t         gSurfacesGivenAgain;    /* for MiniIOSurfaceCost() */
 /* boot-arg surf_clear=0: kept memory is given out as it is (to see what the clearing costs; a surface is then not all zeroes) */
 static TUNABLE(uint32_t, gSurfaceClear, "surf_clear", 1);
+/* Boot-arg hdr (board/backlight.c): from 2 on the window server's frames may be half floats (surfaceCreate()). */
+static TUNABLE(uint32_t, gHalfFrames, "hdr", 0);
 
 /*
  * Zeroes the processor wrote are in its cache, dirty, until they are written back: the GPU then draws into the memory
@@ -505,7 +507,7 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 	MiniIOSurface * s;
 	struct minisurf_result * info;
 	uint32_t width, height, format, bpe, ew, eh, bpr, alloc, offset, planeCount = 0;
-	uint32_t hsub, vsub;
+	uint32_t hsub, vsub, pixelBytes = 4;    /* (of a surface asked for in Apple's compressed planes) */
 	bool wide, onePlane = false, lossless = false;
 	OSArray * planeInfo;
 	OSNumber * wrapped;
@@ -559,6 +561,27 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 		onePlane = true;
 		lossless = true;
 	}
+	/*
+	 * ... and the 64-bit one with alpha, a CAMetalLayer of BGRA10_XR (552, 553): the plain 'w40a' of the same pixels, which
+	 * Metal on this port draws into and reads as it is. Left in Apple's compressed planes its drawables would be refused, as
+	 * '&w3r' were. (Programs may have such layers since their Metal device says it knows the extended-range formats.)
+	 */
+	if (format == '&w4a') {
+		format = 'w40a';
+		onePlane = true;
+		lossless = true;
+		pixelBytes = 8;
+	}
+	/*
+	 * (2026-12-22, boot-arg hdr=2) ... and half floats, kCVPixelFormatType_Lossless_64RGBAHalf: the window server's own frames once
+	 * it draws the screen in them (components/compat/deep_frame.c). The plain 'RGhA' of the same pixels, which the display reads.
+	 */
+	if (format == '&RhA' && gHalfFrames >= 2) {
+		format = 'RGhA';
+		onePlane = true;
+		lossless = true;
+		pixelBytes = 8;
+	}
 	ew = dictNumber(props, "IOSurfaceElementWidth", 1);
 	eh = dictNumber(props, "IOSurfaceElementHeight", 1);
 	bpe = dictNumber(props, "IOSurfaceBytesPerElement", 0);
@@ -566,7 +589,7 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 	if (lossless) {
 		/* (the element geometry asked for is the compressed one's: plain pixels here) */
 		ew = eh = 1;
-		bpe = 4;
+		bpe = pixelBytes;
 	}
 	if (width > MINISURF_MAX_DIMENSION || height > MINISURF_MAX_DIMENSION || ew == 0 || eh == 0 || ew > 255 || eh > 255) {
 		return NULL;
@@ -671,7 +694,7 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 		bpe = planeCount ? s->planes[0].bytesPerElement : defaultBytesPerElement(format);
 	}
 	bpr = dictNumber(props, "IOSurfaceBytesPerRow", 0);
-	if (lossless && bpr < (uint64_t) width * 4) {
+	if (lossless && bpr < (uint64_t) width * pixelBytes) {
 		bpr = 0;
 	}
 	if (bpr == 0) {

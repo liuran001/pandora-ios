@@ -64,7 +64,14 @@ hakios_ipa_poll(void (*receive)(uint8_t mux, const uint8_t *packet, size_t lengt
 }
 
 void hakios_ipa_status(char *to, size_t size) { snprintf(to, size, "(the test's)"); }
+void hakios_ipa_rings(char *to, size_t size) { snprintf(to, size, "(the test's)"); }
 bool hakios_ipa_data_ready(void) { return data_ready; }
+static unsigned bitmaps_written;                /* the IPA's filter bitmap, once per modem */
+void hakios_ipa55_fix_bitmap(void) { bitmaps_written++; }
+void hakios_ipa55_dump_tables(const char *when __unused) { }
+void hakios_cell_nas_summary(char *to, size_t size) { snprintf(to, size, "(the test's)"); }
+void hakios_mpss_ims_packet(const uint8_t *packet __unused, size_t length __unused) { }
+void hakios_mpss_ims_after_poll(void) { }
 
 /* ---- the interface: the frames handed to the stack, the link's changes ---------------------------------- */
 

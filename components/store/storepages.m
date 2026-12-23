@@ -30,9 +30,10 @@
 #include <unistd.h>
 
 #define INSTALLER_SOCKET "/var/run/com.ioshyper.installerd.sock"
-/* (all100) the storefront we browse: the owner's Apple account is Swiss, so the catalog, charts, search, lookups and the
- * In-App-Purchases web pages all use CH -- what you browse is then what your account can actually download. */
-static NSString *const kStoreCountry = @"ch";
+/* (all100) the storefront we browse: the build's STORE_COUNTRY, so the catalog, charts, search, lookups and the
+ * In-App-Purchases web pages are your account's -- what you browse is then what it can actually download. */
+#include "store_country.h"
+#define kStoreCountry hakios_store_country()
 static NSString *const kSourcesKey = @"HakiosStoreSources";
 static NSString *const kJobChanged = @"HakiosStoreJobChanged";
 static NSString *const kCatalogChanged = @"HakiosStoreCatalogChanged";

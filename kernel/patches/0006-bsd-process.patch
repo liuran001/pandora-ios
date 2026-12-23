@@ -192,7 +192,170 @@ diff --git a/bsd/kern/kern_credential.c b/bsd/kern/kern_credential.c
 diff --git a/bsd/kern/kern_event.c b/bsd/kern/kern_event.c
 --- a/bsd/kern/kern_event.c
 +++ b/bsd/kern/kern_event.c
-@@ -8922,12 +8922,17 @@ kev_post_msg_internal(struct kev_msg *event_msg, int wait)
+@@ -1998,6 +1998,16 @@ SECURITY_READ_ONLY_EARLY(static struct filterops) user_filtops = {
+ #pragma mark workloop_filtops
+ 
+ #define EPREEMPTDISABLED (-1)
++#define EKNOTE_HINT_DONE (-2)      /* NOTE_WL_DISCOVER_HINT went through: no knote stays */
++
++/*
++ * hakios: NOTE_WL_DISCOVER_HINT, which iOS 27's libdispatch sends and xnu-12377 does not know (bsd/sys/event_private.h).
++ * wl_hint=1: a hint tells the owner and leaves no knote; without it the bit is ignored, as before.
++ * After oosexgang/hakios-xnu-kernel af2c289, kernel/patches/0006-bsd-process.patch.
++ */
++static TUNABLE(uint32_t, wl_hint, "wl_hint", 0);
++static uint32_t wl_hint_seen;   /* how many came, whatever wl_hint says; the first says so in the log */
++#define WL_HINT(fflags) (wl_hint != 0 && ((fflags) & NOTE_WL_DISCOVER_HINT) != 0)
+ 
+ static inline void
+ filt_wllock(struct kqworkloop *kqwl)
+@@ -2072,6 +2082,17 @@ filt_wlupdate(struct kqworkloop *kqwl, struct knote *kn,
+ 	uint64_t udata = 0;
+ 	struct turnstile *ts = TURNSTILE_NULL;
+ 
++	if (__improbable(kev->fflags & NOTE_WL_DISCOVER_HINT)) {
++		if (os_atomic_inc_orig(&wl_hint_seen, relaxed) == 0) {
++			printf("wl_hint: first hint, from %s (%s)\n", proc_best_name(current_proc()),
++			    wl_hint ? "handled" : "ignored, wl_hint=0");
++		}
++		if (op == FILT_WLTOUCH && wl_hint) {
++			/* on a knote that is there already a hint changes nothing */
++			return EKNOTE_HINT_DONE;
++		}
++	}
++
+ 	filt_wllock(kqwl);
+ 
+ again:
+@@ -2152,6 +2173,18 @@ again:
+ 		new_owner = THREAD_NULL;
+ 	}
+ 
++	/*
++	 * hakios: a hint names an owner only for a workloop that has none and no servicer bound to it: it must
++	 * not take the workloop from the thread that holds it, which would then end its ownership in vain and
++	 * leave a stranger as the owner, and no servicer would ever be asked for the workloop's work.
++	 */
++	if (WL_HINT(kev->fflags) &&
++	    (cur_owner != THREAD_NULL || kqr_thread(kqr) != THREAD_NULL || new_owner == THREAD_NULL)) {
++		/* nothing changes hands: phase 3 must not drop cur_owner's reference (the found one goes as extra) */
++		new_owner = cur_owner;
++		goto out;
++	}
++
+ 	if (error == 0) {
+ 		if ((kev->fflags & NOTE_WL_THREAD_REQUEST) && (kev->flags & EV_DELETE)) {
+ 			action = KQWL_UTQ_SET_QOS_INDEX;
+@@ -2199,6 +2232,20 @@ again:
+ 	if (new_owner == kqr_thread(kqr)) {
+ 		new_owner = THREAD_NULL;
+ 	}
++	/* hakios: a thread request that discovers no owner forgets one that was only hinted (never set without the boot-arg) */
++	if ((kev->fflags & (NOTE_WL_THREAD_REQUEST | NOTE_WL_DISCOVER_OWNER)) == NOTE_WL_THREAD_REQUEST &&
++	    kqwl->kqwl_owner_hint) {
++		new_owner = THREAD_NULL;
++	}
++
++	if (cur_owner == new_owner) {
++		/* a discovery that is not a hint confirms the owner */
++		if ((kev->fflags & NOTE_WL_DISCOVER_OWNER) && !WL_HINT(kev->fflags)) {
++			kqwl->kqwl_owner_hint = false;
++		}
++	} else {
++		kqwl->kqwl_owner_hint = new_owner != THREAD_NULL && WL_HINT(kev->fflags);
++	}
+ 
+ 	if (cur_owner != new_owner) {
+ 		kqwl->kqwl_owner = new_owner;
+@@ -2317,6 +2364,9 @@ out:
+ 	if (extra_thread_ref) {
+ 		thread_deallocate_safe(extra_thread_ref);
+ 	}
++	if (error == 0 && WL_HINT(kev->fflags)) {
++		return EKNOTE_HINT_DONE;
++	}
+ 	return error;
+ }
+ 
+@@ -2429,7 +2479,7 @@ filt_wlattach(struct knote *kn, struct kevent_qos_s *kev)
+ 	uint32_t command = (kn->kn_sfflags & NOTE_WL_COMMANDS_MASK);
+ 	switch (command) {
+ 	case NOTE_WL_THREAD_REQUEST:
+-		if (kn->kn_id != kqwl->kqwl_dynamicid) {
++		if (kn->kn_id != kqwl->kqwl_dynamicid || WL_HINT(kn->kn_sfflags)) {
+ 			error = EINVAL;
+ 			goto out;
+ 		}
+@@ -2461,6 +2511,12 @@ filt_wlattach(struct knote *kn, struct kevent_qos_s *kev)
+ 			error = EINVAL;
+ 			goto out;
+ 		}
++		/* a hint is a discovery, and a waiter cannot be one */
++		if (WL_HINT(kn->kn_sfflags) &&
++		    (command != NOTE_WL_SYNC_WAKE || !(kn->kn_sfflags & NOTE_WL_DISCOVER_OWNER))) {
++			error = EINVAL;
++			goto out;
++		}
+ 		break;
+ 
+ 	case NOTE_WL_SYNC_IPC:
+@@ -2468,7 +2524,7 @@ filt_wlattach(struct knote *kn, struct kevent_qos_s *kev)
+ 			error = EINVAL;
+ 			goto out;
+ 		}
+-		if (kn->kn_sfflags & (NOTE_WL_UPDATE_QOS | NOTE_WL_DISCOVER_OWNER)) {
++		if ((kn->kn_sfflags & (NOTE_WL_UPDATE_QOS | NOTE_WL_DISCOVER_OWNER)) || WL_HINT(kn->kn_sfflags)) {
+ 			error = EINVAL;
+ 			goto out;
+ 		}
+@@ -2488,6 +2544,11 @@ filt_wlattach(struct knote *kn, struct kevent_qos_s *kev)
+ 		error = 0;
+ 		result = FILTER_THREADREQ_NODEFEER;
+ 	}
++	if (error == EKNOTE_HINT_DONE) {
++		/* the owner is known: the knote goes, with no error for userland */
++		knote_set_error(kn, 0);
++		return result;
++	}
+ out:
+ 	if (error) {
+ 		/* If userland wants ESTALE to be hidden, fail the attach anyway */
+@@ -2653,7 +2714,7 @@ filt_wlvalidate_kev_flags(struct knote *kn, struct kevent_qos_s *kev,
+ 	uint32_t new_commands = kev->fflags & NOTE_WL_COMMANDS_MASK;
+ 	uint32_t sav_commands = kn->kn_sfflags & NOTE_WL_COMMANDS_MASK;
+ 
+-	if ((kev->fflags & NOTE_WL_DISCOVER_OWNER) && (kev->flags & EV_DELETE)) {
++	if (((kev->fflags & NOTE_WL_DISCOVER_OWNER) || WL_HINT(kev->fflags)) && (kev->flags & EV_DELETE)) {
+ 		return EINVAL;
+ 	}
+ 	if (kev->fflags & NOTE_WL_UPDATE_QOS) {
+@@ -2730,6 +2791,9 @@ filt_wltouch(struct knote *kn, struct kevent_qos_s *kev)
+ 		error = 0;
+ 		result = FILTER_THREADREQ_NODEFEER;
+ 	}
++	if (error == EKNOTE_HINT_DONE) {
++		return result;
++	}
+ 
+ out:
+ 	if (error) {
+@@ -3401,6 +3465,7 @@ kqworkloop_dealloc(struct kqworkloop *kqwl, bool hash_remove)
+ 		}
+ 		thread_deallocate(cur_owner);
+ 		kqwl->kqwl_owner = THREAD_NULL;
++		kqwl->kqwl_owner_hint = false;
+ 	}
+ 
+ 	if (kqwl->kqwl_state & KQ_HAS_TURNSTILE) {
+@@ -5645,6 +5710,7 @@ kqueue_threadreq_bind(struct proc *p, workq_threadreq_t kqr, thread_t thread,
+ 			 * owners and everything would basically go downhill from here.
+ 			 */
+ 			kqu.kqwl->kqwl_owner = THREAD_NULL;
++			kqu.kqwl->kqwl_owner_hint = false;
+ 			if (kqworkloop_override(kqu.kqwl)) {
+ 				thread_drop_kevent_override(thread);
+ 			}
+@@ -8922,12 +8988,17 @@ kev_post_msg_internal(struct kev_msg *event_msg, int wait)
  		total_size += event_msg->dv[i].data_length;
  	}
  
@@ -750,7 +913,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	return error;
  }
  
-@@ -6724,16 +7036,213 @@ bad:
+@@ -6724,16 +7036,223 @@ bad:
   * Note:	The argument and environment vectors are user space pointers
   *		to arrays of user space pointers.
   */
@@ -893,6 +1056,11 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 + * (EPERM). Darwin 26's power log spun one core at 100 % from boot to the end of every run, saying nothing, with the cores at
 + * 102-105 C; launchd starts it on demand for a Mach service, from a definition outside the image's job list (g2k48), so it
 + * is refused here. exec_deny= (empty): nothing refused.
++ *
++ * What it did there: its agent for the power sensors asks the SMC for key after key until the SMC says there are no
++ * more, and with no SMC the answer is another error, for ever. Boot-arg powerlog=1 (2026-12-22): PerfPowerServices is
++ * started all the same, for an iOS 27 image whose libhakios-battery takes that agent out (Settings > Battery shows what
++ * it has recorded; components/power/battery_page.m). Not for an image without that library.
 + */
 +static TUNABLE_STR(exec_deny_names, 128, "exec_deny", "PerfPowerServices");
 +
@@ -933,7 +1101,12 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +		}
 +		if ((size_t)(p - word) == namelen && strncmp(word, name, namelen) == 0) {
 +			static uint32_t said;
++			uint32_t powerlog = 0;
 +
++			if (namelen == sizeof("PerfPowerServices") - 1 && strncmp(name, "PerfPowerServices", namelen) == 0 &&
++			    PE_parse_boot_argn("powerlog", &powerlog, sizeof(powerlog)) && powerlog != 0) {
++				return false;
++			}
 +			if (said++ < 8) {
 +				printf("exec: %.*s refused (boot-arg exec_deny)\n", (int)namelen, name);
 +			}
@@ -964,7 +1137,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	/*
  	 * Adjust space reserved for the path name by however much padding it
  	 * needs. Doing this here since we didn't know if this would be a 32-
-@@ -6897,6 +7406,114 @@ exec_extract_strings(struct image_params *imgp)
+@@ -6897,6 +7416,114 @@ exec_extract_strings(struct image_params *imgp)
  		imgp->ip_envc++;
  	}
  
@@ -1079,7 +1252,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	/* Save space for envv[] NULL terminator */
  	if (imgp->ip_argspace < new_ptr_size) {
  		error = E2BIG;
-@@ -7789,11 +8406,33 @@ handle_mac_transition:
+@@ -7789,11 +8416,33 @@ handle_mac_transition:
  	 * Also, ensure we always see a modified identity version (rdar://129775819).
  	 */
  	int previous_pid_version = proc_get_ro(p)->p_idversion;
@@ -1118,7 +1291,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	task_set_uniqueid(proc_task(p));
  
  	/*
-@@ -8767,6 +9406,11 @@ process_signature(proc_t p, struct image_params *imgp)
+@@ -8767,6 +9416,11 @@ process_signature(proc_t p, struct image_params *imgp)
  	}
  
  done:
@@ -1173,6 +1346,81 @@ diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
  #if DEVELOPMENT || DEBUG
  	/*
  	 * Debug boot-arg: panic here if matching process is exiting with non-zero code.
+@@ -1658,6 +1684,21 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate,
+ 	}
+ #endif
+ 
++	/* From UniXNU (484b8a6): launchd ending while the system goes down is not a panic */
++	extern int get_system_inshutdown(void);
++	if (get_system_inshutdown() && p == initproc) {
++		printf("shutdown: preventing pid 1 teardown during system shutdown (rv=0x%x)\n", rv);
++		os_reason_free(exit_reason);
++		if (current_proc() == p) {
++			thread_terminate(self);
++			if (thread_can_terminate) {
++				thread_exception_return();
++				/* NOTREACHED */
++			}
++		}
++		return 0;
++	}
++
+ 	/*
+ 	 * If a thread in this task has already
+ 	 * called exit(), then halt any others
+diff --git a/bsd/kern/kern_ktrace.c b/bsd/kern/kern_ktrace.c
+--- a/bsd/kern/kern_ktrace.c
++++ b/bsd/kern/kern_ktrace.c
+@@ -69,6 +69,20 @@ char *proc_name_address(void *p);
+ #include <kperf/kperf.h>
+ 
+ #include <kern/host.h>
++#include <pexpert/pexpert.h>
++
++/* From UniXNU (484b8a6: native-ktrace-bg-policy): no kdebug and 10 ms samples of the whole system for tailspind, unless ktrace-bg=1 */
++static int
++native_ktrace_bg_allowed(void)
++{
++	static int cached = -1;
++	if (cached < 0) {
++		unsigned enabled = 0;
++		PE_parse_boot_argn("ktrace-bg", &enabled, sizeof(enabled));
++		cached = (enabled != 0) ? 1 : 0;
++	}
++	return cached;
++}
+ 
+ #define KTRACE_ALLOW_ENTITLEMENT "com.apple.private.ktrace-allow"
+ 
+@@ -247,6 +261,13 @@ ktrace_promote_background(void)
+ {
+ 	assert(ktrace_state != KTRACE_STATE_BG);
+ 
++	if (!native_ktrace_bg_allowed()) {
++		should_notify_on_init = false;
++		ktrace_release_ownership();
++		ktrace_state = KTRACE_STATE_OFF;
++		return;
++	}
++
+ 	os_log(OS_LOG_DEFAULT, "ktrace: promoting background tool");
+ 
+ 	/*
+@@ -418,6 +439,14 @@ ktrace_init_background(void)
+ 		return err;
+ 	}
+ 
++	if (!native_ktrace_bg_allowed()) {
++		should_notify_on_init = false;
++		proc_t p = current_proc();
++		ktrace_bg_unique_id = proc_uniqueid(p);
++		ktrace_bg_pid = proc_pid(p);
++		return 0;
++	}
++
+ 	/*
+ 	 * When a background tool first checks in, send a notification if ktrace
+ 	 * is available.
 diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
 --- a/bsd/kern/kern_memorystatus.c
 +++ b/bsd/kern/kern_memorystatus.c
@@ -1185,6 +1433,150 @@ diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
  
  /*
   * Jetsam Page Shortage Thresholds (PSTs):
+@@ -2551,8 +2551,50 @@ _memstat_proc_has_importance_assertion(proc_t p)
+ 	return (p->p_memstat_state & P_MEMSTAT_TEST_IMP_ASSERTION) || task_has_assertions(proc_task(p));
+ }
+ 
++/*
++ * hakios: a daemon that ages to idle with a footprint above its inactive limit is told so (the notification it gets near
++ * its limit anyway), while it still may free what it caches; without that the next page it touches as an idle process
++ * ends it, and launchd starts it again. At most once until it is back under four fifths of the limit.
++ * memstat_idle_warn=1: a daemon that goes idle above its inactive memory limit is told.
++ * After UniXNU/UniXNU 484b8a6, patches/xnu-12377/arm64-memorystatus-idle-warn.patch.
++ */
++static TUNABLE(bool, memstat_idle_warn, "memstat_idle_warn", false);
++
++#define MEMSTAT_IDLE_WARN_MAX 32
++
++struct memstat_idle_warns {
++	proc_t procs[MEMSTAT_IDLE_WARN_MAX];
++	bool fatal[MEMSTAT_IDLE_WARN_MAX];
++	unsigned int count;
++};
++
++static void
++_memstat_queue_idle_warn_locked(proc_t p, struct memstat_idle_warns *warns)
++{
++	if (!memstat_idle_warn || warns == NULL || warns->count >= MEMSTAT_IDLE_WARN_MAX ||
++	    p->p_memstat_memlimit_inactive <= 0) {
++		return;
++	}
++	task_t t = proc_task(p);
++	if (t == TASK_NULL) {
++		return;
++	}
++	const uint64_t limit = (uint64_t)p->p_memstat_memlimit_inactive << 20;
++	const uint64_t footprint = get_task_phys_footprint(t);
++	if (footprint < limit - limit / 5) {
++		p->p_memstat_state &= ~P_MEMSTAT_INACTIVE_WARNED;
++		return;
++	}
++	if (footprint >= limit && !(p->p_memstat_state & P_MEMSTAT_INACTIVE_WARNED) && proc_ref(p, true) == p) {
++		p->p_memstat_state |= P_MEMSTAT_INACTIVE_WARNED;
++		warns->procs[warns->count] = p;
++		warns->fatal[warns->count] = _memstat_proc_inactive_memlimit_is_fatal(p);
++		warns->count++;
++	}
++}
++
+ static void
+-_memstat_perform_idle_demotion_for_band(unsigned int demote_prio_band)
++_memstat_perform_idle_demotion_for_band(unsigned int demote_prio_band, struct memstat_idle_warns *warns)
+ {
+ 	proc_t p;
+ 	uint64_t current_time = 0, idle_delay_time = 0;
+@@ -2589,9 +2631,11 @@ _memstat_perform_idle_demotion_for_band(unsigned int demote_prio_band)
+ 						idle_delay_time = _memstat_sysprocs_aging_stuck_delay_time(p);
+ 						KDBG(MEMSTAT_CODE(BSD_MEMSTAT_IDLE_DEMOTE) | DBG_FUNC_NONE,
+ 						    proc_pid(p), JETSAM_PRIORITY_AGING_BAND1_STUCK, p->p_memstat_idledeadline + idle_delay_time);
++						_memstat_queue_idle_warn_locked(p, warns);
+ 					} else {
+ 						memorystatus_log("memorystatus_perform_idle_demotion() timed out stuck process %d [%s], moving to idle band\n",
+ 						    proc_getpid(p), proc_best_name(p));
++						_memstat_queue_idle_warn_locked(p, warns);
+ 						memstat_update_priority_locked(p, JETSAM_PRIORITY_IDLE, MEMSTAT_PRIORITY_NO_AGING);
+ 						KDBG(MEMSTAT_CODE(BSD_MEMSTAT_IDLE_DEMOTE) | DBG_FUNC_NONE,
+ 						    proc_pid(p), JETSAM_PRIORITY_IDLE, p->p_memstat_idledeadline);
+@@ -2601,6 +2645,7 @@ _memstat_perform_idle_demotion_for_band(unsigned int demote_prio_band)
+ 
+ 				p->p_memstat_idledeadline += idle_delay_time;
+ 			} else {
++				_memstat_queue_idle_warn_locked(p, warns);
+ 				memstat_update_priority_locked(p, JETSAM_PRIORITY_IDLE, MEMSTAT_PRIORITY_NO_AGING);
+ 				KDBG(MEMSTAT_CODE(BSD_MEMSTAT_IDLE_DEMOTE) | DBG_FUNC_NONE,
+ 				    proc_pid(p), JETSAM_PRIORITY_IDLE, p->p_memstat_idledeadline);
+@@ -2616,6 +2661,8 @@ _memstat_perform_idle_demotion_for_band(unsigned int demote_prio_band)
+ static void
+ memorystatus_perform_idle_demotion(__unused void *spare1, __unused void *spare2)
+ {
++	struct memstat_idle_warns warns = { .count = 0 };
++
+ 	memorystatus_log_debug("memorystatus_perform_idle_demotion()\n");
+ 
+ 	if (!system_procs_aging_band && !system_procs_aging_band_stuck && !applications_aging_band) {
+@@ -2626,14 +2673,25 @@ memorystatus_perform_idle_demotion(__unused void *spare1, __unused void *spare2)
+ 
+ 	proc_list_lock();
+ 
+-	_memstat_perform_idle_demotion_for_band(system_procs_aging_band);
+-	_memstat_perform_idle_demotion_for_band(system_procs_aging_band_stuck);
+-	_memstat_perform_idle_demotion_for_band(applications_aging_band);
++	_memstat_perform_idle_demotion_for_band(system_procs_aging_band, &warns);
++	_memstat_perform_idle_demotion_for_band(system_procs_aging_band_stuck, &warns);
++	_memstat_perform_idle_demotion_for_band(applications_aging_band, NULL);
+ 
+ 	_memstat_reschedule_idle_demotion_locked();
+ 
+ 	proc_list_unlock();
+ 
++	for (unsigned int i = 0; i < warns.count; i++) {
++		boolean_t delivered = FALSE;
++#if VM_PRESSURE_EVENTS
++		delivered = memorystatus_warn_process_ref(warns.procs[i], FALSE, warns.fatal[i], FALSE);
++#endif
++		memorystatus_log("memstat_idle_warn: %d [%s] is above its inactive limit of %d MB (%s): %s\n",
++		    proc_getpid(warns.procs[i]), proc_best_name(warns.procs[i]), warns.procs[i]->p_memstat_memlimit_inactive,
++		    warns.fatal[i] ? "fatal" : "soft", delivered ? "told" : "does not listen");
++		proc_rele(warns.procs[i]);
++	}
++
+ 	KDBG(MEMSTAT_CODE(BSD_MEMSTAT_IDLE_DEMOTE) | DBG_FUNC_END);
+ }
+ 
+@@ -4078,10 +4136,19 @@ memorystatus_thread_wake()
+ 	int thr_id = 0;
+ 	int active_thr = atomic_load(&active_jetsam_threads);
+ 
++	/*
++	 * (unixnu-elden, dc8756a: elden-24b156-jetsam-wake-guard) A page shortage may come from memorystatus_init itself,
++	 * before jetsam_threads is allocated and before any jetsam thread runs: there is nothing to wake then.
++	 */
++	if (jetsam_threads == NULL) {
++		return;
++	}
+ 	/* Wakeup all the jetsam threads */
+ 	for (thr_id = 0; thr_id < active_thr; thr_id++) {
+ 		jetsam_state_t jetsam_thread = &jetsam_threads[thr_id];
+-		sched_cond_signal(&(jetsam_thread->jt_wakeup_cond), jetsam_thread->thread);
++		if (jetsam_thread->thread != THREAD_NULL) {
++			sched_cond_signal(&(jetsam_thread->jt_wakeup_cond), jetsam_thread->thread);
++		}
+ 	}
+ }
+ 
+@@ -9753,11 +9820,7 @@ memorystatus_update_priority_for_appnap(proc_t p)
+ uint64_t
+ memorystatus_available_memory_internal(struct proc *p)
+ {
+-#ifdef XNU_TARGET_OS_OSX
+-	if (p->p_memstat_memlimit <= 0) {
+-		return 0;
+-	}
+-#endif /* XNU_TARGET_OS_OSX */
++	/* hakios: as iOS's own kernel answers (os_proc_available_memory): an application without a limit is not out of memory */
+ 	const uint64_t footprint_in_bytes = get_task_phys_footprint(proc_task(p));
+ 	int32_t memlimit_mb;
+ 	int64_t memlimit_bytes;
 diff --git a/bsd/kern/kern_memorystatus_internal.h b/bsd/kern/kern_memorystatus_internal.h
 --- a/bsd/kern/kern_memorystatus_internal.h
 +++ b/bsd/kern/kern_memorystatus_internal.h
@@ -1205,6 +1597,30 @@ diff --git a/bsd/kern/kern_memorystatus_internal.h b/bsd/kern/kern_memorystatus_
  
  /*
   * Take a (redacted) zprint snapshot along with the jetsam snapshot.
+diff --git a/bsd/kern/kern_memorystatus_notify.c b/bsd/kern/kern_memorystatus_notify.c
+--- a/bsd/kern/kern_memorystatus_notify.c
++++ b/bsd/kern/kern_memorystatus_notify.c
+@@ -470,12 +470,19 @@ memorystatus_send_note(int event_code, void *data, uint32_t data_length)
+ }
+ 
+ boolean_t
+-memorystatus_warn_process(const proc_t p, __unused boolean_t is_active, __unused boolean_t is_fatal, boolean_t limit_exceeded)
++memorystatus_warn_process(const proc_t p, boolean_t is_active, boolean_t is_fatal, boolean_t limit_exceeded)
+ {
+ 	/*
+ 	 * This function doesn't take a reference to p or lock it. So it better be the current process.
+ 	 */
+ 	assert(p == current_proc());
++	return memorystatus_warn_process_ref(p, is_active, is_fatal, limit_exceeded);
++}
++
++/* hakios: the caller holds a proc_ref on p (or p is the current process) and not the proc list's lock. */
++boolean_t
++memorystatus_warn_process_ref(const proc_t p, __unused boolean_t is_active, __unused boolean_t is_fatal, boolean_t limit_exceeded)
++{
+ 	pid_t pid = proc_getpid(p);
+ 	boolean_t ret = FALSE;
+ 	boolean_t found_knote = FALSE;
 diff --git a/bsd/kern/kern_newsysctl.c b/bsd/kern/kern_newsysctl.c
 --- a/bsd/kern/kern_newsysctl.c
 +++ b/bsd/kern/kern_newsysctl.c
@@ -1277,6 +1693,111 @@ diff --git a/bsd/kern/kern_priv.c b/bsd/kern/kern_priv.c
  	/*
  	 * We first evaluate policies that may deny the granting of
  	 * privilege unilaterally.
+diff --git a/bsd/kern/kern_shutdown.c b/bsd/kern/kern_shutdown.c
+--- a/bsd/kern/kern_shutdown.c
++++ b/bsd/kern/kern_shutdown.c
+@@ -199,20 +199,51 @@ reboot_kernel(int howto, char *message)
+ 		return EBUSY;
+ 	}
+ 
++#if defined(__arm64__)
++	/*
++	 * shutdown_guard=1 (drivers/board/shutdown_guard.c; default 0: off):
++	 * zhangxucheng018/UniXNU-iceland (ed9dc17) iceland-shutdown-watchdog.patch &
++	 * GIT-LINCC/nx789j-hakios-ios26 (2399474) shutdown-poweroff-t109.patch.
++	 */
++	extern bool hakios_shutdown_guard_enabled(void);
++	extern void hakios_shutdown_arm(int is_halt);
++	extern void hakios_shutdown_log(const char *stage, int value);
++
++	if (hakios_shutdown_guard_enabled()) {
++		hakios_shutdown_log("reboot_kernel enter", howto);
++		hakios_shutdown_arm((howto & (RB_HALT | RB_UPSDELAY)) ? 1 : 0);
++	}
++#endif
++
+ 	lck_mtx_lock(&vm_swap_data_lock);
+ 
+ 	/* Turn OFF future swapfile reclaimation / compaction etc.*/
+ 	compressor_store_stop_compaction = TRUE;
+ 
+-	/* wait for any current swapfile work to end */
+-	while (vm_swapfile_create_thread_running || vm_swapfile_gc_thread_running) {
+-		assert_wait((event_t)&compressor_store_stop_compaction, THREAD_UNINT);
+-
+-		lck_mtx_unlock(&vm_swap_data_lock);
+-
+-		thread_block(THREAD_CONTINUE_NULL);
+-
+-		lck_mtx_lock(&vm_swap_data_lock);
++	/* wait for any current swapfile work to end (bounded to 5 s when shutdown_guard=1) */
++	{
++		unsigned int swap_tries = 0;
++
++		while (vm_swapfile_create_thread_running || vm_swapfile_gc_thread_running) {
++#if defined(__arm64__)
++			if (hakios_shutdown_guard_enabled()) {
++				if (swap_tries >= 5) {
++					hakios_shutdown_log("swapfile wait timed out (5 s)",
++					    (vm_swapfile_create_thread_running << 1) | vm_swapfile_gc_thread_running);
++					break;
++				}
++				swap_tries++;
++				assert_wait_timeout((event_t)&compressor_store_stop_compaction, THREAD_UNINT, 1000, NSEC_PER_MSEC);
++			} else
++#endif
++			{
++				(void)swap_tries;
++				assert_wait((event_t)&compressor_store_stop_compaction, THREAD_UNINT);
++			}
++			lck_mtx_unlock(&vm_swap_data_lock);
++			thread_block(THREAD_CONTINUE_NULL);
++			lck_mtx_lock(&vm_swap_data_lock);
++		}
+ 	}
+ 
+ 	lck_mtx_unlock(&vm_swap_data_lock);
+@@ -221,6 +252,9 @@ reboot_kernel(int howto, char *message)
+ 	 * Notify the power management root domain that the system will shut down.
+ 	 */
+ 	IOSystemShutdownNotification(howto, kIOSystemShutdownNotificationStageProcessExit);
++#if defined(__arm64__)
++	hakios_shutdown_log("after ProcessExit notify", howto);
++#endif
+ 
+ 	if ((howto & RB_QUICK) == RB_QUICK) {
+ 		printf("Quick reboot...\n");
+@@ -300,6 +334,9 @@ reboot_kernel(int howto, char *message)
+ 			startTime = mach_absolute_time();
+ 			vfs_unmountall(FALSE);
+ 			halt_log_enter("vfs_unmountall", 0, mach_absolute_time() - startTime);
++#if defined(__arm64__)
++			hakios_shutdown_log("after vfs_unmountall(FALSE)", howto);
++#endif
+ 		}
+ 
+ 
+@@ -352,6 +389,9 @@ force_reboot:
+ 		hostboot_option = HOST_REBOOT_UPSDELAY;
+ 	}
+ 
++#if defined(__arm64__)
++	hakios_shutdown_log("calling host_reboot", hostboot_option);
++#endif
+ 	host_reboot(host_priv_self(), hostboot_option);
+ 	/*
+ 	 * should not be reached
+@@ -609,7 +649,9 @@ proc_shutdown(int only_non_dext)
+ 	if (p && p != self) {
+ 		psignal(p, SIGTERM);
+ 	}
+-	proc_rele(p);
++	if (p) {
++		proc_rele(p);
++	}
+ 
+ 	printf("Killing all processes ");
+ 
 diff --git a/bsd/kern/kern_sig.c b/bsd/kern/kern_sig.c
 --- a/bsd/kern/kern_sig.c
 +++ b/bsd/kern/kern_sig.c
@@ -1436,7 +1957,52 @@ diff --git a/bsd/kern/kern_sig.c b/bsd/kern/kern_sig.c
 diff --git a/bsd/kern/kern_sysctl.c b/bsd/kern/kern_sysctl.c
 --- a/bsd/kern/kern_sysctl.c
 +++ b/bsd/kern/kern_sysctl.c
-@@ -2358,10 +2358,25 @@ sysctl_sysctl_bootargs
+@@ -2316,6 +2316,32 @@ reset_osvariant_status(void)
+ extern void commpage_update_dyld_flags(uint64_t);
+ TUNABLE_WRITEABLE(uint64_t, dyld_flags, "dyld_flags", 0);
+ 
++/*
++ * hakios: the shared cache's __DATA_CONST mapped copy-on-write from the start, as __DATA is. Before it patches the few
++ * pointers of the cache that depend on the process, iOS 27's dyld makes all of __DATA_CONST and __AUTH_CONST writable
++ * (vm_protect with VM_PROT_COPY, then back) unless the kernel says there is TPRO hardware (dyld_hw_tpro_pagers); on this
++ * processor there is none, so each process gives up the page tables of the shared region it shares with all others over
++ * some hundred MiB (the log's "triggered unnest of range"), and faults those pages in for itself. Bit 21 of the dyld
++ * flags in the commpage turns dyld's read-only __DATA_CONST off, and with it that vm_protect; a write then copies the
++ * one page. The cost is a protection: a process may write its own copy of these pointers.
++ * dyld_rw_const=1: the shared cache's __DATA_CONST is copy-on-write and dyld leaves its protection alone.
++ * After alpersamur3/asoft-hosted, kernel/asoft-patches/0078-dyld-rw-data-const.patch (OneiOS 0082).
++ */
++static TUNABLE(bool, dyld_rw_const, "dyld_rw_const", false);
++#define DYLD_FLAG_RW_DATA_CONST 0x200000ULL
++
++static void
++dyld_rw_const_init(void)
++{
++	if (dyld_rw_const) {
++		dyld_flags |= DYLD_FLAG_RW_DATA_CONST;
++		commpage_update_dyld_flags(dyld_flags);
++		printf("dyld_rw_const: dyld flags 0x%llx, __DATA_CONST is copy-on-write\n", dyld_flags);
++	}
++}
++/* after vm_commpage_init (kernel_bootstrap_thread), before bsd_init starts launchd */
++STARTUP(LOCKDOWN, STARTUP_RANK_MIDDLE, dyld_rw_const_init);
++
+ STATIC int
+ sysctl_dyld_flags(__unused struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+ {
+@@ -2329,6 +2355,11 @@ sysctl_dyld_flags(__unused struct sysctl_oid *oidp, void *arg1, int arg2, struct
+ 
+ 	int res = sysctl_handle_quad(oidp, arg1, arg2, req);
+ 	if (req->newptr && res == 0) {
++		if (dyld_rw_const) {
++			/* (launchd's dyld writes the flags at each start: the bit stays) */
++			printf("dyld_rw_const: launchd set the dyld flags 0x%llx\n", dyld_flags);
++			dyld_flags |= DYLD_FLAG_RW_DATA_CONST;
++		}
+ 		commpage_update_dyld_flags(dyld_flags);
+ 	}
+ 	return res;
+@@ -2358,10 +2389,33 @@ sysctl_sysctl_bootargs
  (__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
  {
  	int error;
@@ -1446,6 +2012,14 @@ diff --git a/bsd/kern/kern_sysctl.c b/bsd/kern/kern_sysctl.c
 -	strlcpy(buf, PE_boot_args(), BOOT_LINE_LENGTH);
 -	error = sysctl_io_string(req, buf, BOOT_LINE_LENGTH, 0, NULL);
 +	strlcpy(buf, PE_boot_args(), sizeof(buf));
++	/* (2026-12-23) what only the kernel reads is behind this word (HAKIOS_BOOTARGS_QUIET): readers have 1024 bytes */
++	{
++		char *quiet = strnstr(buf, " kernel_only=1", sizeof(buf));
++
++		if (quiet != NULL) {
++			*quiet = '\0';
++		}
++	}
 +	/*
 +	 * hakios: the root is a RAM disk (rd=mdN), and Darwin 26's launchd takes "rd=md0" in the boot-args
 +	 * for the restore environment: it then runs only the restore boot tasks (no keybagd --init, no
@@ -1533,6 +2107,61 @@ diff --git a/bsd/kern/ubc_subr.c b/bsd/kern/ubc_subr.c
  	if (blob->csb_entitlements != NULL) {
  		amfi->OSEntitlements_invalidate(blob->csb_entitlements);
  		osobject_release(blob->csb_entitlements);
+diff --git a/bsd/sys/event_private.h b/bsd/sys/event_private.h
+--- a/bsd/sys/event_private.h
++++ b/bsd/sys/event_private.h
+@@ -269,7 +269,16 @@ typedef uint64_t kqueue_id_t;
+ #define NOTE_WL_END_OWNERSHIP    0x00000020
+ #define NOTE_WL_DISCOVER_OWNER   0x00000080
+ #define NOTE_WL_IGNORE_ESTALE    0x00000100
+-#define NOTE_WL_UPDATES_MASK     0x000001f0 /* Mask of all the [in] updates above */
++/*
++ * hakios: a hint (iOS 27's libdispatch): a SYNC_WAKE | DISCOVER_OWNER that tells who owns the workloop, a sync
++ * waiter's word about the owner of an inner queue held without contention, and leaves no knote behind. On an
++ * existing knote it changes nothing. An owner known only from a hint is forgotten by the next thread request that
++ * does not discover one, and confirmed by a plain discover. A kernel that takes it for a plain SYNC_WAKE keeps the
++ * knote as "woken", and that thread's next SYNC_WAIT returns at once: the waiter goes on with a queue it does not
++ * own. Only with the boot-arg wl_hint=1 (kern_event.c).
++ */
++#define NOTE_WL_DISCOVER_HINT    0x00000200
++#define NOTE_WL_UPDATES_MASK     0x000003f0 /* Mask of all the [in] updates above */
+ 
+ #define NOTE_WL_UPDATE_OWNER     0 /* ... compatibility define ... */
+ 
+diff --git a/bsd/sys/eventvar.h b/bsd/sys/eventvar.h
+--- a/bsd/sys/eventvar.h
++++ b/bsd/sys/eventvar.h
+@@ -356,6 +356,7 @@ struct kqworkloop {
+ 	os_ref_atomic_t     kqwl_retains;                 /* retain references */
+ 	thread_qos_t        kqwl_wakeup_qos;              /* QoS/override woke */
+ 	_Atomic uint8_t     kqwl_iotier_override;         /* iotier override */
++	bool                kqwl_owner_hint;              /* hakios: kqwl_owner known only from NOTE_WL_DISCOVER_HINT */
+ 
+ #if CONFIG_PREADOPT_TG
+ 	/* The point of the kqwl_preadopt_tg_needs_redrive bit is to be able to
+diff --git a/bsd/sys/kern_memorystatus.h b/bsd/sys/kern_memorystatus.h
+--- a/bsd/sys/kern_memorystatus.h
++++ b/bsd/sys/kern_memorystatus.h
+@@ -565,6 +565,7 @@ __options_closed_decl(memstat_get_kill_counts_options_t, int, {
+ #define P_MEMSTAT_TEST_IMP_ASSERTION              0x00400000 /* Used for testing to pretend a process has an importance assertion. */
+ #define P_MEMSTAT_NEEDS_DEMOTION                  0x00800000 /* Needs to be demoted from freezer band */
+ #define P_MEMSTAT_INTERNAL_RANGE                  0x01000000 /* Has private memstat range entitlement */
++#define P_MEMSTAT_INACTIVE_WARNED                 0x02000000 /* hakios: warned above its inactive limit while aging to idle */
+ 
+ /*
+  * p_memstat_relaunch_flags holds
+diff --git a/bsd/sys/kern_memorystatus_notify.h b/bsd/sys/kern_memorystatus_notify.h
+--- a/bsd/sys/kern_memorystatus_notify.h
++++ b/bsd/sys/kern_memorystatus_notify.h
+@@ -43,6 +43,8 @@ extern unsigned int memstat_sustained_pressure_max_pri;
+ 
+ boolean_t memorystatus_warn_process(const proc_t p, boolean_t is_active,
+     boolean_t is_fatal, boolean_t exceeded);
++boolean_t memorystatus_warn_process_ref(const proc_t p, boolean_t is_active,
++    boolean_t is_fatal, boolean_t exceeded);
+ int memorystatus_send_note(int event_code, void *data, uint32_t data_length);
+ void memorystatus_send_low_swap_note(void);
+ void consider_vm_pressure_events(void);
 diff --git a/bsd/sys/spawn_internal.h b/bsd/sys/spawn_internal.h
 --- a/bsd/sys/spawn_internal.h
 +++ b/bsd/sys/spawn_internal.h

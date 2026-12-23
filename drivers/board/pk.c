@@ -38,6 +38,8 @@
 #include "cache.h"
 #include "kernel.h"
 
+extern const char *hakios_peach_board_file(void);      /* board.c: bd_p2.elf, bd_q200.elf */
+
 #include "PeachMhiFirmware.h"
 #include "PeachMhiHost.h"
 #include "PeachWlfw.h"
@@ -115,6 +117,25 @@ wifi_now(void *unused)
 	(void)unused;
 	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
 	return ns / 1000;
+}
+
+/*
+ * (idle_wifi, board/idle_probe.c) While the screen is off, on a joined network and with no packet for WIFI_QUIET_US, the turn's pause is
+ * this long; 0: as the turn asks. The first packet after a silence waits that long at most, the ones after it do not. Never with AWDL.
+ */
+#define WIFI_QUIET_US           100000
+static volatile unsigned wifi_idle_us;
+static unsigned wifi_net_attached;              /* (defined with the others below) */
+
+bool hakios_wifi_idle_looks(bool on);
+bool
+hakios_wifi_idle_looks(bool on)
+{
+	if (on && wifi_net_attached == 0) {
+		return false;
+	}
+	wifi_idle_us = on ? 20000 : 0;
+	return true;
 }
 
 static void
@@ -318,7 +339,7 @@ pk_file(const char *name, uint64_t *size)
 
 	/* the Ultra's board file is bd_p1.elf; this phone's (Android's own choice, its IPC log) bd_p2.elf. nw_pk_bd=1: bdwlan.elf */
 	if (strcmp(base, "bd_p1.elf") == 0) {
-		base = pk_arg("nw_pk_bd", 0) == 1 ? "bdwlan.elf" : "bd_p2.elf";
+		base = pk_arg("nw_pk_bd", 0) == 1 ? "bdwlan.elf" : hakios_peach_board_file();
 	}
 	return hakios_nw_fw_file("fw", base, size, NULL);
 }
@@ -407,6 +428,8 @@ static PeachHttRing wifi_rxmac[2];
  */
 static int wifi_second_alive(const char *after);
 static int wifi_second_dst(void);
+static bool wifi_hotspot_holds(void);           /* pk_hotspot.h */
+static void wifi_hotspot_receive(const uint8_t *packet, size_t bytes, const PeachRxInfo *info);
 static int wifi_second_all(void);
 static int wifi_second_listen(unsigned pdev, unsigned step);
 static void wifi_mon_feed(void);
@@ -677,6 +700,10 @@ static int
 wifi_packet_receive(void *c, const void *packet, size_t bytes, const PeachRxInfo *info)
 {
 	(void)c;
+	if (info->vdev != 0) {
+		wifi_hotspot_receive(packet, bytes, info);      /* (Personal Hotspot) from a client of ours */
+		return 0;
+	}
 	/* the AP sends our own broadcasts back to everyone, us too: not for iOS (it would see its address used twice) */
 	if (bytes >= 12 && !memcmp((const unsigned char *)packet + 6, wifi_wmi.mac, 6)) {
 		return 0;
@@ -1139,7 +1166,7 @@ wifi_awdl(void)
 		return 0;
 	}
 	lck_mtx_lock(&pk_awdl_lock);
-	want = pk_awdl_want;
+	want = pk_awdl_want && !wifi_hotspot_holds();   /* (Personal Hotspot has the radio to itself) */
 	was_off = pk_awdl_was_off;
 	pk_awdl_was_off = false;
 	memcpy(asked, pk_awdl_asked_mac, 6);
@@ -1208,7 +1235,7 @@ wifi_awdl(void)
 		if (!err && !wifi_second_up) {
 			err = wifi_second_all();
 		}
-		if (!err) {
+		if (!err && wifi_rx.second == NULL) {
 			err = wifi_second_dst();
 		}
 		if (!err) {
@@ -1982,7 +2009,51 @@ wifi_mission_start(PeachMhiDma calibration)
 		    wifi_wmi.scan_reason);
 		return 0;
 	}
-	pk_note("scan heard %u networks (first scan)", wifi_wmi.bss_count);
+	{
+		unsigned n2g = 0, n5g = 0;
+		uint16_t f5[32];
+		uint8_t c5[32];
+		unsigned nf5 = 0;
+		for (unsigned i = 0; i < wifi_wmi.bss_count; i++) {
+			unsigned f = wifi_wmi.bss[i].frequency;
+			if (f < 4000) {
+				n2g++;
+			} else {
+				unsigned k;
+				n5g++;
+				for (k = 0; k < nf5 && f5[k] != f; k++) {}
+				if (k == nf5 && nf5 < 32) { f5[nf5] = (uint16_t)f; c5[nf5++] = 1; }
+				else if (k < nf5 && c5[k] < 255) c5[k]++;
+			}
+		}
+		pk_note("scan heard %u networks (first scan, split=%u: 2.4G %u, 5G %u, dropped %u)",
+		    wifi_wmi.bss_count, peach_wmi_split_scan, n2g, n5g, wifi_wmi.bss_dropped);
+		if (nf5 > 0) {
+			char line[224];
+			size_t at = 0;
+			for (unsigned k = 0; k < nf5 && at < sizeof(line) - 16; k++)
+				at += (size_t)snprintf(line + at, sizeof(line) - at, "%s%u(%u)", k ? " " : "", f5[k], c5[k]);
+			pk_note("5G BSS freqs: %s", line);
+		}
+		if (wifi_wmi.scan_stat_count > 0) {
+			char line[224];
+			size_t at = 0;
+			unsigned active5 = 0, silent5 = 0;
+			for (unsigned k = 0; k < wifi_wmi.scan_stat_count; k++) {
+				unsigned f = wifi_wmi.scan_stats[k].frequency;
+				uint32_t rx = wifi_wmi.scan_stats[k].rx_frames, clr = wifi_wmi.scan_stats[k].clear;
+				if (f < 4000) continue;
+				if (rx || clr) {
+					active5++;
+					if (at < sizeof(line) - 24)
+						at += (size_t)snprintf(line + at, sizeof(line) - at, "%s%u:%x/%x", active5 > 1 ? " " : "", f, rx, clr);
+				} else {
+					silent5++;
+				}
+			}
+			pk_note("5G RF stats (active %u, silent %u): %s", active5, silent5, active5 ? line : "none");
+		}
+	}
 	return 0;
 }
 
@@ -2021,6 +2092,8 @@ wifi_start(void)
 /* ---- joining, leaving, recovering (pandora_wifi.c's) ---- */
 
 static int wifi_restart_mission(PeachMhiDma calibration);
+
+#include "pk_hotspot.h"                          /* (Personal Hotspot, boot-arg hotspot) */
 
 static int
 pk_bss_score(const PeachWmiBss *b)
@@ -2065,6 +2138,12 @@ wifi_connection_request(void)
 	if (!peach_net_take_request(&wifi_request)) {
 		return 0;
 	}
+	if (wifi_hotspot_holds() && wifi_request.action != PeachControlLeave) {
+		/* (Personal Hotspot) the radio serves our own network: it neither looks for others nor joins one until that is off */
+		pk_note("%s turned down: Personal Hotspot is on", wifi_request.action == PeachControlScan ? "a scan" : "a join");
+		peach_net_status(&wifi_wmi, wifi_net_state, wifi_request.action == PeachControlScan ? EAGAIN : EBUSY);
+		goto clear_request;
+	}
 	if (wifi_request.action == PeachControlScan) {
 		wifi_step = "requested passive scan";
 		err = peach_wmi_passive_scan(&wifi_wmi);
@@ -2073,7 +2152,31 @@ wifi_connection_request(void)
 			return 0;
 		}
 		if (!err) {
-			pk_note("scan heard %u networks", wifi_wmi.bss_count);
+			unsigned n2g = 0, n5g = 0;
+			uint16_t f5[32];
+			uint8_t c5[32];
+			unsigned nf5 = 0;
+			for (unsigned i = 0; i < wifi_wmi.bss_count; i++) {
+				unsigned f = wifi_wmi.bss[i].frequency;
+				if (f < 4000) {
+					n2g++;
+				} else {
+					unsigned k;
+					n5g++;
+					for (k = 0; k < nf5 && f5[k] != f; k++) {}
+					if (k == nf5 && nf5 < 32) { f5[nf5] = (uint16_t)f; c5[nf5++] = 1; }
+					else if (k < nf5 && c5[k] < 255) c5[k]++;
+				}
+			}
+			pk_note("scan heard %u networks (2.4G %u, 5G %u, dropped %u)",
+			    wifi_wmi.bss_count, n2g, n5g, wifi_wmi.bss_dropped);
+			if (nf5 > 0) {
+				char line[224];
+				size_t at = 0;
+				for (unsigned k = 0; k < nf5 && at < sizeof(line) - 16; k++)
+					at += (size_t)snprintf(line + at, sizeof(line) - at, "%s%u(%u)", k ? " " : "", f5[k], c5[k]);
+				pk_note("5G BSS freqs: %s", line);
+			}
 			peach_net_status(&wifi_wmi, wifi_net_state, 0);
 		}
 		return err;
@@ -2325,6 +2428,7 @@ hakios_pk_start(void)
 	peach_station_nss = pk_arg("nw_pk_nss", 2) >= 2 ? 2 : 1;
 	peach_station_he_enable = pk_arg("nw_pk_he", 1) != 0;
 	peach_wmi_chain_mask = pk_arg("nw_pk_chains", 0);
+	peach_wmi_split_scan = pk_arg("nw_pk_split_scan", 1) != 0;
 	peach_station_ba_enable = pk_arg("nw_pk_ba", 1) != 0;
 	/*
 	 * (12-06) HE APs ask 256, Android answers 256 -- but Android posts 4096 RX buffers, we post 256 (PEACH_RX_BUFFERS).
@@ -2352,6 +2456,7 @@ hakios_pk_start(void)
 		}
 		pk_note("awdl: AirDrop's radio wanted (%s)", pk_awdl_q != NULL ? "ready" : "NO MEMORY");
 	}
+	wifi_hotspot_init();
 	if (peach_station_ba_max < 2 || peach_station_ba_max > 256) {
 		peach_station_ba_max = 64;
 	}
@@ -2403,6 +2508,9 @@ hakios_pk_start(void)
 		}
 		if (!err && pk_awdl_q != NULL) {
 			err = wifi_awdl();
+		}
+		if (!err && pk_hotspot_q != NULL) {
+			err = wifi_hotspot();
 		}
 		if (!err) {
 			err = wifi_connection_request();
@@ -2545,7 +2653,15 @@ hakios_pk_start(void)
 			}
 		}
 		if (!err) {
-			wifi_sleep(NULL, wifi_awdl_waits() ? 200 : wifi_tx.bound ? 1000 : 5000);
+			static uint64_t packets_seen, packet_at;
+			uint64_t packets = wifi_rx.received + wifi_tx.submitted, turn = wifi_now(NULL);
+
+			if (packets != packets_seen || wifi_tx.in_flight != 0) {
+				packets_seen = packets;
+				packet_at = turn;
+			}
+			wifi_sleep(NULL, wifi_awdl_waits() ? 200 : wifi_hotspot_beat() != 0 ? wifi_hotspot_beat() : wifi_idle_us != 0 && wifi_tx.authorized && turn - packet_at >= WIFI_QUIET_US ?
+			    wifi_idle_us : wifi_tx.bound ? 1000 : 5000);
 		}
 	}
 	pk_note("failure: station/RSN/action %u/%u/%u, WMI event %#x", wifi_station.phase, wifi_rsn.phase, wifi_rsn.tx_action,

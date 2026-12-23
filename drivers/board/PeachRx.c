@@ -63,6 +63,7 @@ PeachMhiDma peach_rx_queue(const PeachRx *r, unsigned tid)
         r->queues.iova + tid * 512u, tid == 16 ? 128 : 512};
 }
 unsigned peach_rx_accept_aggregated = 1;
+unsigned peach_rx_ap_vdev;      /* (Personal Hotspot) */
 unsigned peach_rx_awdl;         /* (HakiOS) AirDrop: AWDL's frames kept from the dropped buffers (keep_awdl) */
 void peach_rx_queue_descriptor(void *bytes, unsigned tid, unsigned window, int ssn)
 {
@@ -349,7 +350,10 @@ static int reap_reo(PeachRx *r, const uint32_t d[8], PeachReceive receive, void 
     /* Only complete, nonaggregated infrastructure data. Preserve hardware
      * encryption metadata so the connection owner can enforce its key/PN
      * policy; Ethernet decapsulation alone does not authenticate a packet. */
-    if ((flags & 0x30009) != 0x10009) why |= 1u << 7;
+    uint32_t peer_meta = u32(m + 0x24);
+    unsigned vdev = (peer_meta >> (r->peer_metadata_version == 2 ? 14 : 16)) & 255;
+    unsigned ap = peach_rx_ap_vdev && vdev == peach_rx_ap_vdev;     /* (Personal Hotspot) from a client: to the DS, not from it */
+    if ((flags & 0x30009) != (ap ? 0x20009u : 0x10009u)) why |= 1u << 7;
     if (flags & 0x7c00) why |= 1u << 8;
     /* (HakiOS 2026-12-06) these two bits come with block-ack aggregation (12-06 pk15: every packet after the ADDBA
      * had one, all of them complete single-buffer Ethernet MSDUs, first+last set): counted, delivered unless
@@ -366,13 +370,12 @@ static int reap_reo(PeachRx *r, const uint32_t d[8], PeachReceive receive, void 
     unsigned drop = why != 0;
     PeachRxInfo info = {0};
     info.peer = u32(m + 0x28) >> 16;
-    uint32_t peer_meta = u32(m + 0x24);
-    unsigned vdev_shift = r->peer_metadata_version == 2 ? 14 : 16;
+    info.vdev = vdev;
     /* RX_MPDU_START includes both the hardware SW peer and the negotiated
      * host metadata. Only the local vdev and an ordinary link peer belong
      * to this STA; ML peers and accelerator/passthrough frames are rejected. */
     drop |= (peer_meta & 8191) != info.peer || (peer_meta & (1u << 13)) ||
-        ((peer_meta >> vdev_shift) & 255) ||
+        (vdev && !ap) ||
         (r->peer_metadata_version == 2 && (peer_meta & 0xe0000000u));
     info.tid = flags & 128 ? (u32(m + 4) >> 15) & 15 : 16;
     info.encrypted = !!(flags & 0x40000);

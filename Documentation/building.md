@@ -89,6 +89,11 @@ BUILD_CONFIG=build.config.arm64.llvm kernel/build.sh
 `DARWIN_SDK` can point to another iPhoneOS SDK, and `XNU_CLANG_DIR` can select another clang/toolchain directory.
 Python 3.12 is placed first for the build because some project tools use syntax added in that version.
 
+`KERNEL_LEAN=1 kernel/build.sh` builds the same DEVELOPMENT kernel without what only Apple's kernel developers read and
+every lock, allocation and system call pays for (lock statistics, IOKit's allocation tracking, the traces of importance
+and I/O, reference count debugging, the undefined behaviour checks, user and kernel time told apart at every entry).
+The assertions, boot arguments, sysctls and log lines stay. A change of `KERNEL_LEAN` starts the build over. `tools/qemu-bench.sh KERNEL KERNEL2` compares two kernels.
+
 ### Linux
 
 Requirements:

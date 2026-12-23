@@ -54,6 +54,32 @@ static struct {
 	bool deaf;                      /* takes no flush */
 } mdp;
 
+/*
+ * ... and for the frames the display reads itself (`half_*', `direct_*'): the pipes as pandora's UEFI leaves them, the display's
+ * bank of the SMMU, a counter of the panel's frames; what the pipes hold when a flush is taken is what is shown
+ */
+#define SMMU_BASE       0x15000000u
+#define SMMU_BANK       2u
+#define SMMU_CB         (SMMU_BASE + (128 + SMMU_BANK) * 0x1000u)
+#define VIG(n)          (0x2b000u + 0x9000u * (n))
+static struct {
+	bool on;                        /* pipes and SMMU are there */
+	bool forgets;                   /* the FP16 block does not keep what is written */
+	bool faults;                    /* a fault at a half-float frame */
+	bool stops;                     /* the panel's frames stop at one */
+	bool deaf_half;                 /* a flush with half floats in the pipes is not taken */
+	uint32_t cb[0x1000 / 4];
+	uint32_t shown[2][0x3000 / 4];  /* the pipes' registers at the last flush */
+	unsigned flushes, format_writes;
+	uint32_t panel_frames;
+} dd_model;
+
+static bool
+model_half(void)
+{
+	return mdp.reg[(VIG(0) + 0x1000) / 4] == 0x337ff;
+}
+
 static void
 model_error(const char *what)
 {
@@ -63,6 +89,56 @@ model_error(const char *what)
 }
 
 /* the command in the FIFO, read as the controller would, then what the panel does with it */
+/* the interface's own sending of the picture (tear check and autorefresh): how it may be changed, and when the panel may be lit */
+#define TEAR_BASE       (MDP_BASE + 0x18e280)
+#define TEAR_HEIGHT     2622u
+static struct {
+	bool on;
+	uint32_t vsync, autorefresh, line, changes, slowest;
+} tear;
+
+static uint32_t
+tear_rd(uint32_t at)
+{
+	switch (at) {
+	case 0x08: return tear.vsync;
+	case 0x0c: return 0xfff0u << 16 | TEAR_HEIGHT;
+	case 0x30:
+		if (tear.line != 0 && (tear.line += 700) >= TEAR_HEIGHT) {
+			tear.line = 0;
+		}
+		return tear.line;
+	case 0x34: return tear.autorefresh;
+	default: return 0;
+	}
+}
+
+static void
+tear_wr(uint32_t at, uint32_t v)
+{
+	if (at == 0x08) {
+		if ((tear.vsync ^ v) != 1u << 20) {
+			model_error("the tick's setting changed in more than the tick");
+		}
+		tear.vsync = v;
+	} else if (at == 0x34) {
+		if (tear.vsync & (1u << 20)) {
+			model_error("autorefresh changed with the panel's tick connected");
+		}
+		if (v != 0 && (tear.autorefresh != 0 || tear.line != 0)) {
+			model_error("autorefresh set over another, or in the middle of a frame");
+		}
+		if (v == 0) {
+			tear.line = 1;          /* (a frame is just under way) */
+		}
+		tear.autorefresh = v;
+		tear.changes++;
+		tear.slowest = v != 0 && (v & 0xffff) > tear.slowest ? v & 0xffff : tear.slowest;
+	} else {
+		model_error("write to a tear check register the driver has no business with");
+	}
+}
+
 static void
 model_trigger(void)
 {
@@ -121,6 +197,9 @@ model_trigger(void)
 	} else {
 		model_error("neither a DCS short nor a long write");
 	}
+	if (tear.on && type == 0x39 && (b[5] | b[6]) != 0 && (tear.autorefresh & 0xffff) != 1) {
+		model_error("lit while the picture is sent once a second");
+	}
 	m.fifo_n = 0;
 	if (m.deaf_for != 0) {
 		m.deaf_for--;
@@ -158,6 +237,29 @@ hakios_test_rd(vm_offset_t a)
 	}
 	if (a == GCC_BASE + 0x27004) {
 		return c.gcc_disp_ahb;
+	}
+	if (tear.on && a >= TEAR_BASE && a < TEAR_BASE + 0x40) {
+		return tear_rd((uint32_t)(a - TEAR_BASE));
+	}
+	if (dd_model.on && a == MDP_BASE + 0x18e0ac) {
+		dd_model.panel_frames += !(dd_model.stops && model_half());
+		return dd_model.panel_frames;
+	}
+	if (dd_model.on && a == SMMU_CB + 0x58 && dd_model.faults && model_half()) {
+		return 0x402;
+	}
+	if (dd_model.on && a >= SMMU_CB && a < SMMU_CB + 0x1000) {
+		return dd_model.cb[(a - SMMU_CB) / 4];
+	}
+	if (dd_model.on && a >= SMMU_BASE && a < SMMU_BASE + 0x2000) {
+		switch (a - SMMU_BASE) {
+		case 0x20: return 4;                                    /* groups, banks */
+		case 0x24: return 8;
+		case 0x800 + 4: return 0x80020800u;                     /* group 1: the display's streams */
+		case 0xc00 + 4: return SMMU_BANK;
+		case 0x1000 + 4 * SMMU_BANK: return 0x1f000;
+		default: return 0;
+		}
 	}
 	if (a >= MDP_BASE && a < MDP_BASE + sizeof(mdp.reg)) {
 		return mdp.reg[(a - MDP_BASE) / 4];
@@ -230,15 +332,50 @@ hakios_test_wr(vm_offset_t a, uint32_t v)
 		c.gcc_disp_ahb = v;
 		return;
 	}
+	if (tear.on && a >= TEAR_BASE && a < TEAR_BASE + 0x40) {
+		tear_wr((uint32_t)(a - TEAR_BASE), v);
+		return;
+	}
 	if (a >= MDP_BASE && a < MDP_BASE + sizeof(mdp.reg)) {
 		uint32_t at = (uint32_t)(a - MDP_BASE), in = (at - 0x105000) % 0x8000;
 
+		if (dd_model.on && at >= VIG(0) && at < VIG(2)) {
+			uint32_t of = (at - VIG(0)) % 0x9000;
+
+			dd_model.format_writes += of == 0x1000 || of == 0x1004 || (of >= 0x1150 && of < 0x117c);
+			if (!(dd_model.forgets && of >= 0x1150 && of < 0x117c)) {
+				mdp.reg[at / 4] = v;
+			}
+			return;
+		}
+		if (dd_model.on && at == 0x1f018) {
+			if (dd_model.deaf_half && model_half()) {
+				mdp.reg[at / 4] = v;
+				return;
+			}
+			/* (taken at once: the model's display is between two frames) */
+			dd_model.flushes++;
+			for (unsigned p = 0; p < 2; p++) {
+				memcpy(dd_model.shown[p], &mdp.reg[VIG(p) / 4], sizeof(dd_model.shown[p]));
+			}
+			mdp.reg[at / 4] = 0;
+			return;
+		}
+		if (dd_model.on && at == 0x1f01c) {
+			return;
+		}
 		mdp.writes++;
 		if (!(at >= 0x105000 && at < 0x115000 && (in == 0x1700 || (in >= 0x1710 && in < 0x1734))) && at != 0x1f018 &&
 		    at != 0x1f13c && at != 0x1f140) {
 			model_error("write to a display register that is not the colour's");
 		}
 		mdp.reg[at / 4] = v;
+		return;
+	}
+	if (dd_model.on && a >= SMMU_CB && a < SMMU_CB + 0x1000) {
+		if (a != SMMU_CB + 0x58) {
+			dd_model.cb[(a - SMMU_CB) / 4] = v;
+		}
 		return;
 	}
 	if (a == DISPCC_BASE + c.ahb_offset) {
@@ -260,11 +397,11 @@ ml_io_map_wcomb(vm_offset_t phys, vm_size_t size)
 	return ml_io_map(phys, size);
 }
 
-/* (frames the display reads itself: not modelled here) */
+/* (every page has an address of its own, the kernel's: none where the frames the display reads itself are not modelled) */
 uint64_t
-kvtophys(vm_offset_t va __unused)
+kvtophys(vm_offset_t va)
 {
-	return 0;
+	return dd_model.on ? (uint64_t)va & 0xffffffffffffull : 0;
 }
 
 /* ---- the driver, and the board table it reads (arch/arm64/boot/dts/, through tools/boards.py) -------------- */
@@ -275,11 +412,14 @@ kvtophys(vm_offset_t va __unused)
 #define __asm__         (void)0
 #define volatile(...)
 #endif
+void hakios_idle_probe_poke(void);
+void hakios_idle_probe_poke(void) {}
 #include "board/backlight.c"
 #ifndef __aarch64__
 #undef __asm__
 #undef volatile
 #endif
+#include "board/comp_core.h"
 
 /* ---- the scenarios ------------------------------------------------------------------------------ */
 
@@ -1071,6 +1211,426 @@ colour_other_board(void)
 	CHECK(!hakios_display_colour(colour_warm) && mdp.writes == 0, "another board: %u writes", mdp.writes);
 }
 
+/* ---- frames the display reads itself ---- */
+
+#define FRAME_W         804u
+#define FRAME_H         1748u
+static uint8_t frame_8bit[(FRAME_H + 4) * 3264] __attribute__((aligned(4096)));
+static uint16_t frame_half[(FRAME_H + 4) * 3264] __attribute__((aligned(4096)));
+
+static void
+direct_phone(const char *args)
+{
+	colour_phone(args);
+	profile.board = "pandora";
+	dd_model.on = true;
+	for (unsigned p = 0; p < 2; p++) {
+		uint32_t *rec = &mdp.reg[(VIG(p) + 0x1000) / 4];
+
+		rec[0x00 / 4] = 0x237ff;
+		rec[0x04 / 4] = 0x03020001;
+		rec[0x14 / 4] = 0x0a600262;
+		rec[0x18 / 4] = p ? 0x262 : 0;
+		rec[0x4c / 4] = 0xfc800000;
+		rec[0x5c / 4] = 0x1310;
+	}
+}
+
+#define SHOWN(p, of)    dd_model.shown[p][(0x1000 + (of)) / 4]
+
+/* where the display finds a byte of a frame, by the tables it was given */
+static uint64_t
+walk(uint32_t iova)
+{
+	uint64_t *table = (uint64_t *)(uintptr_t)((uint64_t)dd_model.cb[0x24 / 4] << 32 | dd_model.cb[0x20 / 4]);
+
+	table = (uint64_t *)(uintptr_t)(table[iova >> 30] & 0xfffffffff000ull);
+	table = (uint64_t *)(uintptr_t)(table[iova >> 21 & 511] & 0xfffffffff000ull);
+	return (table[iova >> 12 & 511] & 0xfffffffff000ull) | (iova & 0xfff);
+}
+
+/* 8-bit frames without hdr=: read by the display as before, no format touched, half floats refused */
+static void
+direct_as_before(void)
+{
+	direct_phone("backlight=2 bl_level=500");
+	CHECK(hakios_dd_show(frame_8bit, FRAME_W, FRAME_H, 3264), "shown: %s", log_text);
+	CHECK(SHOWN(0, 0) == 0x237ff && SHOWN(1, 0x4c) != 0xfc800000 && SHOWN(0, 0x5c) == 3264, "%#x %#x", SHOWN(0, 0), SHOWN(1, 0x4c));
+	CHECK(walk(SHOWN(0, 0x4c) + 3264 * (FRAME_H - 1)) == (uintptr_t)frame_8bit + 3264 * (FRAME_H - 1), "its last row is found");
+	CHECK(!hakios_dd_show_half(frame_half, FRAME_W, FRAME_H, 6528), "no half floats");
+	hakios_dd_edr(0x8000);
+	hakios_dd_off();
+	CHECK(SHOWN(0, 0x4c) == 0xfc800000 && dd_model.format_writes == 0 && dd_slot_tables == 4 && !logged("half"), "%u writes: %s",
+	    dd_model.format_writes, log_text);
+	CHECK(m.errors == 0, "%s", m.error);
+}
+
+/* hdr=2: half floats, an 8-bit one between, half floats, and the framebuffer again, each in its own format from its flush on */
+static void
+half_frames(void)
+{
+	struct half_block block;
+	unsigned writes;
+
+	direct_phone("backlight=2 bl_level=500 hdr=2");
+	CHECK(hakios_dd_show_half(frame_half, FRAME_W, FRAME_H, 6528), "shown: %s", log_text);
+	half_block(HALF_P3, HALF_FACTOR_ONE, &block);
+	for (unsigned p = 0; p < 2; p++) {
+		CHECK(SHOWN(p, 0) == 0x337ff && SHOWN(p, 4) == 0x03010002 && SHOWN(p, 0x150) == 0x16 && SHOWN(p, 0x5c) == 6528, "%#x %#x %#x",
+		    SHOWN(p, 0), SHOWN(p, 4), SHOWN(p, 0x150));
+		CHECK(memcmp(&SHOWN(p, 0x154), block.word, sizeof(block.word)) == 0, "the matrix");
+	}
+	CHECK(SHOWN(0, 0x154) >> 16 == 0x31ae && (SHOWN(0, 0x178) >> 16) == 0x3c00, "%#x %#x", SHOWN(0, 0x154), SHOWN(0, 0x178));
+	for (uint32_t at = 0; at < 6528 * FRAME_H; at += 4096) {
+		CHECK(walk(SHOWN(0, 0x4c) + at) == (uintptr_t)frame_half + at, "byte %u", at);
+	}
+	writes = dd_model.format_writes;
+	CHECK(hakios_dd_show_half(frame_half + 4096, FRAME_W, FRAME_H, 6528) && dd_model.format_writes == writes, "the next: format not written again");
+	hakios_dd_edr(0x8000);
+	CHECK(hakios_dd_show_half(frame_half, FRAME_W, FRAME_H, 6528) && dd_model.format_writes == writes, "hdr=2: no EDR");
+	CHECK(hakios_dd_show(frame_8bit, FRAME_W, FRAME_H, 3264) && SHOWN(0, 0) == 0x237ff && SHOWN(1, 4) == 0x03020001 && SHOWN(1, 0x150) == 0,
+	    "8 bits: %#x %#x", SHOWN(0, 0), SHOWN(1, 0x150));
+	CHECK(hakios_dd_show_half(frame_half, FRAME_W, FRAME_H, 6528) && SHOWN(1, 0) == 0x337ff, "and half floats");
+	hakios_dd_off();
+	CHECK(SHOWN(0, 0) == 0x237ff && SHOWN(0, 0x150) == 0 && SHOWN(0, 0x4c) == 0xfc800000 && SHOWN(1, 0x5c) == 0x1310, "the framebuffer: %#x %#x",
+	    SHOWN(0, 0), SHOWN(0, 0x4c));
+	CHECK(m.errors == 0, "%s", m.error);
+}
+
+/* idle_scan=1: once a second in the dark only, and as found before the panel is lit, a new picture is given, or the run ends */
+static void
+scan_slow(void)
+{
+	direct_phone("backlight=2 bl_level=500");
+	tear.on = true;
+	tear.vsync = 1u << 20 | 0x1234;
+	tear.autorefresh = 1u << 31 | 1;
+	CHECK(!hakios_panel_scan_slow(true) && tear.changes == 0, "not while it is lit");
+	set("power", 0);
+	WAIT_FOR(last_sent() == 0, 1000);
+	CHECK(hakios_panel_scan_slow(true) && tear.autorefresh == (1u << 31 | 120) && tear.vsync == (1u << 20 | 0x1234), "%#x %#x",
+	    tear.autorefresh, tear.vsync);
+	CHECK(!hakios_panel_scan_slow(true), "once");
+	set("power", 1);
+	WAIT_FOR(last_sent() != 0, 1000);
+	CHECK(last_sent() != 0 && tear.autorefresh == (1u << 31 | 1), "%u %#x", last_sent(), tear.autorefresh);
+	CHECK(hakios_panel_scan_slow(false) && tear.changes == 4, "nothing left to be put back: %u", tear.changes);
+	/* a picture given in the dark: taken at the old pace */
+	set("power", 0);
+	WAIT_FOR(last_sent() == 0, 1000);
+	CHECK(hakios_panel_scan_slow(true), "again");
+	CHECK(hakios_dd_show(frame_8bit, FRAME_W, FRAME_H, 3264) && tear.autorefresh == (1u << 31 | 1), "%#x", tear.autorefresh);
+	/* the run's end */
+	CHECK(hakios_panel_scan_slow(true) && tear.autorefresh == (1u << 31 | 120), "a third time");
+	hakios_backlight_quiesce();
+	CHECK(tear.autorefresh == (1u << 31 | 1) && tear.vsync == (1u << 20 | 0x1234), "%#x", tear.autorefresh);
+	/* an interface that does not send by itself is left alone */
+	tear.autorefresh = 0;
+	CHECK(!hakios_panel_scan_slow(true) && tear.autorefresh == 0, "left");
+	CHECK(m.errors == 0, "%s", m.error);
+}
+
+/* hdr=3: iOS's factor in the matrix with the next frame, one that cannot be meant is 1 */
+static void
+half_edr(void)
+{
+	struct half_block block;
+	int32_t matrix[9];
+
+	direct_phone("backlight=2 bl_level=500 hdr=3");
+	CHECK(hakios_dd_show_half(frame_half, FRAME_W, FRAME_H, 6528), "shown: %s", log_text);
+	half_block(HALF_P3, HALF_FACTOR_ONE, &block);
+	CHECK(memcmp(&SHOWN(1, 0x154), block.word, sizeof(block.word)) == 0, "no factor yet: one");
+	hakios_dd_edr(0x8000);
+	CHECK(memcmp(&SHOWN(1, 0x154), block.word, sizeof(block.word)) == 0, "not before the next frame");
+	CHECK(hakios_dd_show_half(frame_half, FRAME_W, FRAME_H, 6528), "shown");
+	half_block(HALF_P3, 0x8000, &block);
+	CHECK(memcmp(&SHOWN(0, 0x154), block.word, sizeof(block.word)) == 0 && memcmp(&SHOWN(1, 0x154), block.word, sizeof(block.word)) == 0, "half");
+	hakios_dd_half_matrix(matrix);
+	CHECK(matrix[0] == half_srgb_to_p3[0] / 2, "the CPU's the same: %d", matrix[0]);
+	hakios_dd_edr(0);
+	CHECK(hakios_dd_show_half(frame_half, FRAME_W, FRAME_H, 6528), "shown");
+	half_block(HALF_P3, HALF_FACTOR_ONE, &block);
+	CHECK(memcmp(&SHOWN(0, 0x154), block.word, sizeof(block.word)) == 0, "one again");
+	CHECK(m.errors == 0, "%s", m.error);
+}
+
+/* hdr_csc=0: the block stays off */
+static void
+half_raw(void)
+{
+	direct_phone("backlight=2 bl_level=500 hdr=3 hdr_csc=0");
+	hakios_dd_edr(0x8000);
+	CHECK(hakios_dd_show_half(frame_half, FRAME_W, FRAME_H, 6528) && SHOWN(0, 0) == 0x337ff && SHOWN(0, 0x150) == 0 && SHOWN(0, 0x154) == 0,
+	    "%#x %#x", SHOWN(0, 0), SHOWN(0, 0x150));
+	CHECK(m.errors == 0, "%s", m.error);
+}
+
+/* refused: the pipes as UEFI left them and shown so, no half floats again, 8-bit frames as before */
+static void
+refused(const char *why)
+{
+	unsigned writes;
+
+	CHECK(!hakios_dd_show_half(frame_half, FRAME_W, FRAME_H, 6528) && logged(why), "%s: %s", why, log_text);
+	dd_model.forgets = dd_model.faults = dd_model.stops = dd_model.deaf_half = false;
+	CHECK(mdp.reg[(VIG(0) + 0x1000) / 4] == 0x237ff && mdp.reg[(VIG(1) + 0x1004) / 4] == 0x03020001 &&
+	    mdp.reg[(VIG(1) + 0x104c) / 4] == 0xfc800000 && SHOWN(0, 0) == 0x237ff && SHOWN(0, 0x4c) == 0xfc800000, "back: %#x %#x", SHOWN(0, 0),
+	    SHOWN(0, 0x4c));
+	writes = dd_model.format_writes;
+	CHECK(!hakios_dd_show_half(frame_half, FRAME_W, FRAME_H, 6528) && dd_model.format_writes == writes, "not tried again");
+	CHECK(hakios_dd_show(frame_8bit, FRAME_W, FRAME_H, 3264) && SHOWN(0, 0) == 0x237ff && SHOWN(0, 0x5c) == 3264, "8 bits go on");
+	CHECK(m.errors == 0, "%s", m.error);
+}
+
+static void
+half_not_kept(void)
+{
+	direct_phone("backlight=2 bl_level=500 hdr=2");
+	CHECK(hakios_dd_show(frame_8bit, FRAME_W, FRAME_H, 3264), "8 bits first");
+	dd_model.forgets = true;
+	refused("did not keep");
+}
+
+static void
+half_faults(void)
+{
+	direct_phone("backlight=2 bl_level=500 hdr=2");
+	dd_model.faults = true;
+	refused("SMMU faulted");
+}
+
+static void
+half_stops(void)
+{
+	direct_phone("backlight=2 bl_level=500 hdr=2");
+	dd_model.stops = true;
+	refused("frames stopped");
+}
+
+static void
+half_flush_not_taken(void)
+{
+	direct_phone("backlight=2 bl_level=500 hdr=2");
+	dd_model.deaf_half = true;
+	refused("flush was not taken");
+}
+
+static void
+half_other_format(void)
+{
+	direct_phone("backlight=2 bl_level=500 hdr=2");
+	mdp.reg[(VIG(1) + 0x1000) / 4] = 0x277ff;
+	CHECK(!hakios_dd_show_half(frame_half, FRAME_W, FRAME_H, 6528) && logged("not the format that was expected"), "%s", log_text);
+	CHECK(dd_model.format_writes == 0 && dd_model.flushes == 0, "nothing written");
+	CHECK(m.errors == 0, "%s", m.error);
+}
+
+/* ---- display-space layer composition (comp_core.h + hakios_dd_show ping-pong) ---- */
+
+static uint32_t
+ref_over(uint32_t s, uint32_t d)
+{
+	uint32_t a = s >> 24, k = 255u - a;
+
+	if (a == 255u) {
+		return s;
+	}
+	if (a == 0u && (s & 0xffffffu) == 0u) {
+		return d;
+	}
+	uint32_t rb = (s & 0xff00ffu) + ((((d & 0xff00ffu) * k + 0x800080u) >> 8) & 0xff00ffu);
+	uint32_t ga = ((s >> 8) & 0xff00ffu) + (((((d >> 8) & 0xff00ffu) * k + 0x800080u) >> 8) & 0xff00ffu);
+
+	return (rb & 0xff00ffu) | ((ga & 0xff00ffu) << 8);
+}
+
+/* Bit-exact match with over() for every alpha 0..255, additive alpha=0, tails, and opaque never reads bot. */
+static void
+comp_blend_exact(void)
+{
+	uint32_t bot[320], top[320], out[320];
+
+	for (unsigned i = 0; i < 320; i++) {
+		bot[i] = 0xff000000u | ((i * 37u & 0xffu) << 16) | ((i * 73u & 0xffu) << 8) | (i * 19u & 0xffu);
+		if (i < 16) {
+			top[i] = 0u;                                    /* all-transparent 4-px blocks */
+		} else if (i < 32) {
+			top[i] = 0xff000000u | (i << 16) | (i << 8) | i;/* all-opaque 4-px blocks */
+		} else if (i < 40) {
+			top[i] = 0x00102030u;                           /* additive premultiplied alpha=0, non-zero RGB */
+		} else if (i < 296) {
+			uint32_t a = i - 40u;                           /* every alpha 0..255 */
+			uint32_t r = a * 200u / 255u, g = a * 100u / 255u, b = a * 50u / 255u;
+
+			top[i] = (a << 24) | (r << 16) | (g << 8) | b;
+		} else {
+			top[i] = (i & 1u) ? 0u : 0xff112233u;           /* mixed block */
+		}
+	}
+	const uint32_t lengths[] = { 1, 2, 3, 4, 5, 7, 15, 31, 319, 320 };
+
+	for (unsigned neon = 0; neon < 2; neon++) {
+		for (unsigned li = 0; li < sizeof(lengths) / sizeof(lengths[0]); li++) {
+			uint32_t n = lengths[li];
+			struct comp_stats st = { 0, 0, 0 };
+
+			memset(out, 0xaa, sizeof(out));
+			comp_blend_row(out, bot, top, n, neon != 0, &st);
+			CHECK(st.px_opaque + st.px_transparent + st.px_blended == n, "counts sum %llu != %u",
+			    (unsigned long long)(st.px_opaque + st.px_transparent + st.px_blended), n);
+			for (uint32_t i = 0; i < n; i++) {
+				uint32_t want = ref_over(top[i], bot[i]);
+
+				CHECK(out[i] == want, "neon=%u n=%u i=%u: got %#x want %#x (top %#x bot %#x)",
+				    neon, n, i, out[i], want, top[i], bot[i]);
+			}
+		}
+	}
+	/* All-opaque row with bot == NULL: proves the opaque fast path never reads bottom memory. */
+	{
+		uint32_t opaque_top[19], opaque_out[19];
+		struct comp_stats st = { 0, 0, 0 };
+
+		for (unsigned i = 0; i < 19; i++) {
+			opaque_top[i] = 0xff000000u | (i * 0x010203u);
+		}
+		comp_blend_row(opaque_out, NULL, opaque_top, 19, true, &st);
+		CHECK(memcmp(opaque_out, opaque_top, sizeof(opaque_top)) == 0 && st.px_opaque == 19 &&
+		    st.px_transparent == 0 && st.px_blended == 0, "opaque fast path touched bot or miscounted");
+	}
+}
+
+/* Sub-rect bottom (Weather 660x660 -> 72,885 inside 804 wide) and sub-rect top overlays. */
+static void
+comp_subrects(void)
+{
+	uint32_t bot[FRAME_W], top[FRAME_W], out[FRAME_W];
+	struct comp_stats st = { 0, 0, 0 };
+
+	for (uint32_t x = 0; x < FRAME_W; x++) {
+		bot[x] = 0xff102030u + x;
+		top[x] = (x >= 100u && x < 700u) ? 0u : 0xffaa5500u;
+	}
+	comp_blend_row_bot_subrect(out, bot, 72u, 732u, top, FRAME_W, true, &st);
+	for (uint32_t x = 0; x < FRAME_W; x++) {
+		uint32_t want = (x >= 72u && x < 732u) ? ref_over(top[x], bot[x - 72u]) : top[x];
+
+		CHECK(out[x] == want, "bot subrect x=%u: %#x != %#x", x, out[x], want);
+	}
+	CHECK(st.px_opaque + st.px_transparent + st.px_blended == FRAME_W, "bot subrect stats");
+
+	/* Row outside bottom vertical span: copies top verbatim. */
+	memset(&st, 0, sizeof(st));
+	comp_blend_row_bot_subrect(out, NULL, 72u, 732u, top, FRAME_W, true, &st);
+	CHECK(memcmp(out, top, sizeof(top)) == 0 && st.px_opaque == FRAME_W, "outside bot span");
+
+	/* Top sub-rect [100, 305) over full-screen bottom. */
+	memset(&st, 0, sizeof(st));
+	uint32_t sub_top[205];
+	for (uint32_t i = 0; i < 205; i++) {
+		sub_top[i] = (i < 50u) ? 0x80402010u : (i < 150u) ? 0xff00ff00u : 0u;
+	}
+	comp_blend_row_top_subrect(out, bot, sub_top, 100u, 305u, FRAME_W, true, &st);
+	for (uint32_t x = 0; x < FRAME_W; x++) {
+		uint32_t want = (x >= 100u && x < 305u) ? ref_over(sub_top[x - 100u], bot[x]) : bot[x];
+
+		CHECK(out[x] == want, "top subrect x=%u: %#x != %#x", x, out[x], want);
+	}
+	CHECK(st.px_opaque + st.px_transparent + st.px_blended == FRAME_W, "top subrect stats");
+}
+
+/* Display-space YCbCr 420f/420v + BGRA: opaque skips YUV, transparent outputs exact BT.601 RGB, translucent blends. */
+static void
+comp_yuv_over(void)
+{
+	struct comp_yuv_tables full, video;
+	uint8_t yl[32], cl[32];
+	uint32_t col_map[64], top[64], out[64];
+	struct comp_stats st = { 0, 0, 0 };
+
+	comp_yuv_init(&full, false);
+	comp_yuv_init(&video, true);
+	for (unsigned i = 0; i < 32; i++) {
+		yl[i] = (uint8_t)(16u + i * 7u);
+		cl[i] = (i & 1u) ? 160u : 100u;         /* Cb=100, Cr=160 */
+	}
+	for (unsigned x = 0; x < 64; x++) {
+		uint32_t lx = x / 2u;
+		uint32_t c2 = (lx / 2u) * 2u;
+
+		col_map[x] = lx | (c2 << 16);
+		if (x < 16u || x >= 48u) {
+			top[x] = 0xff123456u;           /* opaque bars outside/over video */
+		} else if (x < 40u) {
+			top[x] = 0u;                    /* transparent video hole */
+		} else {
+			top[x] = 0x80402010u;           /* translucent subtitle/control */
+		}
+	}
+	comp_blend_yuv_row(out, &full, yl, cl, col_map, 8u, 56u, top, 64u, &st);
+	CHECK(st.px_opaque == 32u && st.px_transparent == 24u && st.px_blended == 8u,
+	    "420f counts: %llu %llu %llu", (unsigned long long)st.px_opaque, (unsigned long long)st.px_transparent,
+	    (unsigned long long)st.px_blended);
+	for (unsigned x = 0; x < 64; x++) {
+		uint32_t want;
+
+		if (x < 16u || x >= 48u) {
+			want = 0xff123456u;
+		} else {
+			uint32_t yuv_px = comp_yuv_pixel(&full, yl, cl, col_map[x]);
+			want = top[x] == 0u ? yuv_px : ref_over(top[x], yuv_px);
+		}
+		CHECK(out[x] == want, "420f x=%u: %#x != %#x", x, out[x], want);
+	}
+	/* Standalone video-range 420v without top layer: black margins, YUV inside [8, 56). */
+	memset(&st, 0, sizeof(st));
+	comp_blend_yuv_row(out, &video, yl, cl, col_map, 8u, 56u, NULL, 64u, &st);
+	for (unsigned x = 0; x < 64; x++) {
+		uint32_t want = (x >= 8u && x < 56u) ? comp_yuv_pixel(&video, yl, cl, col_map[x]) : 0xff000000u;
+
+		CHECK(out[x] == want, "420v solo x=%u: %#x != %#x", x, out[x], want);
+	}
+}
+
+static uint8_t comp_buf2[(FRAME_H + 4) * 3264] __attribute__((aligned(4096)));
+
+/* End-to-end ping-pong through backlight.c's real hakios_dd_show() + SMMU model: 0 remaps after warmup. */
+static void
+comp_dd_pingpong(void)
+{
+	uint8_t *bufs[2] = { frame_8bit, comp_buf2 };
+	uint32_t bot_row[FRAME_W], top_row[FRAME_W];
+	struct comp_stats st = { 0, 0, 0 };
+	unsigned remaps_after_warmup;
+
+	direct_phone("backlight=2 bl_level=500");
+	for (uint32_t x = 0; x < FRAME_W; x++) {
+		bot_row[x] = 0xff224466u;
+		top_row[x] = (x < 60u || x >= FRAME_W - 60u) ? 0xff111111u : 0u;
+	}
+	for (unsigned frame = 0; frame < 6; frame++) {
+		uint8_t *dst = bufs[frame & 1u];
+
+		for (uint32_t y = 0; y < FRAME_H; y++) {
+			comp_blend_row((uint32_t *)(dst + (size_t)y * 3264u), bot_row, top_row, FRAME_W, true, &st);
+		}
+		CHECK(hakios_dd_show(dst, FRAME_W, FRAME_H, 3264u), "frame %u shown: %s", frame, log_text);
+		CHECK(SHOWN(0, 0x5c) == 3264u && SHOWN(0, 0) == 0x237ff, "frame %u pipe regs", frame);
+		CHECK(walk(SHOWN(0, 0x4c)) == (uintptr_t)dst, "frame %u row 0 mapped", frame);
+		CHECK(walk(SHOWN(0, 0x4c) + 3264u * (FRAME_H - 1u)) == (uintptr_t)dst + 3264u * (FRAME_H - 1u),
+		    "frame %u last row mapped", frame);
+		if (frame == 1) {
+			remaps_after_warmup = dd.remaps;
+		} else if (frame > 1) {
+			CHECK(dd.remaps == remaps_after_warmup, "frame %u remapped (%u != %u)", frame, dd.remaps, remaps_after_warmup);
+		}
+	}
+	CHECK(st.px_blended == 0 && st.px_opaque > 0 && st.px_transparent > 0, "pingpong skipped all blending");
+	hakios_dd_off();
+	CHECK(SHOWN(0, 0x4c) == 0xfc800000 && m.errors == 0, "clean fallback to UEFI framebuffer: %s", m.error);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1090,6 +1650,11 @@ main(int argc, char **argv)
 		{ "automatic_from_boot_arg", automatic_from_boot_arg }, { "soft_quiesce", soft_quiesce },
 		{ "colour", colour }, { "colour_shares", colour_shares }, { "colour_not_taken", colour_not_taken }, { "colour_turned_off", colour_turned_off },
 		{ "colour_other_board", colour_other_board },
+		{ "direct_as_before", direct_as_before }, { "half_frames", half_frames }, { "scan_slow", scan_slow }, { "half_edr", half_edr }, { "half_raw", half_raw },
+		{ "half_not_kept", half_not_kept }, { "half_faults", half_faults }, { "half_stops", half_stops },
+		{ "half_flush_not_taken", half_flush_not_taken }, { "half_other_format", half_other_format },
+		{ "comp_blend_exact", comp_blend_exact }, { "comp_subrects", comp_subrects },
+		{ "comp_yuv_over", comp_yuv_over }, { "comp_dd_pingpong", comp_dd_pingpong },
 	};
 
 	if (argc < 2) {

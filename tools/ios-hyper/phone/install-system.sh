@@ -108,7 +108,10 @@ isz=$(stat -c %s "$IMG")
 [ $((isz % 4096)) = 0 ] || die "$IMG is not whole 4 KB blocks"
 [ "$isz" -lt "$STORE" ] || die "$IMG ($isz bytes) reaches iOS's data area at $STORE"
 [ "$(adb get-state 2>/dev/null | tr -d '\r')" = device ] || die "no phone in HyperOS on adb"
-[ "$(ad shell getprop ro.product.device)" = popsicle ] || die "this is not a Xiaomi 17 Pro Max (popsicle)"
+case "$(ad shell getprop ro.product.device)" in
+popsicle|pandora) ;;
+*) die "this is not a Xiaomi 17 Pro Max (popsicle) or 17 Pro (pandora)" ;;
+esac
 [ "$(su_ 'id -u')" = 0 ] || die "no root for the shell (grant \"Shell\" in KernelSU/Magisk)"
 status=$(su_ 'gsi_tool status' | sed -n 1p)
 [ "$status" != installed ] || die "this phone already has a DSU (gsi_tool status: installed). To put a new system image on it and keep iOS's data: tools/ios-hyper/phone/update-system.py. To replace it (iOS's data goes with it): adb shell su -c 'gsi_tool wipe', then run this again"

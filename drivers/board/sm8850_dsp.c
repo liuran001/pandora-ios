@@ -2,6 +2,12 @@
  * sm8850_dsp.c (popsicle, 2026-11-23): the SM8850 remote processors -- the modem's start (mpss=1 / cell=1) and, dormant
  * here, the audio DSP -- on upstream's 12377 kernel, made by Desktop/XiaomiOS/work/port-cell27.py from our iOS 16.5
  * hakios.adsp.c. Board feature "modem-sm8850". Edit the script, not this file.
+ *
+ * (2026-12-21) The Xiaomi 17 Pro (pandora, board "pandora") refuses popsicle's speaker graph at GRAPH_START. On that
+ * board only (is_pandora()) the speakers' path takes the DEEP_BUFFER graph of sm8850_adsp_deep.h instead (32-bit q31,
+ * two TDM slots at 3.072 MHz, its calibration out of band), with the amplifiers' PLL set for that clock (cs35l43.c),
+ * and a call's RX graph is started subgraph by subgraph -- as found on a real pandora (docs/pandora/STATUS.md of the
+ * pandora branch, 2026-12-17..19). Every other board runs exactly what it ran before.
  */
 /*
  * The audio DSP of the POCO X5 Pro (redwood), started, and spoken to: step 1 of sound. Every
@@ -97,6 +103,7 @@
 #include <sys/errno.h>
 #include <sys/kauth.h>
 #include <sys/stat.h>
+#include <sys/proc.h>          /* (voice_rec.h: proc_selfname) */
 #include <sys/systm.h>
 #include <sys/uio.h>
 #include <sys/vnode.h>
@@ -105,6 +112,8 @@
 #include <vm/vm_kern_xnu.h>          /* (12377: kmem_alloc, KMA_*) */
 #include <sys/board/audio.h>
 #include <sys/board/input.h>
+
+#include "board.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
@@ -166,6 +175,23 @@ void hakios_cs35l43_speakerphone(bool on, int32_t volume, uint32_t ear_gain);   
 bool hakios_cs35l43_start_only(int32_t volume, unsigned mask);
 void hakios_cs35l43_stop(void);
 void hakios_cs35l43_quiesce(void);
+
+/*
+ * (2026-12-21) The Xiaomi 17 Pro (board "pandora"): its speakers' path is the DEEP_BUFFER graph (sm8850_adsp_deep.h), not
+ * popsicle's, and its calls' RX graph is started subgraph by subgraph (see the top of this file). Decided once.
+ */
+static bool
+is_pandora(void)
+{
+	static int pandora = -1;
+
+	if (pandora < 0) {
+		const struct hakios_board *board = hakios_board();
+
+		pandora = board != NULL && board->name != NULL && strcmp(board->name, "pandora") == 0;
+	}
+	return pandora != 0;
+}
 
 static void
 say_line(const char *line, bool aloud)
@@ -3822,6 +3848,8 @@ static struct {
 	volatile uint32_t awaited;              /* the token of the question waited for: other answers are said, not taken */
 } gpr;
 
+static bool vrec_event(uint32_t port, uint32_t opcode, const uint8_t *payload, uint32_t bytes);  /* voice_rec.h */
+
 static void
 gpr_input(const uint8_t *data, uint32_t length)
 {
@@ -3836,6 +3864,9 @@ gpr_input(const uint8_t *data, uint32_t length)
 	if (size < sizeof(header) || size > length) {
 		printf("adsp: gpr: a packet with a header of %u bytes in %u: dropped\n", size, length);
 		return;
+	}
+	if (vrec_event(header[3], header[5], data + size, length - size)) {
+		return;                 /* (a call's tap: not the speakers' or the microphone's) */
 	}
 	if ((header[5] == DATA_CMD_RSP_WR_SH_MEM_EP_DATA_BUFFER_DONE || header[5] == DATA_CMD_RSP_WR_SH_MEM_EP_DATA_BUFFER_DONE_V2) &&
 	    length >= size + 16) {
@@ -3862,6 +3893,24 @@ gpr_input(const uint8_t *data, uint32_t length)
 		gpr.read_total += done[4];
 		__asm__ volatile ("dmb ish" ::: "memory");
 		gpr.read++;
+		return;
+	}
+	if (gpr.awaited != 0 && header[4] != gpr.awaited && is_pandora()) {
+		/* (pandora, 2026-12-20) the whole payload: in a call the APM sends text here ("[TF-NOSOUND] ...") */
+		uint32_t w[48] = { 0 };
+		uint32_t n = MIN(length - size, (uint32_t)sizeof(w));
+		char txt[160];
+		unsigned t = 0;
+
+		memcpy(w, data + size, n);
+		for (unsigned i = 0; i < n && t < sizeof(txt) - 1; i++) {
+			unsigned char c = ((const unsigned char *)w)[i];
+
+			txt[t++] = (c >= 0x20 && c < 0x7f) ? (char)c : '.';
+		}
+		txt[t] = 0;
+		tell("adsp: gpr: a late answer (token %#x, not %#x): opcode %#x, %u bytes: %#x %#x %#x %#x \"%s\"\n", header[4],
+		    gpr.awaited, header[5], length - size, w[0], w[1], w[2], w[3], txt);
 		return;
 	}
 	if (gpr.awaited != 0 && header[4] != gpr.awaited) {
@@ -3931,6 +3980,7 @@ gpr_ask(uint32_t src_port, uint32_t dest_port, uint32_t opcode, const void *payl
  * (APM_PARAM_ID_SUB_GRAPH_LIST). Each is answered by GPR_BASIC_RSP_RESULT: the opcode, then the status (0: done).
  */
 #include "sm8850_adsp_graph.h"
+#include "sm8850_adsp_deep.h"           /* (pandora's speakers' graph, is_pandora(): in the repository, not the phone's) */
 
 #define APM_CMD_GRAPH_OPEN              0x01001000u
 #define APM_CMD_GRAPH_CLOSE             0x01001004u
@@ -3964,6 +4014,7 @@ graph_command(uint32_t src_port, uint32_t opcode, const char *what, const void *
 }
 
 #define GRAPH_PARTS     (sizeof(adsp_spk_graph_parts) / sizeof(adsp_spk_graph_parts[0]))
+#define DEEP_SGS        (sizeof(adsp_spk_deep_sgs) / sizeof(adsp_spk_deep_sgs[0]))     /* (pandora) */
 
 /* the subgraphs of mask (bit n: the graph's part n), with the links between them, opened, then closed */
 static bool
@@ -4069,6 +4120,60 @@ graph_try(uint32_t src_port)
 #define PLAY_PERIOD_BYTES               (960u * 4)      /* 20 ms of two 16-bit channels at 48 kHz */
 #define PLAY_PERIODS                    (PLAY_BYTES / 4096)     /* a page each */
 
+/*
+ * (2026-12-21) pandora's (is_pandora()) DEEP_BUFFER graph instead: the primary TDM at two slots of 32 bits (3.072 MHz, its
+ * tree's qcom,tdm-max-slots = 2; at 6.144 MHz the graph's START is refused), the shared memory endpoint 0x4001, and
+ * 32-bit q31 samples: a period of 20 ms is 7680 bytes, one every 8 KB of the first 64 KB; the calibration, too large
+ * for a message (7128 bytes: no answer in band), goes to the DSP through the 64 KB after them (graph_command_oob()).
+ * The microphones' memory (rec_try) keeps PLAY_BYTES and PLAY_PERIODS on every board; with pandora's speakers it
+ * joins their mapping after these 128 KB.
+ */
+#define DEEP_TDM_BIT_CLOCK              3072000u
+#define DEEP_WR_EP_IID                  0x4001u /* MODULE_ID_WR_SHARED_MEM_EP in the DEEP_BUFFER graph */
+#define DEEP_PLAY_BYTES                 (128u << 10)
+#define DEEP_PERIOD_BYTES               (960u * 8)      /* 20 ms of two 32-bit (q31) channels at 48 kHz */
+#define DEEP_PERIODS                    8u
+#define DEEP_PERIOD_STRIDE              8192u
+#define DEEP_OOB_OFF                    0x10000u        /* graph_command_oob()'s payload: up to DEEP_PLAY_BYTES */
+
+/* the primary TDM's bit clock, for the speakers and for a call */
+static uint32_t
+tdm_bit_clock(void)
+{
+	return is_pandora() ? DEEP_TDM_BIT_CLOCK : TDM_BIT_CLOCK;
+}
+
+/* the speakers' shared memory endpoint, memory, period (what is sent of it, and how far apart) and periods */
+static uint32_t
+spk_wr_ep_iid(void)
+{
+	return is_pandora() ? DEEP_WR_EP_IID : SPK_WR_EP_IID;
+}
+
+static uint32_t
+spk_bytes(void)
+{
+	return is_pandora() ? DEEP_PLAY_BYTES : PLAY_BYTES;
+}
+
+static uint32_t
+spk_period_bytes(void)
+{
+	return is_pandora() ? DEEP_PERIOD_BYTES : PLAY_PERIOD_BYTES;
+}
+
+static uint32_t
+spk_period_stride(void)
+{
+	return is_pandora() ? DEEP_PERIOD_STRIDE : 4096u;
+}
+
+static uint32_t
+spk_periods(void)
+{
+	return is_pandora() ? DEEP_PERIODS : PLAY_PERIODS;
+}
+
 static const int16_t tone_1khz[48] = {
 	0, 428, 848, 1254, 1638, 1995, 2317, 2600, 2838, 3028, 3165, 3249, 3277, 3249, 3165, 3028, 2838, 2600, 2317, 1995,
 	1638, 1254, 848, 428, 0, -428, -848, -1254, -1638, -1995, -2317, -2600, -2838, -3028, -3165, -3249, -3277, -3249,
@@ -4122,9 +4227,9 @@ static uint32_t play_group = ~0u;
 static uint64_t *play_l3;              /* our level-3 table (2 MB from PLAY_IOVA), while the mapping is up */
 static bool play_shared;                /* the touch screen's bank shared (hakios_touch_smmu_share), not one of ours */
 
-/* our pages behind PLAY_IOVA for stream 0x1001 (mask 0x80), as hakios.pcie.c's step_dma() sets its bank up */
+/* our pages (bytes of them) behind PLAY_IOVA for stream 0x1001 (mask 0x80), as hakios.pcie.c's step_dma() sets its bank up */
 static bool
-play_smmu_on(vm_offset_t memory)
+play_smmu_on(vm_offset_t memory, uint32_t bytes)
 {
 	vm_offset_t tpage = 0;
 	uint64_t *table, tables;
@@ -4137,7 +4242,7 @@ play_smmu_on(vm_offset_t memory)
 	tables = kvtophys(tpage);
 	table[(PLAY_IOVA >> 30) & 3] = kvtophys(tpage + 0x1000) | 3;
 	table[0x200 + ((PLAY_IOVA >> 21) & 0x1ff)] = kvtophys(tpage + 0x2000) | 3;
-	for (uint32_t off = 0; off < PLAY_BYTES; off += 0x1000) {
+	for (uint32_t off = 0; off < bytes; off += 0x1000) {
 		/* page, attribute 0, read/write, inner shareable, access flag */
 		table[0x400 + (((PLAY_IOVA + off) >> 12) & 0x1ff)] = kvtophys(memory + off) | 3 | 1u << 6 | 3u << 8 | 1u << 10;
 	}
@@ -4243,7 +4348,8 @@ play_smmu_off(void)
 /* What a playback holds while it runs (play_up() to play_down()): one at a time. */
 static struct {
 	bool up, core_voted, clocked, opened, started, amps;
-	uint32_t src_port, handle, list[5 + GRAPH_PARTS], list_size, old_cfg[4], sent, written0;
+	uint32_t src_port, handle, list[5 + (GRAPH_PARTS > DEEP_SGS + 1 ? GRAPH_PARTS : DEEP_SGS + 1)], list_size, old_cfg[4], sent,
+	    written0;
 	vm_offset_t tlmm, memory;
 } playing;
 
@@ -4251,6 +4357,120 @@ static struct {
 static const unsigned play_pins[4] = { 122, 125, 123, 124 };
 
 static void play_down(void);
+
+/*
+ * (pandora) An APM command with its payload in our shared memory (out of band), as GSL sends its larger SET_CFGs:
+ * apm_cmd_header {the payload's address low, high, the memory map's handle, its size}. The DEEP_BUFFER graph's 7128
+ * bytes of calibration had no answer in band (graph_command(), 2026-12-17). The payload goes at DEEP_OOB_OFF, after the
+ * periods.
+ */
+static bool
+graph_command_oob(uint32_t src_port, uint32_t opcode, const char *what, const void *params, uint32_t size)
+{
+	uint32_t header[4];
+	uint64_t address = PLAY_DSP_ADDRESS + DEEP_OOB_OFF;
+
+	if (size > DEEP_PLAY_BYTES - DEEP_OOB_OFF || playing.memory == 0 || playing.handle == 0) {
+		tell("adsp: %u: graph: %s (%u bytes, OOB): no room for it\n", step, what, size);
+		return false;
+	}
+	memcpy((void *)(playing.memory + DEEP_OOB_OFF), params, size);
+	flush_dcache64((addr64_t)(vm_offset_t)(playing.memory + DEEP_OOB_OFF), size, FALSE);
+	settle();
+	header[0] = (uint32_t)address;
+	header[1] = (uint32_t)(address >> 32);
+	header[2] = playing.handle;
+	header[3] = size;
+	if (!gpr_ask(src_port, GPR_APM_IID, opcode, header, sizeof(header), 2000)) {
+		tell("adsp: %u: graph: %s (%u bytes, OOB): NO ANSWER\n", step, what, size);
+		return false;
+	}
+	if (gpr.opcode != GPR_BASIC_RSP_RESULT || gpr.length < 8 || gpr.words[0] != opcode) {
+		tell("adsp: %u: graph: %s: an answer of another kind (opcode %#x, %u bytes: %#x %#x)\n", step, what, gpr.opcode,
+		    gpr.length, gpr.length >= 4 ? gpr.words[0] : 0, gpr.length >= 8 ? gpr.words[1] : 0);
+		return false;
+	}
+	tell("adsp: %u: graph: %s (%u bytes, OOB): %s (status %#x)\n", step, what, size, gpr.words[1] == 0 ? "DONE" : "REFUSED",
+	    gpr.words[1]);
+	return gpr.words[1] == 0;
+}
+
+/*
+ * (pandora) The DEEP_BUFFER graph opened and set up, as data-a-live (ShueiTsuki/data-a-live, the Xiaomi 17 Pro on iOS 16)
+ * sets it up: its calibration (out of band), the stream's MFC 0x40b6, the shared memory endpoint 0x4001 and the TDM
+ * endpoint 0x4023 (48 kHz, 32 bits, two channels), the TDM interface (two slots), the PCM decoder's and converter's
+ * output (0x4003, 0x4004: 32-bit q31), SPR 0x4163's path end and session time, the volume 0x401f at unity and unmuted
+ * (with 0x437e: refused, 0x1, on pandora 2026-12-17, and nothing hangs on it). What is refused but the open is said and
+ * gone past, as for popsicle's graph.
+ */
+static bool
+play_deep_open(uint32_t src_port)
+{
+	if (!(playing.opened = graph_command(src_port, APM_CMD_GRAPH_OPEN, "open (deep buffer)", adsp_spk_deep_open,
+	    sizeof(adsp_spk_deep_open)))) {
+		return false;
+	}
+	graph_command_oob(src_port, APM_CMD_SET_CFG, "calibration (deep buffer)", adsp_spk_deep_cfg, sizeof(adsp_spk_deep_cfg));
+	{
+		/* the stream's MFC 0x40b6: 48 kHz, 32 bits, two channels */
+		uint32_t mfc[7] = { 0x40b6u, 0x08001024u, 12, 0, 48000u, 32u | 2u << 16, 1u | 2u << 16 };
+
+		graph_command(src_port, APM_CMD_SET_CFG, "stream MFC (deep buffer)", mfc, sizeof(mfc));
+	}
+	{
+		/* the shared memory endpoint 0x4001: {fixed point, PCM, 18 bytes} + {48000, 32 bits, LSB aligned, 32, q31, little endian, 2, FL FR} */
+		uint32_t mf[12] = { DEEP_WR_EP_IID, PARAM_ID_MEDIA_FORMAT, 30, 0, 1, 0x09001000u, 18, 48000u,
+			            32u | 1u << 16, 32u | 31u << 16, 1u | 2u << 16, 1u | 2u << 8 };
+
+		graph_command(src_port, APM_CMD_SET_CFG, "the endpoint's media format (deep buffer)", mf, sizeof(mf));
+	}
+	{
+		/* the TDM endpoint 0x4023: 48 kHz, 32 bits, two channels */
+		uint32_t tmf[7] = { 0x4023u, 0x08001017u, 12, 0, 48000u, 32u | 2u << 16, 1u };
+
+		graph_command(src_port, APM_CMD_SET_CFG, "the TDM endpoint's media format (deep buffer)", tmf, sizeof(tmf));
+	}
+	graph_command(src_port, APM_CMD_SET_CFG, "the TDM interface (deep buffer)", adsp_spk_deep_tdm, sizeof(adsp_spk_deep_tdm));
+	{
+		/* the PCM decoder 0x4003 and converter 0x4004: 32 bits, q31, deinterleaved unpacked */
+		uint32_t of[2 * (4 + 8)];
+
+		for (unsigned m = 0; m < 2; m++) {
+			uint32_t *p = of + 12 * m;
+
+			p[0] = m == 0 ? 0x4003u : 0x4004u;
+			p[1] = 0x08001008u;
+			p[2] = 30;
+			p[3] = 0;
+			p[4] = 1;
+			p[5] = 0x09001000u;
+			p[6] = 18;
+			p[7] = 32u | 1u << 16;
+			p[8] = 32u | 31u << 16;
+			p[9] = 1u | 3u << 16;
+			p[10] = 0u | 2u << 16;
+			p[11] = 1u | 2u << 8;
+		}
+		graph_command(src_port, APM_CMD_SET_CFG, "the PCM decoder's and converter's output format (deep buffer)", of, sizeof(of));
+	}
+	{
+		/* SPR 0x4163: its path ends at the TDM endpoint; its session time reset */
+		uint32_t spr[5] = { 0x4163u, 0x080010C4u, 4, 0, 0x4023u };
+		uint32_t sprr[5] = { 0x4163u, 0x08001B07u, 4, 0, 1u };
+
+		graph_command(src_port, APM_CMD_SET_CFG, "SPR path end (deep buffer)", spr, sizeof(spr));
+		graph_command(src_port, APM_CMD_SET_CFG, "SPR session time reset (deep buffer)", sprr, sizeof(sprr));
+	}
+	{
+		/* the volume 0x401f: unity gain, not muted; the speaker's device volume 0x437e: not muted */
+		uint32_t vol[15] = { 0x401fu, 0x08001035u, 4, 0, 0x2000u,
+			             0x401fu, 0x08001036u, 4, 0, 0,
+			             0x437eu, 0x08001036u, 4, 0, 0 };
+
+		graph_command(src_port, APM_CMD_SET_CFG, "volume unmute (deep buffer)", vol, sizeof(vol));
+	}
+	return true;
+}
 
 /*
  * Everything up to the first sample: pins, PRM, our memory through the SMMU and on the APM, the graph opened,
@@ -4261,6 +4481,8 @@ static bool
 play_up(uint32_t src_port, uint32_t amp_gain, bool tone)
 {
 	uint32_t core = PRM_HW_CORE_LPASS, subgraphs = 0;
+	uint32_t bytes = spk_bytes(), stride = spk_period_stride(), periods = spk_periods();
+	bool deep = is_pandora();               /* (pandora: the DEEP_BUFFER graph, see sm8850_adsp_deep.h) */
 
 	if (playing.up) {
 		return false;
@@ -4270,9 +4492,15 @@ play_up(uint32_t src_port, uint32_t amp_gain, bool tone)
 	playing.src_port = src_port;
 	playing.list[0] = GPR_APM_IID;
 	playing.list[1] = APM_PARAM_ID_SUB_GRAPH_LIST;
-	for (unsigned p = 0; p < GRAPH_PARTS; p++) {
-		if (adsp_spk_graph_parts[p].to == 0) {
-			playing.list[5 + subgraphs++] = adsp_spk_graph_parts[p].subgraph;
+	if (deep) {
+		for (unsigned p = 0; p < DEEP_SGS; p++) {
+			playing.list[5 + subgraphs++] = adsp_spk_deep_sgs[p];
+		}
+	} else {
+		for (unsigned p = 0; p < GRAPH_PARTS; p++) {
+			if (adsp_spk_graph_parts[p].to == 0) {
+				playing.list[5 + subgraphs++] = adsp_spk_graph_parts[p].subgraph;
+			}
 		}
 	}
 	playing.list[4] = subgraphs;
@@ -4297,36 +4525,44 @@ play_up(uint32_t src_port, uint32_t amp_gain, bool tone)
 
 	playing.core_voted = prm_command(PRM_CMD_REQUEST_HW_RSC, PARAM_ID_RSC_HW_CORE, &core, 1, "the LPASS core voted for");
 	{
-		uint32_t words[5] = { 1, CLOCK_PRI_TDM_IBIT, TDM_BIT_CLOCK, 4, 0 };
+		uint32_t words[5] = { 1, CLOCK_PRI_TDM_IBIT, tdm_bit_clock(), 4, 0 };
 
 		playing.clocked = prm_command(PRM_CMD_REQUEST_HW_RSC, PARAM_ID_RSC_AUDIO_HW_CLK, words, 5,
-		    "the primary TDM bit clock at 6.144 MHz");
+		    deep ? "the primary TDM bit clock at 3.072 MHz" : "the primary TDM bit clock at 6.144 MHz");
 	}
 
 	/* (the memory is taken once per run and kept: the DSP may still look at it after a stop) */
 	static vm_offset_t memory;
 	if (memory == 0 &&
-	    kmem_alloc(kernel_map, &memory, PLAY_BYTES, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+	    kmem_alloc(kernel_map, &memory, bytes, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 		memory = 0;
 		tell("adsp: %u: play: no memory\n", step);
 		goto fail;
 	}
 	playing.memory = memory;
-	/* every period the tone, whole cycles (20 ms = 20 of them), both channels; or silence */
-	for (uint32_t period = 0; period < PLAY_PERIODS; period++) {
-		int16_t *s = (int16_t *)(memory + 4096 * period);
+	/* every period the tone, whole cycles (20 ms = 20 of them), both channels; or silence (pandora: 32-bit q31) */
+	for (uint32_t period = 0; period < periods; period++) {
+		if (deep) {
+			int32_t *s = (int32_t *)(memory + stride * period);
 
-		for (uint32_t f = 0; f < 960; f++) {
-			s[2 * f] = s[2 * f + 1] = tone ? tone_1khz[f % 48] : 0;
+			for (uint32_t f = 0; f < 960; f++) {
+				s[2 * f] = s[2 * f + 1] = tone ? (int32_t)tone_1khz[f % 48] * 65536 : 0;
+			}
+		} else {
+			int16_t *s = (int16_t *)(memory + stride * period);
+
+			for (uint32_t f = 0; f < 960; f++) {
+				s[2 * f] = s[2 * f + 1] = tone ? tone_1khz[f % 48] : 0;
+			}
 		}
 	}
-	flush_dcache64((addr64_t)memory, PLAY_BYTES, FALSE);
+	flush_dcache64((addr64_t)memory, bytes, FALSE);
 	settle();
-	if (!play_smmu_on(memory)) {
+	if (!play_smmu_on(memory, bytes)) {
 		goto fail;
 	}
 	{
-		uint32_t map[5] = { 3u | 1u << 16, 0, (uint32_t)PLAY_DSP_ADDRESS, (uint32_t)(PLAY_DSP_ADDRESS >> 32), PLAY_BYTES };
+		uint32_t map[5] = { 3u | 1u << 16, 0, (uint32_t)PLAY_DSP_ADDRESS, (uint32_t)(PLAY_DSP_ADDRESS >> 32), bytes };
 
 		if (!gpr_ask(src_port, GPR_APM_IID, APM_CMD_SHARED_MEM_MAP_REGIONS, map, sizeof(map), 2000) ||
 		    gpr.opcode != APM_CMD_RSP_SHARED_MEM_MAP_REGIONS || gpr.length < 4) {
@@ -4337,53 +4573,59 @@ play_up(uint32_t src_port, uint32_t amp_gain, bool tone)
 		playing.handle = gpr.words[0];
 		tell("adsp: %u: play: the shared memory mapped on the APM: handle %#x\n", step, playing.handle);
 	}
-	if (!(playing.opened = graph_command(src_port, APM_CMD_GRAPH_OPEN, "open", adsp_spk_graph_open,
-	    sizeof(adsp_spk_graph_open)))) {
-		goto fail;
-	}
-	if (!graph_command(src_port, APM_CMD_SET_CFG, "calibration and tags", adsp_spk_graph_cfg, sizeof(adsp_spk_graph_cfg))) {
-		/* (one parameter a module does not take fails the command; the rest are applied all the same) */
-		tell("adsp: %u: play: going on regardless\n", step);
-	}
-	{
-		/*
-		 * the endpoint's PARAM_ID_MEDIA_FORMAT by APM_CMD_SET_CFG, before the prepare, as mainline's
-		 * audioreach_shmem_set_media_format() sends it (the data command DATA_CMD_WR_SH_MEM_EP_MEDIA_FORMAT was
-		 * answered only after the prepare, 2026-10-31): media_format {fixed point, PCM, 18 bytes} + {48000, 16 bits,
-		 * LSB aligned, 16, q15, little endian, 2, FL FR}
-		 */
-		uint32_t mf[4 + 8] = { SPK_WR_EP_IID, PARAM_ID_MEDIA_FORMAT, 30, 0, 1, 0x09001000u, 18, 48000, 16u | 1u << 16,
-			               16u | 15u << 16, 1u | 2u << 16, 1u | 2u << 8 };
-
-		graph_command(src_port, APM_CMD_SET_CFG, "the endpoint's media format", mf, sizeof(mf));
-	}
-	{
-		/*
-		 * the PCM decoder's (0x40bf) and converter's (0x40c0) output: PARAM_ID_PCM_OUTPUT_FORMAT_CFG, as mainline's
-		 * audioreach_pcm_set_media_format() sets it (not in Xiaomi's ACDB: Android's AGM sets it). Without it the
-		 * container after them had no buffers when the first samples came: the DSP took an exception in its data
-		 * handler, a NULL port buffer list (PC 0xb0126f8c, 2026-10-31). {fixed point, PCM, 18 bytes} + {16 bits, LSB
-		 * aligned, 16, q15, little endian, deinterleaved unpacked (3), 0, 2 channels, FL FR}
-		 */
-		uint32_t of[2 * (4 + 8)];
-
-		for (unsigned m = 0; m < 2; m++) {
-			uint32_t *p = of + 12 * m;
-
-			p[0] = m == 0 ? 0x40bfu : 0x40c0u;
-			p[1] = 0x08001008u;
-			p[2] = 30;
-			p[3] = 0;
-			p[4] = 1;
-			p[5] = 0x09001000u;
-			p[6] = 18;
-			p[7] = 16u | 1u << 16;
-			p[8] = 16u | 15u << 16;
-			p[9] = 1u | 3u << 16;
-			p[10] = 0u | 2u << 16;
-			p[11] = 1u | 2u << 8;
+	if (deep) {
+		if (!play_deep_open(src_port)) {
+			goto fail;
 		}
-		graph_command(src_port, APM_CMD_SET_CFG, "the PCM decoder's and converter's output format", of, sizeof(of));
+	} else {
+		if (!(playing.opened = graph_command(src_port, APM_CMD_GRAPH_OPEN, "open", adsp_spk_graph_open,
+		    sizeof(adsp_spk_graph_open)))) {
+			goto fail;
+		}
+		if (!graph_command(src_port, APM_CMD_SET_CFG, "calibration and tags", adsp_spk_graph_cfg, sizeof(adsp_spk_graph_cfg))) {
+			/* (one parameter a module does not take fails the command; the rest are applied all the same) */
+			tell("adsp: %u: play: going on regardless\n", step);
+		}
+		{
+			/*
+			 * the endpoint's PARAM_ID_MEDIA_FORMAT by APM_CMD_SET_CFG, before the prepare, as mainline's
+			 * audioreach_shmem_set_media_format() sends it (the data command DATA_CMD_WR_SH_MEM_EP_MEDIA_FORMAT was
+			 * answered only after the prepare, 2026-10-31): media_format {fixed point, PCM, 18 bytes} + {48000, 16 bits,
+			 * LSB aligned, 16, q15, little endian, 2, FL FR}
+			 */
+			uint32_t mf[4 + 8] = { SPK_WR_EP_IID, PARAM_ID_MEDIA_FORMAT, 30, 0, 1, 0x09001000u, 18, 48000, 16u | 1u << 16,
+				               16u | 15u << 16, 1u | 2u << 16, 1u | 2u << 8 };
+
+			graph_command(src_port, APM_CMD_SET_CFG, "the endpoint's media format", mf, sizeof(mf));
+		}
+		{
+			/*
+			 * the PCM decoder's (0x40bf) and converter's (0x40c0) output: PARAM_ID_PCM_OUTPUT_FORMAT_CFG, as mainline's
+			 * audioreach_pcm_set_media_format() sets it (not in Xiaomi's ACDB: Android's AGM sets it). Without it the
+			 * container after them had no buffers when the first samples came: the DSP took an exception in its data
+			 * handler, a NULL port buffer list (PC 0xb0126f8c, 2026-10-31). {fixed point, PCM, 18 bytes} + {16 bits, LSB
+			 * aligned, 16, q15, little endian, deinterleaved unpacked (3), 0, 2 channels, FL FR}
+			 */
+			uint32_t of[2 * (4 + 8)];
+
+			for (unsigned m = 0; m < 2; m++) {
+				uint32_t *p = of + 12 * m;
+
+				p[0] = m == 0 ? 0x40bfu : 0x40c0u;
+				p[1] = 0x08001008u;
+				p[2] = 30;
+				p[3] = 0;
+				p[4] = 1;
+				p[5] = 0x09001000u;
+				p[6] = 18;
+				p[7] = 16u | 1u << 16;
+				p[8] = 16u | 15u << 16;
+				p[9] = 1u | 3u << 16;
+				p[10] = 0u | 2u << 16;
+				p[11] = 1u | 2u << 8;
+			}
+			graph_command(src_port, APM_CMD_SET_CFG, "the PCM decoder's and converter's output format", of, sizeof(of));
+		}
 	}
 	if (amp_gain != ~0u) {
 		playing.amps = hakios_cs35l43_prepare(amp_gain);
@@ -4411,21 +4653,44 @@ play_in_flight(void)
 	return playing.sent - (gpr.written - playing.written0);
 }
 
-/* the next period to be filled (its samples), and then sent with play_send() */
+/* (pandora) the next period's 16-bit samples, until play_convert() puts them into the memory as 32-bit q31 */
+static int16_t spk_scratch[960 * 2];
+
+/* the next period to be filled (its samples), then play_convert(), then sent with play_send() */
 static int16_t *
 play_next(void)
 {
+	if (is_pandora()) {
+		return spk_scratch;
+	}
 	return (int16_t *)(playing.memory + 4096 * (playing.sent % PLAY_PERIODS));
+}
+
+/* (pandora) play_next()'s period into the memory as 32-bit q31; nothing to do on the other boards (they are there already) */
+static void
+play_convert(void)
+{
+	int32_t *dst;
+
+	if (!is_pandora()) {
+		return;
+	}
+	dst = (int32_t *)(playing.memory + DEEP_PERIOD_STRIDE * (playing.sent % DEEP_PERIODS));
+	for (unsigned i = 0; i < 960 * 2; i++) {
+		dst[i] = (int32_t)spk_scratch[i] * 65536;
+	}
+	flush_dcache64((addr64_t)(vm_offset_t)dst, DEEP_PERIOD_BYTES, FALSE);
+	settle();
 }
 
 static void
 play_send(void)
 {
-	uint64_t address = PLAY_DSP_ADDRESS + 4096 * (playing.sent % PLAY_PERIODS);
+	uint64_t address = PLAY_DSP_ADDRESS + spk_period_stride() * (playing.sent % spk_periods());
 	/* {address, handle, size, timestamp (none), flags 0, no metadata: address, handle, size} */
-	uint32_t buffer[11] = { (uint32_t)address, (uint32_t)(address >> 32), playing.handle, PLAY_PERIOD_BYTES, 0, 0, 0, 0, 0, 0, 0 };
+	uint32_t buffer[11] = { (uint32_t)address, (uint32_t)(address >> 32), playing.handle, spk_period_bytes(), 0, 0, 0, 0, 0, 0, 0 };
 
-	gpr_ask(playing.src_port, SPK_WR_EP_IID, DATA_CMD_WR_SH_MEM_EP_DATA_BUFFER_V2, buffer, sizeof(buffer), 0);
+	gpr_ask(playing.src_port, spk_wr_ep_iid(), DATA_CMD_WR_SH_MEM_EP_DATA_BUFFER_V2, buffer, sizeof(buffer), 0);
 	playing.sent++;
 }
 
@@ -4546,6 +4811,13 @@ graph_play(uint32_t src_port)
  */
 #define SPK_ACTIVE_US           100000ull       /* a write this recent: iOS's I/O runs (it writes its silence too) */
 #define SPK_LOW_IN_FLIGHT       1
+/*
+ * spk_nap=1: the feeder looks every SPK_NAP_MS, not every 2, once iOS has written nothing for SPK_NAP_AFTER_US and the amplifiers are
+ * off (pandora, 2026-12-22, heat: a phone lying still was woken up to 500 times a second for it; the DSP has four periods in hand, and
+ * the first sound after a pause waits at most those few ms longer). Off when not given.
+ */
+#define SPK_NAP_MS              8
+#define SPK_NAP_AFTER_US        3000000ull
 #define SPK_FADE                48              /* frames: 1 ms */
 #define SPK_STATS_US            2000000ull
 #define SPK_BURST_US            2000ull         /* writes closer together than this are one of iOS's I/O cycles */
@@ -4626,7 +4898,12 @@ spk_sink(const int16_t *frames, uint32_t count)
 	}
 	spk_in.burst_frames += count;
 	spk_last_write_us = now;
-	if (sound) {
+	if (sound || is_pandora()) {
+		/*
+		 * (pandora, 2026-12-17) any write of iOS's starts the amplifiers there: with the DEEP_BUFFER graph its periods were
+		 * all taken, but none of iOS's samples went over SPK_SILENCE and the amplifiers never started. (Muted is still
+		 * the volume's gate.)
+		 */
 		spk_last_sound_us = now;
 	}
 	return taken;
@@ -4697,7 +4974,7 @@ spk_fill(int16_t *samples, bool active, uint32_t flight)
 			spk_out.over10 += level > 10362;        /* 10 dB under */
 		}
 	}
-	flush_dcache64((addr64_t)(vm_offset_t)samples, PLAY_PERIOD_BYTES, FALSE);
+	flush_dcache64((addr64_t)(vm_offset_t)samples, 960u * 4, FALSE);       /* (the 16-bit period: PLAY_PERIOD_BYTES) */
 	settle();
 }
 
@@ -4862,7 +5139,7 @@ spk_thread(__unused void *parameter, __unused wait_result_t result)
 {
 	/* (gain 18, 0 dB: Android's amplifier gain, user asked for about twice as loud as 14 / -6 dB, 2026-10-31; the boost
 	 * stays bypassed, which caps the power at what the battery's voltage drives) */
-	uint32_t gain = 18, below = 0, generation = 0, extra = 0, starts = 0, hold = 1, last_done = 0, done0 = 0;
+	uint32_t gain = 18, below = 0, generation = 0, extra = 0, starts = 0, hold = 1, last_done = 0, done0 = 0, nap = 0;
 	uint64_t stats_us = 0, last_us = 0, last_frames = 0, last_done_us = 0, done0_us = 0;
 	bool on = false, muted = false, given_up = false, busy = false, volume_due = false;
 	thread_t amp_thread;
@@ -4870,6 +5147,7 @@ spk_thread(__unused void *parameter, __unused wait_result_t result)
 	PE_parse_boot_argn("spk_gain", &gain, sizeof(gain));
 	PE_parse_boot_argn("spk_below", &below, sizeof(below));
 	PE_parse_boot_argn("spk_w", &hold, sizeof(hold));
+	PE_parse_boot_argn("spk_nap", &nap, sizeof(nap));
 	spk_hold = hold != 0;
 	gain = MIN(gain, 20u);
 	/*
@@ -4937,7 +5215,31 @@ spk_thread(__unused void *parameter, __unused wait_result_t result)
 				break;          /* the DSP has enough for now: this period is filled once iOS's next cycle is in */
 			}
 			spk_fill(play_next(), active, flight);
+			play_convert();
 			play_send();
+			if (is_pandora()) {
+				/*
+				 * (pandora, 2026-12-18) the amplifiers' start looked at here as well, in the feeder's loop: the look below
+				 * never saw a write of iOS's that was fresh, and they never started. A loop of the feeder is not let run
+				 * over 20 ms either, for the look below.
+				 */
+				if (!on && !busy && !given_up && !muted && playing.amps && spk_last_sound_us != 0 &&
+				    now_us() - spk_last_sound_us < 100000) {
+					starts++;
+					on = true;
+					volume_due = false;
+					spk_amp_ask(SPK_AMP_START, -(int32_t)MIN(below + extra, 800u), starts > 1);
+					busy = true;
+				}
+				if (now_us() - now > 20000) {
+					break;
+				}
+			}
+		}
+		if (is_pandora()) {
+			/* (pandora) a write may have come while the feeder's loop ran: not the look of before it */
+			now = now_us();
+			sounded = spk_last_sound_us;
 		}
 		if (done0_us == 0 && gpr.written_us != 0) {
 			/* the DSP's first "done" since the path came up: its rate is reckoned from here */
@@ -4995,7 +5297,7 @@ spk_thread(__unused void *parameter, __unused wait_result_t result)
 			spk_amp_ask(SPK_AMP_VOLUME, -(int32_t)MIN(below + extra, 800u), false);
 			busy = true;
 		}
-		sleep_ms(2);
+		sleep_ms(nap == 1 && !on && !busy && now > spk_last_write_us && now - spk_last_write_us > SPK_NAP_AFTER_US ? SPK_NAP_MS : 2);
 		{
 			/* how long the feeder stood still between two looks (2 ms asked): over 60 ms the DSP runs out */
 			uint64_t pause = now_us() - now;
@@ -5191,6 +5493,7 @@ static volatile bool rec_ios_stopping, rec_ios_runs;
 static volatile uint32_t rec_ios_wants;         /* the device is open */
 /* (12-09 ims11) CALL AUDIO: mpss's wish, the voice thread busy, the mic thread inside rec_try, rec_try in voice mode */
 static volatile bool voice_wanted, voice_active, rec_in_try;
+static volatile bool voice_muted;       /* (2026-12-22) iOS's mute button: the call's mics are not sent */
 static volatile bool voice_speaker;     /* (2026-12-11 sip9) iOS's speaker button: the top amplifier on the loudspeaker */
 static bool rec_voice;
 static void voice_graphs(uint32_t src_port);
@@ -5809,13 +6112,13 @@ rec_try(uint32_t src_port)
 	}
 	flush_dcache64((addr64_t)memory, PLAY_BYTES, FALSE);
 	settle();
-	/* (for iOS, beside the speakers: our pages join the speakers' mapping, 64 KB further on) */
+	/* (for iOS, beside the speakers: our pages join the speakers' mapping, just after it: 64 KB on, pandora's 128 KB on) */
 	rec_dsp_base = PLAY_DSP_ADDRESS;
 	rec_own_smmu = false;
-	if (rec_ios && play_smmu_add(memory, 0x10000)) {
-		rec_dsp_base += 0x10000;
+	if (rec_ios && play_smmu_add(memory, spk_bytes())) {
+		rec_dsp_base += spk_bytes();
 		tell("adsp: %u: rec: the memory joins the speakers' SMMU mapping (the DSP's %#llx)\n", step, rec_dsp_base);
-	} else if (play_smmu_on(memory)) {
+	} else if (play_smmu_on(memory, PLAY_BYTES)) {
 		rec_own_smmu = true;
 	} else {
 		goto down;
@@ -6347,7 +6650,10 @@ mic_ios_stop(void)
  */
 #include "sm8850_adsp_voice.h"
 
-#define VOICE_VSID              0x11c05000u
+/* (2026-12-22, dual_sim=1) the voice session of the SIM that calls: Android's audio HAL's VOICEMMODE1 / VOICEMMODE2 */
+#define VOICE_VSID_SIM1         0x11c05000u
+#define VOICE_VSID_SIM2         0x11dc5000u
+static volatile uint32_t voice_vsid = VOICE_VSID_SIM1;
 #define VCPM_IID                4u
 #define VOICE_LIST(list, parts) do {                                                                    \
 	unsigned n_ = 0;                                                                                \
@@ -6364,6 +6670,19 @@ mic_ios_stop(void)
 } while (0)
 
 static volatile bool voice_runs, voice_stopping;
+
+/* (mpss.c) which SIM the next call's audio is of; said before hakios_adsp_voice(true), read when the graphs come up */
+void hakios_adsp_voice_sim(unsigned sim);
+void
+hakios_adsp_voice_sim(unsigned sim)
+{
+	uint32_t vsid = sim ? VOICE_VSID_SIM2 : VOICE_VSID_SIM1;
+
+	if (vsid != voice_vsid) {
+		tell("adsp: voice: the calls' session is SIM %u's (VSID %#x)\n", sim + 1, vsid);
+		voice_vsid = vsid;
+	}
+}
 
 /* one SET_CFG straight to a module's port, in band (as HyperOS's AGM sends these): {iid, pid, size, 0} + data */
 static bool
@@ -6421,7 +6740,7 @@ voice_cfg(uint32_t src_port, const uint32_t *w, uint32_t total, const char *what
 static void
 voice_session(uint32_t src_port, uint32_t state)
 {
-	const uint32_t p[] = { VCPM_IID, 0x0800116bu, 0x28, 0, VOICE_VSID, 4, 0x08001166u, state, 0x080011b6u, 0,
+	const uint32_t p[] = { VCPM_IID, 0x0800116bu, 0x28, 0, voice_vsid, 4, 0x08001166u, state, 0x080011b6u, 0,
 		0x08001167u, 0, 0x0800116du, 1 };
 
 	voice_set(src_port, VCPM_IID, p, sizeof(p), state ? "VCPM session (0x8001166 = 4)" : "VCPM session (0x8001166 = 0)");
@@ -6670,6 +6989,84 @@ vcal_unmap(uint32_t port)
 	vcal_smmu_off();
 }
 
+/*
+ * (2026-12-22) iOS's mute button: the TX graph's volume module muted (PARAM_ID_VOL_CTRL_MASTER_MUTE, which the graph's own
+ * calibration sets to 0: its module is found there), as Android's audio HAL mutes a call. The mics and the graph stay up.
+ */
+#define PARAM_ID_VOL_CTRL_MASTER_MUTE   0x08001036u
+static void
+voice_mute(uint32_t tx, bool muted)
+{
+	const uint32_t *w = adsp_vtx_graph_cfg;
+	uint32_t total = sizeof(adsp_vtx_graph_cfg) / 4, found = 0;
+
+	for (uint32_t at = 0; at + 4 <= total; at += 4 + ((w[at + 2] + 7) / 8) * 2) {
+		if (w[at + 1] == PARAM_ID_VOL_CTRL_MASTER_MUTE) {
+			const uint32_t p[6] = { w[at], PARAM_ID_VOL_CTRL_MASTER_MUTE, 4, 0, muted, 0 };
+
+			found++;
+			graph_command(tx, APM_CMD_SET_CFG, muted ? "voice: the microphone MUTED" : "voice: the microphone unmuted", p,
+			    sizeof(p));
+		}
+	}
+	if (found == 0) {
+		tell("adsp: voice: no volume module in the TX graph's calibration: the call cannot be muted\n");
+	}
+}
+
+/* (2026-12-22) what VCPM works with for a subgraph (vocoder class, sample rates, volume level): only said, to see a silent call */
+static void
+voice_active_keys(uint32_t port, uint32_t subgraph)
+{
+	/* the command's header, the parameter's, {subgraph, room for 8 keys, how many}, their room, and one word to 8 bytes */
+	uint32_t p[4 + 4 + 3 + 2 * 8 + 1] = { 0, 0, 0, 16 + 80, VCPM_IID, 0x080011c1u, 80, 0, subgraph, 8, 0 };
+	char line[200];
+	int n = 0;
+
+	if (!gpr_ask(port, GPR_APM_IID, 0x01001007u /* APM_CMD_GET_CFG */, p, sizeof(p), 1000)) {
+		tell("adsp: voice: the active keys of subgraph %#x: NO ANSWER\n", subgraph);
+		return;
+	}
+	line[0] = 0;
+	for (uint32_t i = 0; i < 24 && i < gpr.length / 4 && n < (int)sizeof(line) - 12; i++) {
+		n += snprintf(line + n, sizeof(line) - (size_t)n, " %x", gpr.words[i]);
+	}
+	tell("adsp: voice: the active keys of subgraph %#x: opcode %#x, %u bytes:%s\n", subgraph, gpr.opcode, gpr.length, line);
+}
+
+/*
+ * (pandora, 2026-12-22) How RX comes up, boot-arg voice_rx=N. All that was tried on a 17 Pro before (mofasama's branch) set the
+ * TDM interface after the subgraphs' starts, and every call's downlink was silent with each command DONE:
+ *   1   as popsicle and HyperOS: the interface (its two slots) before the prepare, then one start of the whole graph
+ *   2   the same with ONE channel all the way (endpoint, MFCs, slot 0): the handset's tag data in pandora's ACDB for one
+ *       channel, and how the 17 Pro's iOS 16 port (data-a-live) has its earpiece working
+ *   3   the old way: subgraphs started one by one, the interface after them
+ *   9   1, 2, 3, 1, ... a call each: one boot tries them all (the log says which)
+ * 1 and 2 go on as 3 when the DSP refuses their start.
+ */
+static uint32_t
+voice_rx_way(void)
+{
+	static uint32_t calls;
+	uint32_t way = 1;
+
+	PE_parse_boot_argn("voice_rx", &way, sizeof(way));
+	if (way == 9) {
+		way = 1 + calls++ % 3;
+	}
+	return way >= 1 && way <= 3 ? way : 1;
+}
+
+/* (2026-12-22) the call's two sides for iOS's own call recording: boot-arg voice_rec=N, 0 (off) by default */
+#if __has_include("sm8850_adsp_callrec.h")
+#include "sm8850_adsp_callrec.h"
+#else
+/* (phone files arranged before 2026-12-22, or a calibration database without these graphs: voice_rec says so in a call) */
+static const uint32_t adsp_icr_graph_open[1], adsp_icr_graph_cfg[1], adsp_icr2_graph_open[1], adsp_icr2_graph_cfg[1],
+    adsp_icm_graph_open[1], adsp_icm_graph_cfg[1];
+#endif
+#include "voice_rec.h"
+
 /* (rec_try in voice mode, the mic hardware up) the call's graphs up; kept while the call wants audio; then down */
 static void
 voice_graphs(uint32_t src_port)
@@ -6677,9 +7074,12 @@ voice_graphs(uint32_t src_port)
 	uint32_t rx_list[5 + 16 + 1], tx_list[5 + 16 + 1], rx_size, tx_size, rx = src_port, tx = src_port + 1;
 	uint32_t gain = 13, volume = 0, old_pins[4], seq = 1;   /* (12-10 ims13: 0 dB as HyperOS's call; was 48 = -6 dB) */
 	bool tdm = false, rx_open = false, tx_open = false, rx_started = false, tx_started = false, amps = false;
-	bool rxtx_clock = false, vcal_up = false;
+	bool rxtx_clock = false, vcal_up = false, core_voted = false;
 	static vm_offset_t tlmm;
 	uint64_t began = now_us();
+	const uint32_t way = is_pandora() ? voice_rx_way() : 0;
+	const uint32_t channels = way == 2 ? 1 : 2, map = way == 2 ? 3 : 0x00020001;    /* (one: the centre; two: left, right) */
+	bool muted = false, asked_keys = false;
 
 	PE_parse_boot_argn("voice_gain", &gain, sizeof(gain));
 	PE_parse_boot_argn("voice_vol", &volume, sizeof(volume));
@@ -6697,8 +7097,14 @@ voice_graphs(uint32_t src_port)
 		old_pins[i] = rd(tlmm + 0x1000UL * play_pins[i]);
 		wr(tlmm + 0x1000UL * play_pins[i], 1u << 2 | 3u << 6);  /* function 1, 8 mA, no pull (as play_up) */
 	}
+	if (is_pandora()) {
+		/* (pandora, 2026-12-18) the LPASS core voted for first, as play_up() does: the PRM answered the TDM clock only after */
+		uint32_t core = PRM_HW_CORE_LPASS;
+
+		core_voted = prm_command(PRM_CMD_REQUEST_HW_RSC, PARAM_ID_RSC_HW_CORE, &core, 1, "voice: the LPASS core voted for");
+	}
 	{
-		uint32_t words[5] = { 1, CLOCK_PRI_TDM_IBIT, TDM_BIT_CLOCK, 4, 0 };
+		uint32_t words[5] = { 1, CLOCK_PRI_TDM_IBIT, tdm_bit_clock(), 4, 0 };
 
 		tdm = prm_command(PRM_CMD_REQUEST_HW_RSC, PARAM_ID_RSC_AUDIO_HW_CLK, words, 5, "voice: the primary TDM bit clock");
 	}
@@ -6709,7 +7115,20 @@ voice_graphs(uint32_t src_port)
 	if (!(rx_open = graph_command(rx, APM_CMD_GRAPH_OPEN, "voice: RX open", adsp_vrx_graph_open, sizeof(adsp_vrx_graph_open)))) {
 		goto down;
 	}
-	voice_cfg(rx, adsp_vrx_graph_cfg, sizeof(adsp_vrx_graph_cfg) / 4, "voice: RX calibration and tags");
+	if (way == 2) {
+		/* the calibration with the TDM endpoint's media format (0x08001017) at one channel */
+		static uint32_t one[sizeof(adsp_vrx_graph_cfg) / 4];
+
+		memcpy(one, adsp_vrx_graph_cfg, sizeof(one));
+		for (uint32_t at = 0; at + 7 <= sizeof(one) / 4; at += 4 + ((one[at + 2] + 7) / 8) * 2) {
+			if (one[at] == 0x437fu && one[at + 1] == 0x08001017u) {
+				one[at + 5] = 0x00010020;
+			}
+		}
+		voice_cfg(rx, one, sizeof(one) / 4, "voice: RX calibration and tags (one channel)");
+	} else {
+		voice_cfg(rx, adsp_vrx_graph_cfg, sizeof(adsp_vrx_graph_cfg) / 4, "voice: RX calibration and tags");
+	}
 	if ((vcal_up = vcal_map(rx))) {
 		vcal_register(rx, 0, APM_CMD_REGISTER_CFG);     /* (12-10 ims12: HyperOS's order: after RX's SET_CFG) */
 	}
@@ -6721,33 +7140,82 @@ voice_graphs(uint32_t src_port)
 		vcal_register(tx, 1, APM_CMD_REGISTER_CFG);
 	}
 	{
-		const uint32_t p[] = { VCPM_IID, 0x080011bcu, 4, 0, VOICE_VSID, 0 };
+		const uint32_t p[] = { VCPM_IID, 0x080011bcu, 4, 0, voice_vsid, 0 };
 
 		voice_set(rx, VCPM_IID, p, sizeof(p), "VCPM 0x80011bc (VSID) from RX");
 	}
 	{
-		const uint32_t p[] = { VCPM_IID, 0x08001310u, 8, 0, VOICE_VSID, 3 };
+		const uint32_t p[] = { VCPM_IID, 0x08001310u, 8, 0, voice_vsid, 3 };
 
 		voice_set(tx, VCPM_IID, p, sizeof(p), "VCPM 0x8001310 from TX");
 	}
 	{
-		const uint32_t p[] = { VCPM_IID, 0x080011bcu, 4, 0, VOICE_VSID, 0,
-			0x465b, 0x08001024u, 12, 0, 48000, 0x00020020, 0x00020001, 0,
-			0x41dd, 0x08001024u, 12, 0, 48000, 0x00020020, 0x00020001, 0 };
+		const uint32_t p[] = { VCPM_IID, 0x080011bcu, 4, 0, voice_vsid, 0,
+			0x465b, 0x08001024u, 12, 0, 48000, channels << 16 | 0x20, map, 0,
+			0x41dd, 0x08001024u, 12, 0, 48000, channels << 16 | 0x20, map, 0 };
 
 		voice_set(rx, GPR_APM_IID, p, sizeof(p), "VCPM + the RX MFCs' output (through the APM)");
 	}
 	voice_session(rx, 0);
-	{
-		const uint32_t mf[] = { 0x4023, 0x08001017u, 12, 0, 48000, 0x00030020, 1, 0 };
-		const uint32_t intf[] = { 0x4023, 0x0800101bu, 0x1c, 0, 0, 0, 0x00010001, 7, 0x00200004, 1, 1, 0 };
+	if (!is_pandora()) {
+		{
+			const uint32_t mf[] = { 0x4023, 0x08001017u, 12, 0, 48000, 0x00030020, 1, 0 };
+			const uint32_t intf[] = { 0x4023, 0x0800101bu, 0x1c, 0, 0, 0, 0x00010001, 7, 0x00200004, 1, 1, 0 };
 
-		voice_set(rx, 0x4023, mf, sizeof(mf), "RX TDM endpoint 48 kHz 32 bits 3 channels");
-		voice_set(rx, 0x4023, intf, sizeof(intf), "RX TDM interface (slots 0-2)");
-	}
-	if (!graph_command(rx, APM_CMD_GRAPH_PREPARE, "voice: RX prepare", rx_list, rx_size) ||
-	    !(rx_started = graph_command(rx, APM_CMD_GRAPH_START, "voice: RX start", rx_list, rx_size))) {
-		goto down;
+			voice_set(rx, 0x4023, mf, sizeof(mf), "RX TDM endpoint 48 kHz 32 bits 3 channels");
+			voice_set(rx, 0x4023, intf, sizeof(intf), "RX TDM interface (slots 0-2)");
+		}
+		if (!graph_command(rx, APM_CMD_GRAPH_PREPARE, "voice: RX prepare", rx_list, rx_size) ||
+		    !(rx_started = graph_command(rx, APM_CMD_GRAPH_START, "voice: RX start", rx_list, rx_size))) {
+			goto down;
+		}
+	} else {
+		/*
+		 * (pandora, 2026-12-18/19) Its TDM has two slots (qcom,tdm-max-slots = 2): the three channels / slots 0-2 above
+		 * were refused (0x13), and so was RX's start (0x1). What has RX start there: no SET_CFG to the TDM endpoint before
+		 * the prepare (the calibration has set its media format already), each subgraph started on its own -- all but the
+		 * TDM endpoint's (0xb000016a, endpoint 0x437f) start, it is refused without its interface -- then the interface
+		 * (lane, slots 0-1 of 32 bits: as the speakers' DEEP_BUFFER graph's) and the refused ones again, then all of them.
+		 * (The call's sound on pandora stayed silent with this all the same, the uplink working: 2026-12-19.)
+		 */
+		uint32_t refused[16], refusals = 0;
+		char what[80];
+		const uint32_t intf[] = { 0x437f, 0x0800101bu, 0x1c, 0, 0, 0, 0x00010001, way == 2 ? 1 : 3, 0x00200002, 1, 1, 0 };
+
+		tell("adsp: voice: RX comes up the way %u (voice_rx=): %s, %u channel%s\n", way, way == 3 ?
+		    "subgraph by subgraph, the interface after" : "the interface first, one start", channels, channels == 1 ? "" : "s");
+		if (way != 3) {
+			voice_set(rx, 0x437f, intf, sizeof(intf), "RX TDM interface (before the prepare)");
+		}
+		if (!graph_command(rx, APM_CMD_GRAPH_PREPARE, "voice: RX prepare", rx_list, rx_size)) {
+			goto down;
+		}
+		if (way != 3) {
+			rx_started = graph_command(rx, APM_CMD_GRAPH_START, "voice: RX start (whole)", rx_list, rx_size);
+			if (!rx_started) {
+				tell("adsp: voice: RX's start refused that way: on as voice_rx=3\n");
+			}
+		}
+		for (unsigned i = 0; !rx_started && i < rx_list[4] && i < 16; i++) {
+			const uint32_t one[6] = { GPR_APM_IID, APM_PARAM_ID_SUB_GRAPH_LIST, 8, 0, 1, rx_list[5 + i] };
+
+			snprintf(what, sizeof(what), "voice: RX start subgraph %#x", rx_list[5 + i]);
+			if (!graph_command(rx, APM_CMD_GRAPH_START, what, one, sizeof(one))) {
+				refused[refusals++] = rx_list[5 + i];
+			}
+		}
+		if (!rx_started) {
+			voice_set(rx, 0x437f, intf, sizeof(intf), "RX TDM interface (after the subgraphs' starts)");
+		}
+		for (unsigned i = 0; i < refusals; i++) {
+			const uint32_t one[6] = { GPR_APM_IID, APM_PARAM_ID_SUB_GRAPH_LIST, 8, 0, 1, refused[i] };
+
+			snprintf(what, sizeof(what), "voice: RX start subgraph %#x again, after the interface", refused[i]);
+			graph_command(rx, APM_CMD_GRAPH_START, what, one, sizeof(one));
+		}
+		if (!rx_started && !(rx_started = graph_command(rx, APM_CMD_GRAPH_START, "voice: RX start", rx_list, rx_size))) {
+			goto down;
+		}
 	}
 	{
 		const uint32_t mf[] = { 0x43af, 0x08001017u, 12, 0, 48000, 0x00030010, 1, 0 };
@@ -6788,6 +7256,7 @@ voice_graphs(uint32_t src_port)
 	}
 	tell("adsp: voice: THE CALL'S AUDIO IS UP after %llu ms: the earpiece (top amplifier %s, gain %u dB, %u/8 dB under 0), "
 	    "mics 1-3\n", (now_us() - began) / 1000, amps ? "ON" : "NOT ON", gain, volume);
+	vrec_call_up(vcal_up);
 	while (voice_wanted && !rec_ios_stopping && !voice_stopping) {
 		if (voice_speaker != on_speaker) {
 			/*
@@ -6804,8 +7273,19 @@ voice_graphs(uint32_t src_port)
 			}
 			tell("adsp: voice: the call's sound is now on the %s\n", on_speaker ? "LOUDSPEAKER (top + bottom)" : "earpiece");
 		}
-		sleep_ms(20);
+		if (voice_muted != muted) {
+			muted = voice_muted;
+			voice_mute(tx, muted);
+		}
+		if (is_pandora() && !asked_keys && now_us() - began > 6000000) {
+			asked_keys = true;
+			voice_active_keys(rx, 0xb0000040u);
+			voice_active_keys(rx, 0xb0000044u);
+			voice_active_keys(tx, 0xb000003fu);
+		}
+		sleep_ms(vrec_tick());
 	}
+	vrec_call_down();
 down:
 	if (amps && on_speaker) {
 		hakios_cs35l43_speakerphone(false, 0, MIN(gain, 20u));   /* (the bottom amplifier back on its own slot) */
@@ -6839,6 +7319,11 @@ down:
 	if (tdm) {
 		prm_command(PRM_CMD_RELEASE_HW_RSC, PARAM_ID_RSC_AUDIO_HW_CLK, (const uint32_t[2]){ 1, CLOCK_PRI_TDM_IBIT }, 2,
 		    "voice: the TDM bit clock let go");
+	}
+	if (core_voted) {
+		uint32_t core = PRM_HW_CORE_LPASS;
+
+		prm_command(PRM_CMD_RELEASE_HW_RSC, PARAM_ID_RSC_HW_CORE, &core, 1, "voice: the LPASS core let go");
 	}
 	for (unsigned i = 0; i < 4; i++) {
 		wr(tlmm + 0x1000UL * play_pins[i], old_pins[i]);
@@ -6885,6 +7370,7 @@ voice_start(void)
 	if (on == 0) {
 		return;
 	}
+	vrec_start();
 	voice_stopping = false;
 	voice_runs = true;
 	if (kernel_thread_start(voice_thread, NULL, &thread) != KERN_SUCCESS) {
@@ -6915,6 +7401,7 @@ hakios_adsp_voice(bool on)
 	voice_wanted = on;
 	if (!on) {
 		voice_speaker = false;          /* (sip9) every call begins on the earpiece, as iOS's own */
+		voice_muted = false;            /* ... and with its microphone on */
 	}
 }
 
@@ -6925,6 +7412,15 @@ hakios_adsp_voice_speaker(bool on)
 {
 	tell("adsp: voice: iOS wants the %s\n", on ? "LOUDSPEAKER" : "earpiece");
 	voice_speaker = on;
+}
+
+/* (2026-12-22, mpss.c "M 0/1" from libhakios-calls: iOS's mute button) */
+void hakios_adsp_voice_mute(bool on);
+void
+hakios_adsp_voice_mute(bool on)
+{
+	tell("adsp: voice: iOS wants the microphone %s\n", on ? "MUTED" : "on");
+	voice_muted = on;
 }
 
 static bool
@@ -7452,9 +7948,11 @@ mpss_crash_reason(const char *when)
  */
 #define MPSS_WDOG_INTID         (32 + 0x108)
 static volatile uint32_t mpss_wdog_barks;
+static bool mpss_wdog_on;                       /* (the line attached: mpss_wdog=1) */
 
 extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context);
 extern void gic_v3_spi_mask(uint32_t intid);
+extern void gic_v3_spi_unmask(uint32_t intid);
 
 static void
 mpss_wdog_interrupt(__unused void *context, uint32_t intid)
@@ -7463,14 +7961,28 @@ mpss_wdog_interrupt(__unused void *context, uint32_t intid)
 	gic_v3_spi_mask(intid);
 }
 
+/* (2026-12-22, modem_restart=N) how often it barked: the link's thread takes a bark for a crash (mpss.c), as Linux's q6v5 does */
+uint32_t hakios_modem_barks(void);
+
+uint32_t
+hakios_modem_barks(void)
+{
+	return mpss_wdog_barks;
+}
+
+static volatile uint32_t modem_watch_turn;      /* a watch thread of an earlier start ends once this moves on (mpss_power.h) */
+
 static void
 mpss_modem_watch_thread(__unused void *arg, __unused wait_result_t w)
 {
 	uint32_t last = ~0u, at = 0, size = 0, last_word = 0, last_ipa = ~0u, barks = 0, late_ms = 8000;
 	bool answered = false, late_done = !option("mpss_ipa_s2p_late");
+	extern bool hakios_modem_crash_handled(void);
+	const uint32_t turn = modem_watch_turn;
 
 	PE_parse_boot_argn("mpss_ipa_s2p_ms", &late_ms, sizeof(late_ms));
-	for (uint32_t t = 0; t < 90000; t += 20) {
+	barks = turn != 0 ? mpss_wdog_barks : 0;        /* (a restarted modem's: the last one's barks are not its own) */
+	for (uint32_t t = 0; t < 90000 && turn == modem_watch_turn; t += 20) {
 		struct smp2p words;
 		uint32_t state = 0;
 
@@ -7494,6 +8006,10 @@ mpss_modem_watch_thread(__unused void *arg, __unused wait_result_t w)
 			tell("mpss: mwatch: +%u ms: OUR \"ipa\" SMP2P ENTRY ADDED NOW (late), value 0; the modem's doorbell rung\n", t);
 		}
 
+		if (mpss_wdog_barks != barks && hakios_modem_crash_handled()) {
+			barks = mpss_wdog_barks;        /* (modem_restart=N: the link's thread hears it, and the IPA is cleaned up first) */
+			tell("mpss: mwatch: +%u ms: THE MODEM'S WATCHDOG BARKED (%u): left to the restart\n", t, barks);
+		}
 		if (mpss_wdog_barks != barks) {
 			uint64_t answer = ~0ull;
 			int32_t result;
@@ -7541,8 +8057,25 @@ mpss_modem_watch_thread(__unused void *arg, __unused wait_result_t w)
 		}
 		delay_for_interval(20, NSEC_PER_MSEC);
 	}
-	printf("mpss: mwatch: done (90 s)\n");
+	printf("mpss: mwatch: done (%s)\n", turn == modem_watch_turn ? "90 s" : "the modem it watched is off");
 }
+
+/* The watch of a restarted modem, whose question about the IPA's clock is answered there; and its watchdog heard again. */
+static void
+modem_watch_start(void)
+{
+	thread_t mwatch;
+
+	if (mpss_wdog_on) {
+		gic_v3_spi_unmask(MPSS_WDOG_INTID);
+	}
+	if (kernel_thread_start(mpss_modem_watch_thread, NULL, &mwatch) == KERN_SUCCESS) {
+		thread_deallocate(mwatch);
+	}
+}
+
+#include "cx_idle.h"
+#include "mpss_power.h"
 
 /*
  * The IPA once its firmware runs (mpss_ipa=1): (step B) v5.5's local memory, resource groups, route and timers
@@ -7698,6 +8231,7 @@ mpss_body(void)
 	}
 	printf("mpss: rails cx.lvl %u, mss.lvl %u: %s\n", cx_level, mss_level, rails_named2("cx.lvl", cx_level, "mss.lvl", mss_level) ?
 	    "voted" : "NOT VOTED");
+	modem_rails_voted(cx_level, mss_level); /* (cx_idle=1: given back after the modem's HANDOVER, cx_idle.h) */
 	printf("mpss: AOP: %s\n", mailbox_send("{class: image, res: load_state, name: modem, val: on}") ? "told" : "NOT TOLD");
 	(void)mpss_our_item();
 	/*
@@ -7727,8 +8261,8 @@ mpss_body(void)
 	mpss_image.memory = MPSS_MEM;
 	mpss_image.memory_size = MPSS_MEM_SIZE;
 	if (option("mpss_wdog")) {
-		printf("mpss: the modem's watchdog interrupt (%u) %s\n", MPSS_WDOG_INTID,
-		    gic_v3_spi_attach(MPSS_WDOG_INTID, true, mpss_wdog_interrupt, NULL) == KERN_SUCCESS ? "is watched" : "COULD NOT BE ATTACHED");
+		mpss_wdog_on = gic_v3_spi_attach(MPSS_WDOG_INTID, true, mpss_wdog_interrupt, NULL) == KERN_SUCCESS;
+		printf("mpss: the modem's watchdog interrupt (%u) %s\n", MPSS_WDOG_INTID, mpss_wdog_on ? "is watched" : "COULD NOT BE ATTACHED");
 	}
 	if ((!option("mpss_nodtb") && !mpss_one_image(&mpss_dtb_image)) || !mpss_one_image(&mpss_image)) {
 		printf("mpss: THE MODEM WAS NOT STARTED\n");

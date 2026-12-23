@@ -105,6 +105,7 @@
 	// (2026-11-22) from the iOS 16.5 port: Mu-Silicium Resources/Configs/popsicle.toml and its memory map
 	loader {
 		fb-base = <0xFC800000>;         // confirmed 2026-11-22: "display 1200 x 2600 at fc800000"
+		fb-width = <1200>;              // pandora has the same fb-base: the width tells them apart
 		dsu-darwin = <2042368>;         // (2026-11-23) the 256 GB DSU file in userdata is darwin; the kernel writes past the
 		                                // first 7.8 GB (the system image), as upstream's layout (darwin-write.py SYSTEM_END)
 		no-watchdog;                    // the hypervisor's watchdog: armed, the loader stalled after "usb: started"

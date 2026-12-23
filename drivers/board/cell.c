@@ -395,11 +395,18 @@ cell_receive(uint8_t mux, const uint8_t *packet, size_t length)
 	hakios_net_input_unit(CELL_UNIT, frame, 14 + length);
 }
 
+static volatile bool bitmap_fixed;              /* the IPA's filter bitmap, written again once per modem (below) */
+
+void
+hakios_cell_modem_restarted(void)
+{
+	bitmap_fixed = false;
+}
+
 static unsigned
 cell_poll(void)
 {
 	static unsigned ticks, pings;
-	static bool bitmap_fixed;
 	unsigned got = hakios_ipa_poll(cell_receive);
 
 	hakios_mpss_ims_after_poll();   /* (12-09 ims9) */
@@ -513,7 +520,7 @@ cell_poll(void)
 			printf("cell: rings: %s\n", rings);
 			{
 				extern void hakios_cell_nas_summary(char *, size_t);
-				char nas_line[360];
+				char nas_line[560];
 
 				hakios_cell_nas_summary(nas_line, sizeof(nas_line));
 				printf("cell: %s\n", nas_line);

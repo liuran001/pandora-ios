@@ -73,6 +73,7 @@
 #include "kernel.h"
 #include "backlight_core.h"
 #include "colour_core.h"
+#include "half_core.h"
 #include "board.h"
 #include "log.h"
 
@@ -250,6 +251,8 @@ static vm_offset_t dsi, gcc, dispcc;
 #define HAKIOS_MMIO_SYNC
 #include "mmio.h"
 #include "time.h"
+
+extern void hakios_idle_probe_poke(void);               /* board/idle_probe.c: the display was switched */
 
 /*
  * May the DSI controller's registers be touched now? The display block powered, the bus clock of its
@@ -562,6 +565,112 @@ panel_intf_say(const char *when, uint32_t ms)
 }
 
 /*
+ * (idle_scan=1 and idle_probe=2, board/idle_probe.c) How often the picture goes to the panel: the interface sends it by itself at each
+ * of so many of the panel's ticks (AUTOREFRESH_CONFIG: bit 31 on, bits 0 to 15 how many). A panel with its own memory shows the last one
+ * meanwhile, and with no light nobody sees either. Slow: once in 120. The word is changed as Linux takes autorefresh away
+ * (dpu_hw_intf_disable_autorefresh()): the panel's tick (TE) disconnected, autorefresh off, no frame under way any more, then the
+ * new word and the tick again. Back is the word as found, before the panel is lit (bl_thread()) and before a new picture is
+ * given to the display (hakios_dd_show()), whichever comes first. False: not reachable, or it is not on.
+ */
+#define INTF_TEAR_VSYNC         0x288
+#define TEAR_VSYNC_TE           (1u << 20)
+#define INTF_TEAR_HEIGHT        0x28c
+#define INTF_TEAR_LINE          0x2b0           /* the line being sent; 0, or the height and more: none */
+#define INTF_AUTOREFRESH        0x2b4
+#define AUTOREFRESH_ON          (1u << 31)
+#define SCAN_FRAME_US           50000           /* a frame takes 8 ms at 120 Hz, 17 at 60 */
+static LCK_MTX_DECLARE(scan_lock, &bl_lock_group);
+static volatile uint32_t scan_found;            /* the word to be put back; 0: as found */
+
+/* the word changed between two frames; false: a frame was still under way after SCAN_FRAME_US (changed all the same) */
+static bool
+panel_scan_word(uint32_t word)
+{
+	uint32_t vsync = rd(intf1 + INTF_TEAR_VSYNC), height = rd(intf1 + INTF_TEAR_HEIGHT) & 0xffff, line, us = 0;
+
+	wr(intf1 + INTF_TEAR_VSYNC, vsync & ~TEAR_VSYNC_TE);
+	wr(intf1 + INTF_AUTOREFRESH, 0);
+	do {
+		delay(100);
+		us += 100;
+		line = rd(intf1 + INTF_TEAR_LINE) & 0xffff;
+	} while (line != 0 && line < height && us < SCAN_FRAME_US);
+	wr(intf1 + INTF_AUTOREFRESH, word);
+	wr(intf1 + INTF_TEAR_VSYNC, vsync);
+	return us < SCAN_FRAME_US;
+}
+
+static bool panel_scan_back(void);
+
+bool hakios_panel_scan_slow(bool on);
+bool
+hakios_panel_scan_slow(bool on)
+{
+	uint32_t word;
+
+	if (!on) {
+		return panel_scan_back() && panel_intf_say("the picture sent as before", 100) != 0;
+	}
+	lck_mtx_lock(&scan_lock);
+	if (intf1 == 0) {
+		intf1 = ml_io_map(POPSICLE_INTF1, 0x1000);
+	}
+	if (scan_found != 0 || intf1 == 0 || power != 0 || !dsi_reachable(true)) {
+		lck_mtx_unlock(&scan_lock);
+		return false;
+	}
+	word = rd(intf1 + INTF_AUTOREFRESH);
+	if (!(word & AUTOREFRESH_ON) || (word & 0xffff) == 0) {
+		say("backlight: panel: autorefresh %#x: not the interface's own doing, left\n", word);
+		lck_mtx_unlock(&scan_lock);
+		return false;
+	}
+	scan_found = word;
+	(void)panel_scan_word((word & ~0xffffu) | 120);
+	lck_mtx_unlock(&scan_lock);
+	/* (switched on meanwhile: bl_thread() may have looked before scan_found was set) */
+	if (power != 0) {
+		(void)panel_scan_back();
+		return false;
+	}
+	(void)panel_intf_say("the picture sent once in 120 ticks", 300);
+	return true;
+}
+
+/* (without the lock: its callers', or the run's end) */
+static bool
+panel_scan_restore(void)
+{
+	uint32_t word = scan_found;
+
+	if (word == 0) {
+		return true;
+	}
+	if (!dsi_reachable(true)) {
+		return false;
+	}
+	if (!panel_scan_word(word)) {
+		say("backlight: panel: a frame was still under way as the picture's sending was put back\n");
+	}
+	scan_found = 0;
+	return true;
+}
+
+static bool
+panel_scan_back(void)
+{
+	bool back;
+
+	if (scan_found == 0) {
+		return true;
+	}
+	lck_mtx_lock(&scan_lock);
+	back = panel_scan_restore();
+	lck_mtx_unlock(&scan_lock);
+	return back;
+}
+
+/*
  * (popsicle, 2026-12-07, direct display step 1) The display pipeline as UEFI left it, read only (boot-arg dpu_probe=0: not
  * read). The MDP's registers from 0x09801000 (Android DT qcom,mdss_mdp@9800000 + 0x1000 = Linux's "mdp"), blocks and offsets
  * from Linux dpu_13_0_kaanapali.h / dpu_hw_sspp_v13.c / dpu_hw_ctl.c / dpu_hw_lm.c: CTL 0-5, the 10 source pipes (rec0 at
@@ -691,17 +800,91 @@ extern uint64_t kvtophys(vm_offset_t va);
 
 #define DD_SMMU_PHYS            0x15000000UL
 #define DD_IOVA_BASE            0x10000000ull   /* (MMIO in physical terms: nothing of the display's is there) */
-#define DD_SLOT_TABLES          4               /* level-3 tables (2 MB each) a slot */
+/*
+ * level-3 tables (2 MB each) a slot: a frame of 32-bit pixels takes 4; with hdr=2 its pixels may be of 64 (popsicle's 880 x 1912,
+ * pandora's 804 x 1748: 13.4 and 11.3 MB) and it takes 7
+ */
+#define DD_SLOT_TABLES          (dd_slot_tables)
+#define DD_SLOT_TABLES_HALF     7
 #define DD_SLOT_BYTES           (DD_SLOT_TABLES * 0x200000u)
 #define DD_SLOTS                6
+#define DD_TABLES_MOST          (2 + DD_SLOTS * DD_SLOT_TABLES_HALF)
 #define DD_TABLES               (2 + DD_SLOTS * DD_SLOT_TABLES)
 #define DD_VIG0                 0x2b000u
 #define DD_VIG1                 0x34000u
 #define DD_REC                  0x1000u
 #define DD_SCALER               0x2000u
 #define DD_CTL0                 0x1f000u
-#define DD_PANEL_W              1200u
-#define DD_PANEL_H              2608u
+/* the main panel in pixels: popsicle's p2 1200 x 2608, pandora's q200 1220 x 2656 (dd_panel_for_board) */
+static uint32_t DD_PANEL_W = 1200u, DD_PANEL_H = 2608u;
+
+static void
+dd_panel_for_board(void)
+{
+	if (profile.board != NULL && strcmp(profile.board, "pandora") == 0) {
+		DD_PANEL_W = 1220u;
+		DD_PANEL_H = 2656u;
+	}
+}
+static uint32_t dd_slot_tables = 4;
+
+/*
+ * ---- half-float frames (2026-12-22, boot-arg hdr=N) ---------------------------------------------------------------------
+ * CoreAnimation draws the screen into 64-bit half-float surfaces ('RGhA') on a display that has more than sRGB to show
+ * (components/compat/deep_frame.c has it do so): sRGB's encoding and primaries, going on below 0 and above 1. The VIG pipes read
+ * those as they are (format "FP16", linear rows) and have a colour block for them ahead of their scaler's output: sRGB's
+ * encoding undone, a matrix, encoded again (half_core.h). So the colours sRGB does not have reach the mixers as the panel's own
+ * numbers, and light above white with iOS's EDR factor in the matrix; the CPU and the GPU do nothing for it.
+ *
+ * hdr=0 (the default): none of it, as before. hdr=1: only the window server's side (deep_frame.c). hdr=2: half-float frames read
+ * by the display, P3 colours. hdr=3: and light above white: the EDR factor iOS gives (hakios_dd_edr()) goes into the matrix.
+ * The panel's brightness is not touched: white is shown at the factor (1/2) of what the slider says, the highlights take the rest.
+ * hdr_csc=N: what the block does: 1 sRGB to Display P3 (the default: the panel taken for one of P3), 2 linear and back only
+ * (the panel gets sRGB's numbers, as from 8-bit frames: colours as before), 0 the block off (the frame's numbers as they are).
+ *
+ * Registers of a VIG pipe's rectangle: SRC_FORMAT, UNPACK_PATTERN (Linux dpu_hw_sspp.c, Qualcomm sde_hw_sspp.c: a half-float
+ * format has bits 16, 10 and 9), and the block's from 0x150 on: the phone's own device tree has qcom,sde-fp16-igc, -csc, -gc and
+ * -unmult = <0x1150 0x10000> for the VIG pipes, 0x150 behind their first rectangle, version 1.0; its registers' names are Linux
+ * dpu_hw_sspp_v13.c's. Anything not as expected -- the format UEFI left, a register that does not keep what is written, a flush
+ * not taken, a fault of the SMMU, an interface whose frames stop -- and the pipes go back on UEFI's framebuffer, in its format,
+ * half-float frames are refused for the rest of the run, and the display driver makes 8-bit pixels of them (slower).
+ */
+#define DD_FORMAT_BGRA          0x000237ffu     /* 8 bits a colour and alpha, as UEFI leaves the pipes */
+#define DD_UNPACK_BGRA          0x03020001u
+#define DD_FORMAT_HALF          0x000337ffu     /* 16 bits a colour and alpha, floats; red first */
+#define DD_UNPACK_HALF          0x03010002u
+#define DD_FORMAT_UNREAD        0x00010000u     /* bit 16 (more than 4 bytes a pixel) reads 0 on pandora after it was written */
+#define DD_REC_FP16             0x150u          /* the block's switches, then its ten words */
+#define DD_HALF_WATCHED         3u              /* so many of the first half-float frames are looked at after they are shown */
+
+static uint32_t
+dd_hdr(void)
+{
+	static uint32_t hdr = ~0u;
+
+	if (hdr == ~0u) {
+		uint32_t asked = 0;
+
+		(void)PE_parse_boot_argn("hdr", &asked, sizeof(asked));
+		hdr = asked;
+	}
+	return hdr;
+}
+
+static enum half_kind
+dd_half_kind(void)
+{
+	static uint32_t kind = ~0u;
+
+	if (kind == ~0u) {
+		uint32_t asked = HALF_P3;
+
+		(void)PE_parse_boot_argn("hdr_csc", &asked, sizeof(asked));
+		kind = asked < HALF_KINDS ? asked : HALF_P3;
+	}
+	return (enum half_kind)kind;
+}
+
 /* entry bits: AttrIndx 0 (MAIR0 attribute 0, normal uncached), AP 01 read/write, inner shareable, access flag */
 #define DD_ATTR                 (1ull << 6 | 3ull << 8 | 1ull << 10)
 
@@ -710,7 +893,7 @@ static struct {
 	vm_offset_t mdp, smmu, cb;
 	uint32_t bank;
 	vm_offset_t tables;                     /* DD_TABLES 4 KB tables, cached, cleaned after writing */
-	uint64_t table_pa[DD_TABLES];
+	uint64_t table_pa[DD_TABLES_MOST];
 	struct {
 		const void *key;                /* the frame's first byte in the kernel */
 		uint32_t bytes;
@@ -719,7 +902,12 @@ static struct {
 	uint32_t saved[2][12];                  /* UEFI's VIG0/VIG1: src size, src xy, src0, ystride, scaler op, steps h, v, img size;
 	                                         * (12-10) pixel ext LR, preload, scaler input size Y, UV */
 	uint32_t shown, latched, kicked, remaps, unlatched;
+	/* half-float frames: the pipes are set for them; refused for this run; how many shown; the factor in the pipes' matrix */
+	bool half, half_refused;
+	uint32_t half_shown, half_factor;
+	uint32_t half_saved[2][3];              /* UEFI's format, unpack pattern, FP16 switches */
 } dd;
+static volatile uint32_t dd_edr = HALF_FACTOR_ONE;      /* what iOS asked for last (hdr=3) */
 
 /* (2026-12-19) the display's registers written by one at a time: a frame (the presenter) or the colour (the window server) */
 static LCK_MTX_DECLARE(dd_lock, &bl_lock_group);
@@ -757,6 +945,9 @@ dd_setup(void)
 	uint32_t groups, banks, group = ~0u, sctlr;
 
 	dd.tried = true;
+	if (dd_hdr() >= 2) {
+		dd_slot_tables = DD_SLOT_TABLES_HALF;
+	}
 	if (!dsi_reachable(true) || (dd.mdp = ml_io_map(POPSICLE_MDP, POPSICLE_MDP_SIZE)) == 0 ||
 	    (dd.smmu = ml_io_map(DD_SMMU_PHYS, 0x2000)) == 0) {
 		say("dd: no registers\n");
@@ -847,6 +1038,22 @@ dd_setup(void)
 		dd.saved[p][9] = rd(sc + 0x20);
 		dd.saved[p][10] = rd(sc + 0x40);
 		dd.saved[p][11] = rd(sc + 0x44);
+		if (dd_hdr() >= 2) {
+			dd.half_saved[p][0] = rd(rec + 0x00);
+			dd.half_saved[p][1] = rd(rec + 0x04);
+			dd.half_saved[p][2] = rd(rec + DD_REC_FP16);
+		}
+	}
+	if (dd_hdr() >= 2) {
+		/* (the panel's stream: how many bits a colour it carries, for whether more than 8 can be seen at all. Linux dpu_hw_dsc_1_2.c) */
+		say("dd: half floats (hdr=%u, hdr_csc=%u): the pipes as UEFI left them: format %#x %#x, unpack %#x %#x, FP16 block %#x %#x; "
+		    "DSC encoder %#x (its low 4 bits: bits a colour)\n", dd_hdr(), dd_half_kind(), dd.half_saved[0][0], dd.half_saved[1][0],
+		    dd.half_saved[0][1], dd.half_saved[1][1], dd.half_saved[0][2], dd.half_saved[1][2], rd(dd.mdp + 0x181130));
+		if (dd.half_saved[0][0] != DD_FORMAT_BGRA || dd.half_saved[1][0] != DD_FORMAT_BGRA || dd.half_saved[0][1] != DD_UNPACK_BGRA ||
+		    dd.half_saved[1][1] != DD_UNPACK_BGRA) {
+			dd.half_refused = true;
+			say("dd: half floats refused: not the format that was expected\n");
+		}
 	}
 	dd.ready = true;
 	return true;
@@ -908,6 +1115,8 @@ dd_flush_wait(void)
 {
 	vm_offset_t ctl = dd.mdp + DD_CTL0;
 
+	(void)panel_scan_back();                /* (once a second only, it would not be taken in time) */
+
 	/* (a colour the hardware has not taken yet stays asked for) */
 	wr(ctl + 0x18, 1u << 0 | 1u << 1 | 1u << 17 | (rd(ctl + 0x18) & DD_FLUSH_DSPP));
 	for (int us = 0; us < 25000; us += 100) {
@@ -954,23 +1163,85 @@ hakios_dd_seam_key(void)
 	say("dd: the middle: variant %u now (volume down)\n", dd_variant);
 }
 
+static void dd_off(void);
+
+/* the pipes' format and colour block for half floats, or as UEFI left them; taken with the next flush. False: not kept */
+static bool
+dd_half_set(bool half)
+{
+	struct half_block block;
+	bool kept = true;
+
+	dd.half_factor = dd_hdr() >= 3 && dd_half_kind() != HALF_RAW ? dd_edr : HALF_FACTOR_ONE;
+	half_block(dd_half_kind(), dd.half_factor, &block);
+	for (unsigned p = 0; p < 2; p++) {
+		vm_offset_t rec = dd.mdp + (p ? DD_VIG1 : DD_VIG0) + DD_REC;
+		uint32_t format = half ? DD_FORMAT_HALF : dd.half_saved[p][0], unpack = half ? DD_UNPACK_HALF : dd.half_saved[p][1];
+		uint32_t config = half ? (dd.half_saved[p][2] & ~HALF_CONFIG_ALL) | block.config : dd.half_saved[p][2];
+
+		wr(rec + 0x00, format);
+		wr(rec + 0x04, unpack);
+		if (half && block.config != 0) {
+			for (unsigned i = 0; i < HALF_WORDS; i++) {
+				wr(rec + DD_REC_FP16 + 4 + 4 * i, block.word[i]);
+				kept = kept && rd(rec + DD_REC_FP16 + 4 + 4 * i) == block.word[i];
+			}
+		}
+		wr(rec + DD_REC_FP16, config);
+		/*
+		 * The format is the one Qualcomm's own driver writes (sde_hw_sspp.c: bits 16, 10 and 9 for FP16), and everything else
+		 * was kept (pandora 2026-12-23): only that bit is not asked for back. A display that did not take it shows a
+		 * picture twice as wide, which nothing here can see: the owner's eyes decide (hdr is off by default).
+		 */
+		kept = kept && ((rd(rec + 0x00) ^ format) & ~(half ? DD_FORMAT_UNREAD : 0u)) == 0 && rd(rec + 0x04) == unpack &&
+		    rd(rec + DD_REC_FP16) == config;
+	}
+	if (half) {
+		static bool told;
+
+		if (!told) {
+			told = true;
+			say("dd: half floats: format %#x written, %#x read back; the other registers %s\n", DD_FORMAT_HALF,
+			    rd(dd.mdp + DD_VIG0 + DD_REC), kept ? "kept" : "NOT KEPT");
+		}
+	}
+	dd.half = half;
+	return kept;
+}
+
+/* a half-float frame did not go as it should: the pipes back on UEFI's framebuffer, and no such frame again in this run */
+static bool
+dd_half_refuse(const char *why)
+{
+	vm_offset_t rec = dd.mdp + DD_VIG0 + DD_REC;
+
+	dd.half_refused = true;
+	say("dd: half floats refused after %u: %s (format %#x unpack %#x FP16 %#x, FSR %#x FAR %#x%08x); 8 bits by the CPU from here on\n",
+	    dd.half_shown, why, rd(rec + 0x00), rd(rec + 0x04), rd(rec + DD_REC_FP16), rd(dd.cb + 0x58), rd(dd.cb + 0x64), rd(dd.cb + 0x60));
+	dd.showing = true;                      /* (what the pipes hold is not all the framebuffer's any more) */
+	dd_off();
+	return false;
+}
+
 /*
- * A frame of WIDTH x HEIGHT 32-bit pixels (BGRA, rows STRIDE bytes apart) on the whole panel, scaled by the display.
- * True once the display reads it; false = nothing changed (copy it, as before).
+ * A frame of WIDTH x HEIGHT 32-bit pixels (BGRA, rows STRIDE bytes apart) on the whole panel, scaled by the display; HALF: of
+ * 64-bit ones, four half floats (hdr=2). True once the display reads it; false = nothing changed (copy it, as before).
  */
 static bool
-dd_show(const void *pixels, uint32_t width, uint32_t height, uint32_t stride)
+dd_show(const void *pixels, uint32_t width, uint32_t height, uint32_t stride, bool half_floats)
 {
+	const uint32_t pixel = half_floats ? 8 : 4;
 	static uint32_t on = ~0u;
 	uint64_t iova;
 	uint32_t half = width / 2;
 
 	if (on == ~0u) {
-		on = 1;                 /* (default since kernel.dd2-1207, owner OK'd 12-07) */
+		on = 1;                 /* (default since kernel.dd2-1207; live-verified on pandora 2026-12-22) */
 		(void)PE_parse_boot_argn("fb_direct", &on, sizeof(on));
-		if (profile.board == NULL || strcmp(profile.board, "popsicle") != 0) {
+		if (profile.board == NULL || (strcmp(profile.board, "popsicle") != 0 && strcmp(profile.board, "pandora") != 0)) {
 			on = 0;
 		}
+		dd_panel_for_board();
 	}
 	/*
 	 * (2026-12-10, the line down the middle: owner 12-09 "a vertical line of displaced or blurred pixels", since ~12-08)
@@ -1001,13 +1272,16 @@ dd_show(const void *pixels, uint32_t width, uint32_t height, uint32_t stride)
 	}
 	const uint32_t seam = dd_variant;
 	if (!on || seam == 5 || (!dd.ready && dd.tried) || width < 2 || (width & 1) || height == 0 || width > DD_PANEL_W ||
-	    height > DD_PANEL_H || stride < width * 4) {
+	    height > DD_PANEL_H || stride < width * pixel || (half_floats && (dd_hdr() < 2 || dd.half_refused))) {
 		return false;
 	}
 	if (!dd.ready && !dd_setup()) {
 		return false;
 	}
-	if ((iova = dd_map(pixels, stride * (height - 1) + width * 4)) == 0 || (iova >> 32) != 0) {
+	if (half_floats && dd.half_refused) {
+		return false;                   /* (dd_setup() found the pipes in another format) */
+	}
+	if ((iova = dd_map(pixels, stride * (height - 1) + width * pixel)) == 0 || (iova >> 32) != 0) {
 		return false;
 	}
 #define DD_SEAM_MORE 2u
@@ -1066,12 +1340,43 @@ dd_show(const void *pixels, uint32_t width, uint32_t height, uint32_t stride)
 		/* on, RGB bilinear, blend, not DX, alpha bilinear */
 		wr(sc + 0x04, 1u | 3u << 16 | 1u << 31 | 1u << 14 | 1u << 10 | 1u << 29);
 	}
+	/* (the format and the colours change with the same flush as the address: no frame is read as the other kind) */
+	if (half_floats != dd.half || (half_floats && dd_hdr() >= 3 && dd_half_kind() != HALF_RAW && dd.half_factor != dd_edr)) {
+		if (!dd_half_set(half_floats) && half_floats) {
+			return dd_half_refuse("a register did not keep what was written");
+		}
+	}
+	const bool watched = half_floats && dd.half_shown < DD_HALF_WATCHED;
+	uint32_t frames = 0;
+
+	if (watched) {
+		wr(dd.cb + 0x58, 0xffffffff);
+	}
 	__asm__ volatile ("dsb sy" ::: "memory");
 	if (!dd_flush_wait()) {
+		if (watched) {
+			return dd_half_refuse("a flush was not taken");
+		}
 		if (dd.unlatched == 1) {
 			say("dd: a flush was not taken within 50 ms (kicked %u)\n", dd.kicked);
 		}
 	}
+	if (watched) {
+		/* (a few frames of the panel out of it: still running, and nothing read that is not mapped) */
+		frames = rd(dd.mdp + 0x18e000 + 0xac);
+		delay(40000);
+		frames = rd(dd.mdp + 0x18e000 + 0xac) - frames;
+		if ((rd(dd.cb + 0x58) & 0x1fe) != 0) {
+			return dd_half_refuse("the SMMU faulted");
+		}
+		if (frames == 0) {
+			return dd_half_refuse("the interface's frames stopped");
+		}
+		say("dd: half floats: frame %u: %ux%u (%u bytes a row) at IOVA %#llx, format %#x unpack %#x FP16 %#x, factor %u/65536; %u "
+		    "frames of the panel after it, FSR %#x\n", dd.half_shown + 1, width, height, stride, iova, rd(dd.mdp + DD_VIG0 + DD_REC),
+		    rd(dd.mdp + DD_VIG0 + DD_REC + 4), rd(dd.mdp + DD_VIG0 + DD_REC + DD_REC_FP16), dd.half_factor, frames, rd(dd.cb + 0x58));
+	}
+	dd.half_shown += half_floats;
 	dd.shown++;
 	if (!dd.showing || (dd.shown & 1023) == 1) {
 		say("dd: showing %ux%u (%u bytes a row) at IOVA %#llx; %u frames: %u taken, %u needed a start, %u not taken, %u slot "
@@ -1088,9 +1393,53 @@ hakios_dd_show(const void *pixels, uint32_t width, uint32_t height, uint32_t str
 	bool shown;
 
 	lck_mtx_lock(&dd_lock);
-	shown = dd_show(pixels, width, height, stride);
+	shown = dd_show(pixels, width, height, stride, false);
 	lck_mtx_unlock(&dd_lock);
 	return shown;
+}
+
+/* (hdr=2) the same for a frame of half floats, 'RGhA'; false: the caller makes 8-bit pixels of it, by hakios_dd_half_matrix() */
+bool hakios_dd_show_half(const void *pixels, uint32_t width, uint32_t height, uint32_t stride);
+bool
+hakios_dd_show_half(const void *pixels, uint32_t width, uint32_t height, uint32_t stride)
+{
+	bool shown;
+
+	lck_mtx_lock(&dd_lock);
+	shown = dd_show(pixels, width, height, stride, true);
+	lck_mtx_unlock(&dd_lock);
+	return shown;
+}
+
+/*
+ * (hdr=3) iOS's EDR factor, 16 fraction bits: 1 / headroom, what white is of the panel's full light. In the pipes with the next
+ * half-float frame, which is the first CoreAnimation has drawn for it.
+ */
+void hakios_dd_edr(uint64_t factor);
+void
+hakios_dd_edr(uint64_t factor)
+{
+	static unsigned said;
+	uint32_t is = half_factor(factor);
+
+	if (dd_hdr() < 3) {
+		return;
+	}
+	if (is != dd_edr && said < 40) {
+		said++;
+		say("dd: EDR factor %u/65536 (asked %#llx, was %u)%s\n", is, factor, dd_edr, said == 40 ? "; not said again" : "");
+	}
+	dd_edr = is;
+}
+
+/* the matrix the display's block has for half-float frames now (half_core.h), for a frame the CPU makes 8-bit pixels of */
+void hakios_dd_half_matrix(int32_t matrix[9]);
+void
+hakios_dd_half_matrix(int32_t matrix[9])
+{
+	enum half_kind kind = dd_half_kind();
+
+	half_matrix(kind, dd_hdr() >= 3 && kind != HALF_RAW ? dd_edr : HALF_FACTOR_ONE, matrix);
 }
 
 /* the pipes back on UEFI's framebuffer, as it left them (the display driver draws into it again) */
@@ -1117,6 +1466,9 @@ dd_off(void)
 		wr(sc + 0x40, dd.saved[p][10]);
 		wr(sc + 0x44, dd.saved[p][11]);
 		wr(sc + 0x04, dd.saved[p][4]);
+	}
+	if (dd.half) {
+		(void)dd_half_set(false);
 	}
 	__asm__ volatile ("dsb sy" ::: "memory");
 	(void)dd_flush_wait();
@@ -1166,9 +1518,9 @@ hakios_display_colour(const int64_t matrix[9])
 
 	lck_mtx_lock(&dd_lock);
 	if (on == ~0u) {
-		on = 1;
+		on = 1;                 /* (live-verified on pandora 2026-12-22) */
 		(void)PE_parse_boot_argn("display_colour", &on, sizeof(on));
-		if (profile.board == NULL || strcmp(profile.board, "popsicle") != 0) {
+		if (profile.board == NULL || (strcmp(profile.board, "popsicle") != 0 && strcmp(profile.board, "pandora") != 0)) {
 			on = 0;
 		}
 	}
@@ -1413,6 +1765,42 @@ apply_dark(void)
 	return true;
 }
 
+/*
+ * (idle_probe=2, board/idle_probe.c) While it is dark also the panel's display-off command (DCS 0x28), and 0x29 before it is lit again.
+ * Without the sleep that wants the panel's power-on sequence afterwards (0x10): its registers and its picture stay.
+ */
+static volatile bool panel_off_wish;
+static bool panel_is_off;
+
+bool hakios_panel_dark_off(bool on);
+bool
+hakios_panel_dark_off(bool on)
+{
+	if (on && (profile.backend != BL_DCS || broken || dma_packet == NULL)) {
+		return false;
+	}
+	panel_off_wish = on;
+	bl_poke();
+	return true;
+}
+
+/* by the thread that sends the brightness: the panel as it should be; false: it was not told (tried again) */
+static bool
+panel_follow(bool off)
+{
+	const uint8_t command = off ? 0x28 : 0x29;
+
+	if (off == panel_is_off) {
+		return true;
+	}
+	if (!dcs_send_bytes(&command, 1)) {
+		return false;
+	}
+	panel_is_off = off;
+	say("backlight: dcs: the panel's display %s\n", off ? "off" : "on");
+	return true;
+}
+
 /* dimmed (the idle timer's first step, or Darwin's dimmed display mode): at most this */
 #define BL_DIMMED_MAX   150
 
@@ -1442,7 +1830,7 @@ bl_thread(__unused void *argument, __unused wait_result_t result)
 				dark = apply_dark();
 			}
 			behind = true;                  /* lit again at once, where it was, when it is switched on */
-			if (dark || broken) {
+			if ((panel_follow(dark && panel_off_wish) && dark) || broken) {
 				assert_wait(&poke, THREAD_UNINT);
 			} else {
 				assert_wait_timeout(&poke, THREAD_UNINT, TICK_MS, NSEC_PER_MSEC);
@@ -1455,6 +1843,12 @@ bl_thread(__unused void *argument, __unused wait_result_t result)
 			continue;
 		}
 		dark = false;
+		for (int tries = 0; tries < 5 && !panel_scan_back(); tries++) {
+			delay(2000);
+		}
+		for (int tries = 0; tries < 5 && !panel_follow(false); tries++) {
+			delay(2000);
+		}
 
 		if (by_hand) {
 			target = want;
@@ -1632,6 +2026,7 @@ sysctl_level SYSCTL_HANDLER_ARGS
 		automatic = value;
 	} else if (arg1 == &power) {
 		power = value > 2 ? 1 : value;
+		hakios_idle_probe_poke();
 	} else if (arg1 == &ambient_mlx) {
 		ambient_mlx = value;
 		ambient_source = "virtual";
@@ -1723,9 +2118,10 @@ hakios_backlight_init(void)
 			uint32_t hz = 120;      /* (default 120 since kernel.dd4-120-1207, as the display driver's fb_hz) */
 
 			(void)PE_parse_boot_argn("fb_hz", &hz, sizeof(hz));
-			if (strcmp(profile.board, "popsicle") == 0) {
-				dpu_probe();
+			if (strcmp(profile.board, "popsicle") == 0 || strcmp(profile.board, "pandora") == 0) {
+				dpu_probe();    /* (only reads and says: the same DPU on both) */
 			}
+			/* (pandora) the switch below is the p2 42 02 0a's table: never sent to the q200 panel */
 			if (hz == 120 && strcmp(profile.board, "popsicle") == 0 && !profile.video_mode) {
 				/*
 				 * (2026-12-14) Both phones' panels already run at 120 Hz as the firmware leaves them: the owner's
@@ -1762,9 +2158,11 @@ hakios_backlight_init(void)
 void
 hakios_backlight_quiesce(void)
 {
+	(void)panel_scan_restore();
 	if (profile.backend != BL_DCS || profile.raw_restore == 0) {
 		return;
 	}
+	(void)panel_follow(false);
 	if (panel_at_120) {
 		panel_at_120 = !panel_switch(panel_hz_60, "at the run's end, back to 60 Hz");
 	}

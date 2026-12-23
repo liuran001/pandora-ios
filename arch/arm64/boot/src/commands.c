@@ -326,6 +326,15 @@ fb_command(char *cmd)
 			if (!run_kernel(have_cp, cp)) {
 				set_result("not-started", 0, 0);
 				compose_logs(NULL, 0);
+			} else if (kernel_power_off) {
+				/*
+				 * iOS's Shut Down in a run started over USB: switched off, as after a run from the menu. The loop used to wait
+				 * here, the screen black and the watchdog fed, for a computer to fetch the log: a phone that "hangs"
+				 * switching off.
+				 */
+				power_off();
+			} else if (kernel_restart) {
+				reboot();
 			}
 		} else if (starts_with(cmd, "oem hang")) {
 			fb_reply("OKAY", "watchdog test: not petting any more");

@@ -25,8 +25,15 @@ def main():
     entries = []
     for graph, sg, want in PLAN:
         b = vcpmblob.build(a, sg)
-        if b is None or len(b) - 8 != want:
-            sys.exit('sg %#x: %s, HyperOS registered %#x: STOP' % (sg, 'no blob' if b is None else '%#x' % (len(b) - 8), want))
+        if b is None:
+            sys.exit('sg %#x: no blob: STOP' % sg)
+        if len(b) - 8 != want:
+            # (2026-12-21) the sizes above are popsicle's (its HyperOS capture). Another phone's database gives its own
+            # (pandora: b0000044 0x4cd0); the kernel takes each length from the file's header, so it is said, not refused
+            if (os.environ.get('BOARD') or 'popsicle') == 'popsicle':
+                sys.exit('sg %#x: %#x, HyperOS registered %#x: STOP' % (sg, len(b) - 8, want))
+            print("vcpmpack: sg %#x: %#x (popsicle's HyperOS registered %#x): this phone's own" % (sg, len(b) - 8, want),
+                  file=sys.stderr)
         region += bytes((-len(region)) % 4096)
         entries.append((graph, sg, len(region), len(b)))
         region += b

@@ -34,6 +34,13 @@ bool hakios_ipa_data_ready(void);
  * so that nobody reads the GSI's registers with its clock off. leaving: on the way out, no lock taken.
  */
 void hakios_ipa_data_stop(bool leaving);
+/*
+ * (2026-12-22, modem_restart=N) The modem has crashed: the IPA rid of it, before TrustZone shuts it down (IPA 5.5 only; the
+ * data path is stopped meanwhile). False: the IPA is stuck, or not ours: no modem is to be started on it. Then, once the
+ * next one is up, the data path opened again.
+ */
+bool hakios_ipa_modem_crashed(void);
+void hakios_ipa_modem_started(void);
 /* One IP packet to the modem on QMAP mux `mux`. Copied. False if dropped (no room, too long). */
 bool hakios_ipa_transmit(uint8_t mux, const void *packet, size_t length);
 /*
@@ -56,6 +63,8 @@ void hakios_ipa_modem_endpoints(uint32_t *to_modem, uint32_t *from_modem);
 void hakios_cell_session(bool up, uint32_t address, uint32_t mask, uint32_t gateway, uint32_t dns1, uint32_t dns2, uint32_t mtu);
 /* Make en1 on the IPA's data path once hakios_ipa_data_setup() has succeeded. */
 void hakios_cell_attach(void);
+/* The modem was started again: what is done once per modem is done again at its first session (the filter bitmap). */
+void hakios_cell_modem_restarted(void);
 
 #endif /* KERNEL */
 #endif /* _SYS_HAKIOS_IPA_H_ */

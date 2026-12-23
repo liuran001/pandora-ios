@@ -237,12 +237,21 @@ xnumake() {
 		HOST_FLEX=flex HOST_BISON=bison HOST_GM4=m4 CC=xnu-clang CXX=xnu-clang++ LOGCOLORS=n "$@")
 }
 
-# objects of arm64 and arm64e builds share BUILD/obj (the old workspace did both): start over on a change
-if [ -f "$XNU_SRC/BUILD/obj/hakios-arch" ] && [ "$(cat "$XNU_SRC/BUILD/obj/hakios-arch")" != "$XNU_ARCH" ]; then
-	log "architecture changed: discarding BUILD/obj"
+# KERNEL_LEAN=1: the DEVELOPMENT kernel without what only Apple's kernel developers read and every lock, allocation and
+# system call pays for (config/MASTER.arm64.bcm2837 has the lists, SETUP/config/doconf and makedefs/MakeInc.def read this from
+# the environment). 0, the default: the DEVELOPMENT kernel as it is.
+export KERNEL_LEAN=${KERNEL_LEAN:-0}
+case $KERNEL_LEAN in 0 | 1) ;; *) die "KERNEL_LEAN=$KERNEL_LEAN: 0 or 1" ;; esac
+
+# objects of arm64 and arm64e builds share BUILD/obj (the old workspace did both), and those of a lean and a full kernel:
+# start over on a change
+built_for=$XNU_ARCH
+[ "$KERNEL_LEAN" = 0 ] || built_for="$XNU_ARCH lean"
+if [ -f "$XNU_SRC/BUILD/obj/hakios-arch" ] && [ "$(cat "$XNU_SRC/BUILD/obj/hakios-arch")" != "$built_for" ]; then
+	log "architecture or KERNEL_LEAN changed: discarding BUILD/obj"
 	rm -rf "$XNU_SRC/BUILD/obj"
 fi
-mkdir -p "$XNU_SRC/BUILD/obj" && echo "$XNU_ARCH" > "$XNU_SRC/BUILD/obj/hakios-arch"
+mkdir -p "$XNU_SRC/BUILD/obj" && echo "$built_for" > "$XNU_SRC/BUILD/obj/hakios-arch"
 
 # --- 3. the kernel's own static libraries, against this tree's headers -------------------------
 LIB=$SL/lib/kernel

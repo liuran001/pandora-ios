@@ -7,9 +7,15 @@
  */
 #include <kern/locks.h>
 
+#include "mm_votes.h"
+
 static LCK_GRP_DECLARE(hakios_soc_lock_group, "hakios-soc");
 
 LCK_MTX_DECLARE(hakios_aop_mailbox_lock, &hakios_soc_lock_group);
 LCK_MTX_DECLARE(hakios_smem_alloc_lock, &hakios_soc_lock_group);
 LCK_MTX_DECLARE(hakios_rsc_lock, &hakios_soc_lock_group);
 LCK_MTX_DECLARE(hakios_smmu_lock, &hakios_soc_lock_group);
+
+/* what the camera and the video decoder ask of the rails and the bus they share (board/mm_votes.h); taken before hakios_rsc_lock */
+LCK_MTX_DECLARE(hakios_mm_lock, &hakios_soc_lock_group);
+struct hakios_mm_votes hakios_mm_votes;

@@ -128,6 +128,9 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/sysctl.h>
+#include <sys/un.h>
+#include <notify.h>
 #include <errno.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
@@ -149,6 +152,7 @@
 #include <unistd.h>
 
 #include "absinthe_bag.h"
+#include "storepriv.h"
 
 extern const void *_dyld_get_shared_cache_range(size_t *length);
 
@@ -164,7 +168,58 @@ static uintptr_t slide;
 static bool watch_only;         /* accountsd: looked at, never changed (see the constructor) */
 static bool first_pass_pending; /* the constructor's first pass over the images is to come or under way */
 static bool g_absinthe_only;    /* amsaccountsd: install only the ISAMSBagShim absinthe-requests row */
+static bool g_opt_store_account; /* boot-arg store_account=1: bridge owner's ipatool iTunes account into AMS/storekitd */
+static bool g_opt_store_session; /* boot-arg store_session=1 (needs store_account=1): see "THE SESSION" */
+static bool g_opt_store_owned;   /* boot-arg store_owned=1: expose owner's DSID in AppStore for PurchaseHistory */
+static long long g_owned_dsid;   /* AppStore owned-apps DSID, set by libhakios-storeget.dylib */
 static CFStringRef storefront;
+
+static bool
+boot_arg_one(const char *key)
+{
+	static char args[1024];
+	static bool loaded;
+	size_t klen = strlen(key);
+
+	if (!loaded) {
+		size_t len = sizeof(args) - 1;
+
+		if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) == 0) {
+			args[len] = '\0';
+		} else {
+			args[0] = '\0';
+		}
+		loaded = true;
+	}
+	for (const char *p = args; (p = strstr(p, key)) != NULL; p += klen) {
+		if ((p == args || p[-1] == ' ' || p[-1] == '\t') && p[klen] == '=' && p[klen + 1] == '1' &&
+		    (p[klen + 2] == '\0' || p[klen + 2] == ' ' || p[klen + 2] == '\t')) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static const char *who_i_am(void);
+
+static bool
+is_store_daemon_proc(void)
+{
+	const char *me = who_i_am();
+
+	/* (only in-app purchases need the owner's account: the App Store and its other daemons go on as before) */
+	return me != NULL && strcmp(me, "storekitd") == 0;
+}
+
+static id signed_account_of(id store);
+static CFStringRef signed_account_storefront_if_match(id account);
+
+/* for libhakios-storeget.dylib (store_owned=1): AppState PurchaseHistory skips all rows if activeAccount.ams_DSID is nil */
+__attribute__((visibility("default"))) void
+hakios_store_set_owned_dsid(long long dsid)
+{
+	__atomic_store_n(&g_owned_dsid, dsid > 0 ? dsid : 0, __ATOMIC_RELEASE);
+}
 
 /* the table itself is at the end, where its functions are; the fetch hook reports what is missing */
 struct replacement {
@@ -289,14 +344,15 @@ static void
 sink_send(const char *buf, int n)
 {
 	static time_t dead_until;
-	const char *off = knob("HAKIOS_SINK");
+	const char *on = knob("HAKIOS_SINK"), *host = knob("HAKIOS_HOST");
 	struct sockaddr_in addr;
 	struct pollfd p;
 	int s, err = 0;
 	socklen_t len = sizeof(err);
 	time_t now = time(NULL);
 
-	if (n <= 0 || (off != NULL && *off == '0') || now < dead_until) {
+	/* (in clear text, to whoever has that address on the network the phone is on: only to a computer that was named) */
+	if (n <= 0 || (on != NULL ? *on == '0' : host == NULL || *host == '\0') || now < dead_until) {
 		return;
 	}
 	s = socket(AF_INET, SOCK_STREAM, 0);
@@ -374,7 +430,37 @@ say(const char *format, ...)
 	}
 }
 
-/* an object as a short string, for the log: a description, cut to fit */
+/*
+ * The account's name and number as the log must not have them. A lock of its own, held over nothing but these copies: an
+ * account's description is asked for from places that hold others.
+ */
+static pthread_mutex_t g_private_lock = PTHREAD_MUTEX_INITIALIZER;
+static char g_private_name[256];
+static long long g_private_dsid;
+
+static void
+keep_private(const char *name, long long dsid)
+{
+	pthread_mutex_lock(&g_private_lock);
+	strlcpy(g_private_name, name, sizeof(g_private_name));
+	g_private_dsid = dsid;
+	pthread_mutex_unlock(&g_private_lock);
+}
+
+static void
+mask_private(char *text)
+{
+	char name[sizeof(g_private_name)];
+	long long dsid;
+
+	pthread_mutex_lock(&g_private_lock);
+	strlcpy(name, g_private_name, sizeof(name));
+	dsid = g_private_dsid;
+	pthread_mutex_unlock(&g_private_lock);
+	storepriv_mask(text, name, dsid);
+}
+
+/* an object as a short string, for the log: a description, cut to fit, the owner's account name and number as stars */
 static const char *
 text_of(id object, char *buffer, size_t size)
 {
@@ -388,6 +474,7 @@ text_of(id object, char *buffer, size_t size)
 	if (description == NULL || !CFStringGetCString(description, buffer, (CFIndex)size, kCFStringEncodingUTF8)) {
 		return "(?)";
 	}
+	mask_private(buffer);
 	return buffer;
 }
 
@@ -1418,7 +1505,7 @@ new_jsctx_exception(id self, SEL cmd)
 static void marks_line(const char *line);
 
 /* the storefront apiToken, as the answer from the token service gives it (see keep_api_token) */
-static char api_token[1200];
+static const char *volatile api_token = "";
 
 /* an AMSMediaToken holding whatever token is in hand AT THIS MOMENT (the apiToken, if it has arrived) */
 static id
@@ -2682,7 +2769,7 @@ static id (*old_ams_storefront_media)(id, SEL, id);
 static id (*old_cached_storefront)(id, SEL);
 static id (*old_bag_storefront)(id, SEL, id);
 static id (*old_bag_storefront_active)(id, SEL, id);
-static id (*old_copy_storefront)(id, SEL, id);
+static bool (*old_copy_storefront)(id, SEL, id);
 static id (*old_bag_account)(id, SEL, id, bool);
 static id (*old_perform_fetch)(id, SEL, long, id, id);
 static id (*old_query_items)(id, SEL, id, id, id, id, id, id);
@@ -2696,21 +2783,55 @@ static id (*old_session_promise)(id, SEL);
 static id (*old_data_task_promise)(id, SEL, id);
 static id (*old_data_task)(id, SEL, id);
 
+/*
+ * (2026-12-22, a Turkish account that saw the Chinese store) the build's country comes before what the account has: this
+ * phone's account is AMS's local one, and Apple's servers write into it the store of the address it asks from
+ * ("143465-2,29" on a Chinese network). Without a HAKIOS_STOREFRONT the account's own is kept, and ours fills the gap.
+ * The account's own is also kept when it is the same country: Apple's server gives a Turkish one "143480-2,29", and
+ * AMS compares the whole text with what it asked for (_shouldRetryForStorefrontChange...), so "143480-1,29" in its
+ * place cost every process a second bag fetch.
+ */
+static bool storefront_given;
+
+/* the country's number out of a storefront ("143480-2,29"); 0: none */
+static long
+storefront_number(id front)
+{
+	char text[64];
+
+	return front != NULL ? atol(text_of(front, text, sizeof(text))) : 0;
+}
+
+static id
+the_storefront(id was)
+{
+	if (was != NULL && (!storefront_given || storefront_number(was) == storefront_number((id)storefront))) {
+		return was;
+	}
+	return (id)storefront;
+}
+
 static id
 new_ams_storefront(id self, SEL _cmd)
 {
+	CFStringRef acct_sf = g_opt_store_account ? signed_account_storefront_if_match(self) : NULL;
+
+	if (acct_sf != NULL) {
+		return (id)acct_sf;
+	}
 	entered[COUNT_ams_storefront]++;
 	id was = old_ams_storefront != NULL ? old_ams_storefront(self, _cmd) : NULL;
 	static bool said;
 
 	if (!said) {
-		char buffer[128];
+		char buffer[128], now[64];
 
 		said = true;
-		say("hakios: store: ams_storefront was %s, now " STOREFRONT "\n", text_of(was, buffer, sizeof(buffer)));
+		say("hakios: store: ams_storefront was %s, now %s\n", text_of(was, buffer, sizeof(buffer)),
+		    text_of(the_storefront(was), now, sizeof(now)));
 	}
 	returned[COUNT_ams_storefront]++;
-	return was != NULL ? was : (id)storefront;
+	return the_storefront(was);
 }
 
 /*
@@ -2725,19 +2846,24 @@ new_ams_storefront(id self, SEL _cmd)
 static id
 new_ams_storefront_media(id self, SEL _cmd, id media_type)
 {
+	CFStringRef acct_sf = g_opt_store_account ? signed_account_storefront_if_match(self) : NULL;
+
+	if (acct_sf != NULL) {
+		return (id)acct_sf;
+	}
 	entered[COUNT_storefrontMedia]++;
 	id was = old_ams_storefront_media != NULL ? old_ams_storefront_media(self, _cmd, media_type) : NULL;
 	static bool said;
 
 	if (!said) {
-		char one[64], two[128];
+		char one[64], two[128], now[64];
 
 		said = true;
-		say("hakios: store: ams_storefrontForMediaType:%s was %s, now " STOREFRONT "\n",
-		    text_of(media_type, one, sizeof(one)), text_of(was, two, sizeof(two)));
+		say("hakios: store: ams_storefrontForMediaType:%s was %s, now %s\n", text_of(media_type, one, sizeof(one)),
+		    text_of(was, two, sizeof(two)), text_of(the_storefront(was), now, sizeof(now)));
 	}
 	returned[COUNT_storefrontMedia]++;
-	return was != NULL ? was : (id)storefront;
+	return the_storefront(was);
 }
 
 static id
@@ -2746,9 +2872,12 @@ new_cached_storefront(id self, SEL _cmd)
 	entered[COUNT_cachedStorefront]++;
 	id was = old_cached_storefront != NULL ? old_cached_storefront(self, _cmd) : NULL;
 
-	say("hakios: store: cachedStorefront was %s\n", was != NULL ? "set" : "(nil), now " STOREFRONT);
+	char buffer[128], now[64];
+
+	say("hakios: store: cachedStorefront was %s, now %s\n", text_of(was, buffer, sizeof(buffer)),
+	    text_of(the_storefront(was), now, sizeof(now)));
 	returned[COUNT_cachedStorefront]++;
-	return was != NULL ? was : (id)storefront;
+	return the_storefront(was);
 }
 
 static id
@@ -2756,12 +2885,12 @@ new_bag_storefront(id self, SEL _cmd, id media_type)
 {
 	entered[COUNT_bagStorefront_fixed]++;
 	id was = old_bag_storefront != NULL ? old_bag_storefront(self, _cmd, media_type) : NULL;
-	char buffer[128];
+	char buffer[128], two[128], now[64];
 
-	say("hakios: store: bagStorefrontForAccountMediaType:%s was %s\n", text_of(media_type, buffer, sizeof(buffer)),
-	    was != NULL ? "set" : "(nil), now " STOREFRONT);
+	say("hakios: store: bagStorefrontForAccountMediaType:%s was %s, now %s\n", text_of(media_type, buffer, sizeof(buffer)),
+	    text_of(was, two, sizeof(two)), text_of(the_storefront(was), now, sizeof(now)));
 	returned[COUNT_bagStorefront_fixed]++;
-	return was != NULL ? was : (id)storefront;
+	return the_storefront(was);
 }
 
 static id
@@ -2769,24 +2898,26 @@ new_bag_storefront_active(id self, SEL _cmd, id media_type)
 {
 	entered[COUNT_bagStorefront_active]++;
 	id was = old_bag_storefront_active != NULL ? old_bag_storefront_active(self, _cmd, media_type) : NULL;
-	char buffer[128];
+	char buffer[128], two[128], now[64];
 
-	say("hakios: store: active bagStorefrontForAccountMediaType:%s was %s\n",
-	    text_of(media_type, buffer, sizeof(buffer)), was != NULL ? "set" : "(nil), now " STOREFRONT);
+	say("hakios: store: active bagStorefrontForAccountMediaType:%s was %s, now %s\n",
+	    text_of(media_type, buffer, sizeof(buffer)), text_of(was, two, sizeof(two)),
+	    text_of(the_storefront(was), now, sizeof(now)));
 	returned[COUNT_bagStorefront_active]++;
-	return was != NULL ? was : (id)storefront;
+	return the_storefront(was);
 }
 
-static id
+/* (iOS 27.0: B24@0:8@16) it copies the other account's storefronts into this one and answers whether any changed; it was
+ * answered with a storefront here, a pointer where a BOOL is read. Watched only: what it wrote is read through the above. */
+static bool
 new_copy_storefront(id self, SEL _cmd, id account)
 {
 	entered[COUNT_copyStorefront]++;
-	id was = old_copy_storefront != NULL ? old_copy_storefront(self, _cmd, account) : NULL;
+	bool changed = old_copy_storefront != NULL && old_copy_storefront(self, _cmd, account);
 
-	say("hakios: store: ams_copyStorefrontFromAccount: was %s\n",
-	    was != NULL ? "set" : "(nil), now " STOREFRONT);
+	say("hakios: store: ams_copyStorefrontFromAccount: %s\n", changed ? "changed it" : "nothing to change");
 	returned[COUNT_copyStorefront]++;
-	return was != NULL ? was : (id)storefront;
+	return changed;
 }
 
 /* not replaced, watched: this is the fallback line, and which way it goes is the question */
@@ -3293,8 +3424,14 @@ keep_api_token(id data)
 			p = end;
 		}
 	}
-	if (best_len > 40 && best_len != strlen(api_token)) {
-		memcpy(api_token, best, best_len + 1);
+	/* (a new one is as long as the old one: compared as a whole, and the old one left for who is reading it) */
+	if (best_len > 40 && strcmp(best, api_token) != 0) {
+		char *kept = strdup(best);
+
+		if (kept == NULL) {
+			return;
+		}
+		api_token = kept;
 		say("hakios: store: the storefront apiToken is in hand (%zu characters)\n", best_len);
 	}
 }
@@ -3835,6 +3972,43 @@ new_ams_complete(id self, SEL cmd, id session, id task, id error)
 
 	if (u != NULL) {
 		text_of(u, ub, sizeof(ub));
+	}
+	if (g_opt_store_account && who != NULL && strcmp(who, "storekitd") == 0 && task != NULL) {
+		id resp = ((id (*)(id, SEL))objc_msgSend)(task, sel_registerName("response"));
+		long status = resp != NULL && ((bool (*)(id, SEL, SEL))objc_msgSend)(resp,
+		    sel_registerName("respondsToSelector:"), sel_registerName("statusCode"))
+		    ? ((long (*)(id, SEL))objc_msgSend)(resp, sel_registerName("statusCode")) : 0;
+		id cur = ((id (*)(id, SEL))objc_msgSend)(task, sel_registerName("currentRequest"));
+		id hdrs = (cur != NULL ? cur : req) != NULL
+		    ? ((id (*)(id, SEL))objc_msgSend)(cur != NULL ? cur : req, sel_registerName("allHTTPHeaderFields")) : NULL;
+		id keys = hdrs != NULL ? ((id (*)(id, SEL))objc_msgSend)(hdrs, sel_registerName("allKeys")) : NULL;
+		long nkeys = keys != NULL ? ((long (*)(id, SEL))objc_msgSend)(keys, sel_registerName("count")) : 0;
+		char hnames[240] = "";
+		size_t hused = 0;
+		char errbuf[140] = "nil";
+		char urlshort[180] = "-";
+		const char *qmark;
+
+		for (long i = 0; i < nkeys && hused + 4 < sizeof(hnames); i++) {
+			id k = ((id (*)(id, SEL, long))objc_msgSend)(keys, sel_registerName("objectAtIndex:"), i);
+			char kb[64];
+			const char *ks = text_of(k, kb, sizeof(kb));
+
+			hused += (size_t)snprintf(hnames + hused, sizeof(hnames) - hused, "%s%s", i > 0 ? "," : "", ks);
+		}
+		if (error != NULL) {
+			char db[96] = "?";
+			id dom = ((id (*)(id, SEL))objc_msgSend)(error, sel_registerName("domain"));
+			long long code = ((long long (*)(id, SEL))objc_msgSend)(error, sel_registerName("code"));
+
+			snprintf(errbuf, sizeof(errbuf), "%s/%lld", dom != NULL ? text_of(dom, db, sizeof(db)) : "?", code);
+		}
+		strlcpy(urlshort, ub, sizeof(urlshort));
+		qmark = strchr(urlshort, '?');
+		if (qmark != NULL) {
+			*(char *)qmark = '\0';
+		}
+		say("hakios: store: storekitd HTTP %ld err=%s hdrs=[%s] %s\n", status, errbuf, hnames, urlshort);
 	}
 	if (on == NULL || *on == '0' || strstr(ub, "amp-api") == NULL) {
 		old_ams_complete(self, cmd, session, task, error);
@@ -7493,11 +7667,619 @@ new_local_itunes_account(id self, SEL cmd)
 	return account;
 }
 
+/*
+ * Real signed-in iTunes account bridged from ipatool via installerd (boot-arg store_account=1, OFF by default).
+ * Never logs PasswordToken or passwords.
+ */
+static pthread_mutex_t g_real_acct_lock = PTHREAD_MUTEX_INITIALIZER;
+static id g_signed_account;
+static long long g_acct_dsid;
+static char g_acct_email[256];
+static char g_acct_storefront[64];
+static CFStringRef g_acct_storefront_cf;
+static char g_acct_pod[32];
+static char g_acct_token[2048];
+static time_t g_acct_fetched_at;
+static int g_acct_notify_token = -1;
+
+static CFStringRef
+signed_account_storefront_if_match(id account)
+{
+	CFStringRef sf = NULL;
+
+	if (!g_opt_store_account || account == NULL) {
+		return NULL;
+	}
+	pthread_mutex_lock(&g_real_acct_lock);
+	if (account == g_signed_account && g_acct_storefront_cf != NULL) {
+		sf = g_acct_storefront_cf;
+	}
+	pthread_mutex_unlock(&g_real_acct_lock);
+	return sf;
+}
+
+static bool
+fetch_ipatool_account_from_installerd(bool want_token, char *email_out, size_t email_sz,
+    long long *dsid_out, char *sf_out, size_t sf_sz, char *pod_out, size_t pod_sz,
+    char *tok_out, size_t tok_sz)
+{
+	struct sockaddr_un a;
+	int s, flags, err = 0;
+	struct pollfd p;
+	char buf[4096];
+	size_t used = 0;
+	const char *req = want_token ? "STOREACCOUNT\n" : "ACCOUNTMETA\n";
+	bool got_done = false;
+
+	email_out[0] = '\0';
+	*dsid_out = 0;
+	sf_out[0] = '\0';
+	pod_out[0] = '\0';
+	if (tok_out != NULL && tok_sz > 0) {
+		tok_out[0] = '\0';
+	}
+	s = socket(AF_UNIX, SOCK_STREAM, 0);
+	if (s < 0) {
+		return false;
+	}
+	memset(&a, 0, sizeof(a));
+	a.sun_family = AF_UNIX;
+	strlcpy(a.sun_path, "/var/run/com.ioshyper.installerd.sock", sizeof(a.sun_path));
+	flags = fcntl(s, F_GETFL, 0);
+	fcntl(s, F_SETFL, flags | O_NONBLOCK);
+	if (connect(s, (struct sockaddr *)&a, sizeof(a)) != 0) {
+		err = errno;
+		if (err == EINPROGRESS || err == EAGAIN) {
+			socklen_t len = sizeof(err);
+
+			p.fd = s;
+			p.events = POLLOUT;
+			p.revents = 0;
+			if (poll(&p, 1, 1500) != 1 || getsockopt(s, SOL_SOCKET, SO_ERROR, &err, &len) != 0 || err != 0) {
+				close(s);
+				return false;
+			}
+		} else {
+			close(s);
+			return false;
+		}
+	}
+	(void)write(s, req, strlen(req));
+	while (used + 1 < sizeof(buf)) {
+		ssize_t n;
+
+		p.fd = s;
+		p.events = POLLIN;
+		p.revents = 0;
+		if (poll(&p, 1, 1500) != 1) {
+			break;
+		}
+		n = read(s, buf + used, sizeof(buf) - 1 - used);
+		if (n <= 0) {
+			break;
+		}
+		used += (size_t)n;
+	}
+	close(s);
+	buf[used] = '\0';
+	for (char *line = buf; line != NULL && *line != '\0'; ) {
+		char *nl = strchr(line, '\n');
+
+		if (nl != NULL) {
+			*nl = '\0';
+		}
+		if (strncmp(line, "email=", 6) == 0) {
+			strlcpy(email_out, line + 6, email_sz);
+		} else if (strncmp(line, "dsid=", 5) == 0) {
+			*dsid_out = strtoll(line + 5, NULL, 10);
+		} else if (strncmp(line, "storefront=", 11) == 0) {
+			strlcpy(sf_out, line + 11, sf_sz);
+		} else if (strncmp(line, "pod=", 4) == 0) {
+			strlcpy(pod_out, line + 4, pod_sz);
+		} else if (want_token && tok_out != NULL && strncmp(line, "token=", 6) == 0) {
+			strlcpy(tok_out, line + 6, tok_sz);
+		} else if (strcmp(line, "done") == 0) {
+			got_done = true;
+		}
+		line = nl != NULL ? nl + 1 : NULL;
+	}
+	memset(buf, 0, sizeof(buf));
+	return got_done && email_out[0] != '\0' && *dsid_out > 0;
+}
+
+static id
+signed_account_of(id store)
+{
+	time_t now = time(NULL);
+	int changed = 0;
+	bool need_refresh;
+	char email[256], sf[64], pod[32], tok[2048];
+	long long dsid = 0;
+	id acct = NULL;
+
+	if (!g_opt_store_account || !is_store_daemon_proc() || store == NULL) {
+		return NULL;
+	}
+	pthread_mutex_lock(&g_real_acct_lock);
+	if (g_acct_notify_token < 0) {
+		(void)notify_register_check("com.hakios.store.accountChanged", &g_acct_notify_token);
+	}
+	if (g_acct_notify_token >= 0) {
+		(void)notify_check(g_acct_notify_token, &changed);
+	}
+	need_refresh = changed != 0 || g_acct_fetched_at == 0 ||
+	    (g_signed_account != NULL ? (now - g_acct_fetched_at) >= 60 : (now - g_acct_fetched_at) >= 15);
+	if (!need_refresh) {
+		acct = g_signed_account;
+		pthread_mutex_unlock(&g_real_acct_lock);
+		return acct;
+	}
+	g_acct_fetched_at = now;
+	pthread_mutex_unlock(&g_real_acct_lock);
+
+	if (!fetch_ipatool_account_from_installerd(true, email, sizeof(email), &dsid, sf, sizeof(sf),
+	    pod, sizeof(pod), tok, sizeof(tok))) {
+		memset(tok, 0, sizeof(tok));
+		pthread_mutex_lock(&g_real_acct_lock);
+		acct = g_signed_account;
+		pthread_mutex_unlock(&g_real_acct_lock);
+		return acct;
+	}
+	if (sf[0] != '\0' && strchr(sf, '-') == NULL) {
+		/* the store the pages already use, whole, when it is the account's country; else the bare number is Apple's to read */
+		char ours[64] = "";
+
+		if (storefront != NULL && CFStringGetCString(storefront, ours, sizeof(ours), kCFStringEncodingUTF8) &&
+		    strncmp(ours, sf, strlen(sf)) == 0 && ours[strlen(sf)] == '-') {
+			strlcpy(sf, ours, sizeof(sf));
+		}
+	}
+
+	/*
+	 * The account is made without the lock: its setters read ams_DSID and ams_storefront, which are ours and take
+	 * the same lock (held here, the process waited for itself for ever, and so did the App Store behind it).
+	 */
+	id made = NULL;
+	bool stale;
+
+	keep_private(email, dsid);      /* before there is an account anybody could describe */
+	pthread_mutex_lock(&g_real_acct_lock);
+	stale = g_signed_account == NULL || g_acct_dsid != dsid || strcmp(g_acct_email, email) != 0;
+	pthread_mutex_unlock(&g_real_acct_lock);
+	if (stale) {
+		Class acct_cls = objc_getClass("ACAccount");
+		Class num_cls = objc_getClass("NSNumber");
+		Class str_cls = objc_getClass("NSString");
+		id type = ((id (*)(id, SEL, id))objc_msgSend)(store,
+		    sel_registerName("accountTypeWithAccountTypeIdentifier:"), (id)CFSTR("com.apple.account.iTunesStore"));
+
+		if (type == NULL) {
+			Class type_cls = objc_getClass("ACAccountType");
+
+			type = type_cls != Nil ? ((id (*)(id, SEL))objc_msgSend)(((id (*)(id, SEL))objc_msgSend)(
+			    (id)type_cls, sel_registerName("alloc")), sel_registerName("init")) : NULL;
+			if (type != NULL) {
+				((void (*)(id, SEL, id, id))objc_msgSend)(type, sel_registerName("setValue:forKey:"),
+				    (id)CFSTR("com.apple.account.iTunesStore"), (id)CFSTR("identifier"));
+				((void (*)(id, SEL, id, id))objc_msgSend)(type, sel_registerName("setValue:forKey:"),
+				    (id)CFSTR("iTunes Store"), (id)CFSTR("accountTypeDescription"));
+			}
+		}
+		if (acct_cls != Nil && num_cls != Nil && str_cls != Nil && type != NULL) {
+			id fresh = ((id (*)(id, SEL))objc_msgSend)((id)acct_cls, sel_registerName("alloc"));
+
+			fresh = fresh != NULL ? ((id (*)(id, SEL, id))objc_msgSend)(fresh,
+			    sel_registerName("initWithAccountType:"), type) : NULL;
+			if (fresh != NULL) {
+				id email_s = ((id (*)(id, SEL, const char *))objc_msgSend)((id)str_cls,
+				    sel_registerName("stringWithUTF8String:"), email);
+				id dsid_n = ((id (*)(id, SEL, long long))objc_msgSend)((id)num_cls,
+				    sel_registerName("numberWithLongLong:"), dsid);
+				id sf_s = sf[0] != '\0' ? ((id (*)(id, SEL, const char *))objc_msgSend)((id)str_cls,
+				    sel_registerName("stringWithUTF8String:"), sf) : (id)storefront;
+
+				if (email_s != NULL) {
+					((void (*)(id, SEL, id))objc_msgSend)(fresh, sel_registerName("setUsername:"), email_s);
+				}
+				if (dsid_n != NULL) {
+					if (((bool (*)(id, SEL, SEL))objc_msgSend)(fresh,
+					    sel_registerName("respondsToSelector:"), sel_registerName("ams_setDSID:"))) {
+						((void (*)(id, SEL, id))objc_msgSend)(fresh,
+						    sel_registerName("ams_setDSID:"), dsid_n);
+					}
+					((void (*)(id, SEL, id, id))objc_msgSend)(fresh,
+					    sel_registerName("setAccountProperty:forKey:"), dsid_n, (id)CFSTR("dsid"));
+				}
+				if (sf_s != NULL && ((bool (*)(id, SEL, SEL))objc_msgSend)(fresh,
+				    sel_registerName("respondsToSelector:"), sel_registerName("ams_setStorefront:"))) {
+					((void (*)(id, SEL, id))objc_msgSend)(fresh,
+					    sel_registerName("ams_setStorefront:"), sf_s);
+				}
+				if (pod[0] != '\0') {
+					id pod_s = ((id (*)(id, SEL, const char *))objc_msgSend)((id)str_cls,
+					    sel_registerName("stringWithUTF8String:"), pod);
+
+					if (pod_s != NULL) {
+						((void (*)(id, SEL, id, id))objc_msgSend)(fresh,
+						    sel_registerName("setAccountProperty:forKey:"), pod_s, (id)CFSTR("itspod"));
+					}
+				}
+				made = fresh;
+				say("hakios: store(%s): bridged signed-in iTunes account from ipatool (storefront=%s token=%s)\n",
+				    who_i_am(), sf[0] != '\0' ? sf : "as before", tok[0] != '\0' ? "present" : "missing");
+			}
+		}
+	}
+
+	pthread_mutex_lock(&g_real_acct_lock);
+	if (made != NULL) {
+		g_signed_account = made;   /* (the one before is kept: somebody may still hold it) */
+	}
+	g_acct_dsid = dsid;
+	strlcpy(g_acct_email, email, sizeof(g_acct_email));
+	strlcpy(g_acct_storefront, sf, sizeof(g_acct_storefront));
+	/* (callers hold the string without a count of their own: a new one only when the store changed, the old one kept) */
+	if (sf[0] != '\0') {
+		CFStringRef now_sf = CFStringCreateWithCString(NULL, sf, kCFStringEncodingUTF8);
+
+		if (now_sf != NULL && g_acct_storefront_cf != NULL && CFEqual(now_sf, g_acct_storefront_cf)) {
+			CFRelease(now_sf);
+		} else if (now_sf != NULL) {
+			g_acct_storefront_cf = now_sf;
+		}
+	}
+	strlcpy(g_acct_pod, pod, sizeof(g_acct_pod));
+	if (tok[0] != '\0') {
+		strlcpy(g_acct_token, tok, sizeof(g_acct_token));
+	}
+	acct = g_signed_account;
+	pthread_mutex_unlock(&g_real_acct_lock);
+	memset(tok, 0, sizeof(tok));
+	return acct;
+}
+
+static bool
+is_itunes_type_id(id type_id)
+{
+	char b[96];
+
+	return type_id != NULL && strcmp(text_of(type_id, b, sizeof(b)), "com.apple.account.iTunesStore") == 0;
+}
+
+static id (*old_ams_dsid)(id, SEL);
+
+static id
+new_ams_dsid(id self, SEL cmd)
+{
+	id was = old_ams_dsid != NULL ? old_ams_dsid(self, cmd) : NULL;
+
+	if (was != NULL) {
+		return was;
+	}
+	if (g_opt_store_account && self != NULL) {
+		long long d = 0;
+
+		pthread_mutex_lock(&g_real_acct_lock);
+		if (self == g_signed_account && g_acct_dsid > 0) {
+			d = g_acct_dsid;
+		}
+		pthread_mutex_unlock(&g_real_acct_lock);
+		if (d > 0) {
+			Class num_cls = objc_getClass("NSNumber");
+
+			if (num_cls != Nil) {
+				return ((id (*)(id, SEL, long long))objc_msgSend)((id)num_cls,
+				    sel_registerName("numberWithLongLong:"), d);
+			}
+		}
+	}
+	if (g_opt_store_owned && who != NULL && strcmp(who, "AppStore") == 0 && self != NULL) {
+		id type = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("accountType"));
+		id tid = type != NULL ? ((id (*)(id, SEL))objc_msgSend)(type, sel_registerName("identifier")) : NULL;
+
+		if (self == made_account || is_itunes_type_id(tid)) {
+			long long d = __atomic_load_n(&g_owned_dsid, __ATOMIC_ACQUIRE);
+
+			if (d > 0) {
+				Class num_cls = objc_getClass("NSNumber");
+
+				if (num_cls != Nil) {
+					return ((id (*)(id, SEL, long long))objc_msgSend)((id)num_cls,
+					    sel_registerName("numberWithLongLong:"), d);
+				}
+			}
+		}
+	}
+	return NULL;
+}
+
+static id (*old_secure_token)(id, SEL, id);
+
+static id
+new_secure_token(id self, SEL cmd, id account)
+{
+	id was = old_secure_token != NULL ? old_secure_token(self, cmd, account) : NULL;
+
+	if (was != NULL || !g_opt_store_account || !is_store_daemon_proc() || account == NULL) {
+		return was;
+	}
+	(void)signed_account_of(self);
+	char tok[2048] = "";
+	bool match = false;
+	/* (read before the lock, which ams_DSID takes itself) */
+	id d = ((id (*)(id, SEL))objc_msgSend)(account, sel_registerName("ams_DSID"));
+	long long dsid = d != NULL ? ((long long (*)(id, SEL))objc_msgSend)(d, sel_registerName("longLongValue")) : 0;
+
+	pthread_mutex_lock(&g_real_acct_lock);
+	if (g_signed_account != NULL && g_acct_token[0] != '\0') {
+		match = account == g_signed_account || (g_acct_dsid > 0 && dsid == g_acct_dsid);
+		if (match) {
+			strlcpy(tok, g_acct_token, sizeof(tok));
+		}
+	}
+	pthread_mutex_unlock(&g_real_acct_lock);
+	if (match && tok[0] != '\0') {
+		static bool said;
+		Class str_cls = objc_getClass("NSString");
+		id res = str_cls != Nil ? ((id (*)(id, SEL, const char *))objc_msgSend)((id)str_cls,
+		    sel_registerName("stringWithUTF8String:"), tok) : NULL;
+
+		memset(tok, 0, sizeof(tok));
+		if (!said) {
+			said = true;
+			say("hakios: store(%s): ams_secureTokenForAccount: supplied from ipatool session (redacted)\n",
+			    who_i_am());
+		}
+		return res;
+	}
+	memset(tok, 0, sizeof(tok));
+	return NULL;
+}
+
+/*
+ * THE SESSION (boot-arg store_session=1, needs store_account=1; storekitd only)
+ *
+ * With store_account=1 a request for the owner's account carries its number (X-Dsid) and its token (X-Token). Read out
+ * of 27.0 (24A437), three more things stand between it and Apple's own answer, and each has an end here:
+ *
+ *  1. The cookies. -[ACAccount ams_cookies] asks amsaccountsd, which knows only accounts of its own database and has none
+ *     for ours. The owner did sign in, with ipatool, and Apple gave cookies for that: installerd hands over those
+ *     (STORECOOKIES; the unexpired ones, Apple's hosts, this account). AMS then matches each one's host, path and
+ *     lifetime to the request itself (-ams_cookiesForURL:bag:cleanupGlobalCookies:), so all of them may be given here.
+ *  2. AuthKit's headers. -[NSMutableURLRequest ams_addAuthKitHeaders] waits for akd with no time limit of its own, and
+ *     its caller logs an error and goes on without them. So the wait gets an end, and nothing is put in their place: a
+ *     request without them is one Apple may refuse, and then that is the answer.
+ *  3. Reverse push: a task waits for a push connection, and there is no apsd registration here. Apple's own switch says
+ *     no: +[AMSDefaults reversePushEnabled] == 2 is "Reverse push disabled (AMSDefaults)".
+ *     (The idea of 3: GIT-LINCC/nx789j-hakios-ios26 2399474 userland/inject_store26.m 5955-5989 and
+ *     akshaynexus/OneiOS 3a000d4 tools/sapd/compat/OneiOSAppleID.mm 1608-1629; by another method, theirs is not in 27.0.)
+ *
+ * No Objective-C runs under a lock in here.
+ */
+#define AUTHKIT_WAIT    6.0     /* seconds; a guess: akd answers in well under one when it can at all */
+
+static pthread_mutex_t g_session_lock = PTHREAD_MUTEX_INITIALIZER;
+static CFArrayRef g_session_cookies;    /* NSHTTPCookie */
+static long long g_session_dsid;        /* whose they are */
+static time_t g_session_at;
+
+/* the answer to STORECOOKIES, whole (it ends in "done"), or NULL; the caller clears and frees it */
+static char *
+fetch_store_cookies(void)
+{
+	static const char req[] = "STORECOOKIES\n";
+	struct sockaddr_un a;
+	struct timeval tv = { .tv_sec = 2 };
+	char *buf;
+	size_t used = 0;
+	int one = 1;
+	int s = socket(AF_UNIX, SOCK_STREAM, 0);
+
+	if (s < 0) {
+		return NULL;
+	}
+	memset(&a, 0, sizeof(a));
+	a.sun_family = AF_UNIX;
+	strlcpy(a.sun_path, "/var/run/com.ioshyper.installerd.sock", sizeof(a.sun_path));
+	(void)setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+	(void)setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	(void)setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+	buf = calloc(1, STORECOOKIES_MAX + 1);
+	if (buf == NULL || connect(s, (struct sockaddr *)&a, sizeof(a)) != 0 ||
+	    write(s, req, sizeof(req) - 1) != (ssize_t)(sizeof(req) - 1)) {
+		free(buf);
+		close(s);
+		return NULL;
+	}
+	while (used < STORECOOKIES_MAX) {
+		ssize_t n = read(s, buf + used, STORECOOKIES_MAX - used);
+
+		if (n <= 0) {
+			break;
+		}
+		used += (size_t)n;
+	}
+	close(s);
+	if (used < 5 || strcmp(buf + used - 5, "done\n") != 0) {
+		memset_s(buf, STORECOOKIES_MAX, 0, STORECOOKIES_MAX);
+		free(buf);
+		return NULL;
+	}
+	return buf;
+}
+
+/* one line's cookie as Foundation's, autoreleased */
+static id
+cookie_made(const struct storecookie *c)
+{
+	char host[204];
+	const void *keys[8], *values[8];
+	CFStringRef name = CFStringCreateWithCString(NULL, c->name, kCFStringEncodingUTF8);
+	CFStringRef value = CFStringCreateWithCString(NULL, c->value, kCFStringEncodingUTF8);
+	CFStringRef domain, path = CFStringCreateWithCString(NULL, c->path, kCFStringEncodingUTF8);
+	CFDateRef end = CFDateCreate(NULL, (CFAbsoluteTime)c->expires - kCFAbsoluteTimeIntervalSince1970);
+	CFDictionaryRef all = NULL;
+	Class cls = objc_getClass("NSHTTPCookie");
+	CFIndex n = 0;
+	id made = NULL;
+
+	/* (a domain with a dot in front is good for the hosts under it as well) */
+	snprintf(host, sizeof(host), "%s%s", c->host_only ? "" : ".", c->domain);
+	domain = CFStringCreateWithCString(NULL, host, kCFStringEncodingUTF8);
+	if (name != NULL && value != NULL && domain != NULL && path != NULL && end != NULL && cls != Nil) {
+		keys[n] = CFSTR("Name"), values[n++] = name;
+		keys[n] = CFSTR("Value"), values[n++] = value;
+		keys[n] = CFSTR("Domain"), values[n++] = domain;
+		keys[n] = CFSTR("Path"), values[n++] = path;
+		keys[n] = CFSTR("Expires"), values[n++] = end;
+		if (c->secure) {
+			keys[n] = CFSTR("Secure"), values[n++] = CFSTR("TRUE");
+		}
+		if (c->http_only) {
+			keys[n] = CFSTR("HttpOnly"), values[n++] = CFSTR("TRUE");
+		}
+		all = CFDictionaryCreate(NULL, keys, values, n, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	}
+	if (all != NULL) {
+		made = ((id (*)(id, SEL, id))objc_msgSend)((id)cls, sel_registerName("cookieWithProperties:"), (id)all);
+		CFRelease(all);
+	}
+	if (name != NULL) CFRelease(name);
+	if (value != NULL) CFRelease(value);
+	if (domain != NULL) CFRelease(domain);
+	if (path != NULL) CFRelease(path);
+	if (end != NULL) CFRelease(end);
+	return made;
+}
+
+/* the session cookies of account number dsid, read again after half a minute; retained, or NULL when there are none */
+static CFArrayRef
+session_cookies(long long dsid)
+{
+	time_t now = time(NULL);
+	CFArrayRef have = NULL, before = NULL;
+	CFMutableArrayRef fresh;
+	bool young;
+	char *text, *line, *next;
+
+	pthread_mutex_lock(&g_session_lock);
+	young = g_session_dsid == dsid && g_session_at != 0 && now - g_session_at < 30;
+	if (young && g_session_cookies != NULL) {
+		have = (CFArrayRef)CFRetain(g_session_cookies);
+	}
+	pthread_mutex_unlock(&g_session_lock);
+	if (young) {
+		return have;
+	}
+	text = fetch_store_cookies();
+	fresh = text != NULL ? CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks) : NULL;
+	for (line = text; fresh != NULL && line != NULL && *line != '\0'; line = next) {
+		struct storecookie c;
+
+		next = strchr(line, '\n');
+		if (next != NULL) {
+			*next++ = '\0';
+		}
+		if (storecookie_parse(line, &c) && storecookie_usable(&c, dsid, now)) {
+			id made = cookie_made(&c);
+
+			if (made != NULL) {
+				CFArrayAppendValue(fresh, (const void *)made);
+			}
+		}
+	}
+	if (text != NULL) {
+		memset_s(text, STORECOOKIES_MAX, 0, STORECOOKIES_MAX);
+		free(text);
+	}
+	if (fresh != NULL) {
+		static CFIndex told = -1;
+		CFIndex n = CFArrayGetCount(fresh);
+
+		if (__atomic_exchange_n(&told, n, __ATOMIC_RELAXED) != n) {
+			say("hakios: store(%s): session: %ld cookies of the signed-in account's own\n", who_i_am(), (long)n);
+		}
+	}
+	pthread_mutex_lock(&g_session_lock);
+	before = g_session_cookies;
+	g_session_cookies = fresh;
+	g_session_dsid = dsid;
+	g_session_at = now;
+	have = fresh != NULL ? (CFArrayRef)CFRetain(fresh) : NULL;
+	pthread_mutex_unlock(&g_session_lock);
+	if (before != NULL) {
+		CFRelease(before);
+	}
+	return have;
+}
+
+static id (*old_ams_cookies)(id, SEL);
+
+static id
+new_ams_cookies(id self, SEL cmd)
+{
+	long long dsid = 0;
+	CFArrayRef ours;
+
+	if (g_opt_store_session && is_store_daemon_proc() && self != NULL) {
+		pthread_mutex_lock(&g_real_acct_lock);
+		if (self == g_signed_account) {
+			dsid = g_acct_dsid;
+		}
+		pthread_mutex_unlock(&g_real_acct_lock);
+	}
+	if (dsid <= 0) {
+		return old_ams_cookies(self, cmd);
+	}
+	ours = session_cookies(dsid);
+	/* (none is an empty list, not Apple's question to a daemon that has never heard of this account) */
+	if (ours == NULL) {
+		ours = CFArrayCreate(NULL, NULL, 0, &kCFTypeArrayCallBacks);
+	}
+	return (id)CFAutorelease(ours);
+}
+
+static id (*old_add_authkit)(id, SEL);
+
+static id
+new_add_authkit(id self, SEL cmd)
+{
+	id promise = old_add_authkit(self, cmd);
+	SEL limit = sel_registerName("promiseWithTimeout:");
+	id limited;
+
+	if (!g_opt_store_session || !is_store_daemon_proc() || promise == NULL ||
+	    !class_respondsToSelector(object_getClass(promise), limit)) {
+		return promise;
+	}
+	limited = ((id (*)(id, SEL, double))objc_msgSend)(promise, limit, AUTHKIT_WAIT);
+	return limited != NULL ? limited : promise;
+}
+
+static long long (*old_reverse_push)(id, SEL);
+
+static long long
+new_reverse_push(id self, SEL cmd)
+{
+	static int told;
+
+	if (!g_opt_store_session || !is_store_daemon_proc()) {
+		return old_reverse_push(self, cmd);
+	}
+	if (__sync_fetch_and_add(&told, 1) == 0) {
+		say("hakios: store(%s): session: reverse push answered as disabled\n", who_i_am());
+	}
+	return 2;
+}
+
 static BOOL (*old_is_local_account)(id, SEL);
 
 static BOOL
 new_is_local_account(id self, SEL cmd)
 {
+	if (g_opt_store_account && self != NULL && self == g_signed_account) {
+		return NO;
+	}
 	if (self != NULL && self == made_account) {
 		static bool said;
 
@@ -7606,15 +8388,26 @@ static id
 new_active_account(id self, SEL cmd)
 {
 	(void)cmd;
+	if (g_opt_store_account && is_store_daemon_proc()) {
+		id real = signed_account_of(self);
+
+		if (real != NULL) {
+			return real;
+		}
+	}
 	return local_account_of(self, "ams_activeiTunesAccount");
 }
 
 static id
 new_active_account_type(id self, SEL cmd, void *media_type)
 {
-	id account = local_account_of(self, "ams_activeiTunesAccountForMediaType:");
+	id account = (g_opt_store_account && is_store_daemon_proc()) ? signed_account_of(self) : NULL;
 	Class promise_class;
 	const char *bare;
+
+	if (account == NULL) {
+		account = local_account_of(self, "ams_activeiTunesAccountForMediaType:");
+	}
 
 	(void)cmd, (void)media_type;
 	/*
@@ -7720,6 +8513,24 @@ new_cached_accounts_ids(id self, SEL cmd, void *ids, void *completion)
 static void
 new_accounts_type_options(id self, SEL cmd, void *type, void *options, void *completion)
 {
+	if (g_opt_store_account && is_store_daemon_proc() && type != NULL && completion != NULL) {
+		id tid = ((id (*)(id, SEL))objc_msgSend)((id)type, sel_registerName("identifier"));
+
+		if (is_itunes_type_id(tid)) {
+			id real = signed_account_of(self);
+
+			if (real != NULL) {
+				struct block_layout *b = completion;
+				id arr = ((id (*)(Class, SEL, id))objc_msgSend)(objc_getClass("NSArray"),
+				    sel_registerName("arrayWithObject:"), real);
+
+				if (b != NULL && b->invoke != NULL) {
+					b->invoke(b, arr, NULL);
+					return;
+				}
+			}
+		}
+	}
 	if (answer_account_queries()) {
 		hand_the_accounts_to(completion, self, "accountsWithAccountType:options:");
 		return;
@@ -7777,6 +8588,18 @@ new_accounts_with_type(id self, SEL cmd, void *type)
 	long n = how_many(answer);
 	static int told;
 
+	if (g_opt_store_account && is_store_daemon_proc() && n <= 0 && type != NULL) {
+		id tid = ((id (*)(id, SEL))objc_msgSend)((id)type, sel_registerName("identifier"));
+
+		if (is_itunes_type_id(tid)) {
+			id real = signed_account_of(self);
+
+			if (real != NULL) {
+				return ((id (*)(Class, SEL, id))objc_msgSend)(objc_getClass("NSArray"),
+				    sel_registerName("arrayWithObject:"), real);
+			}
+		}
+	}
 	if (fill != NULL && *fill != '0' && n <= 0) {
 		id ours = one_account_list(self);
 
@@ -7806,6 +8629,14 @@ new_accounts_with_type_id(id self, SEL cmd, void *identifier)
 	const char *fill = knob("HAKIOS_LIST_ACCOUNT");
 	long n = how_many(answer);
 
+	if (g_opt_store_account && is_store_daemon_proc() && n <= 0 && is_itunes_type_id((id)identifier)) {
+		id real = signed_account_of(self);
+
+		if (real != NULL) {
+			return ((id (*)(Class, SEL, id))objc_msgSend)(objc_getClass("NSArray"),
+			    sel_registerName("arrayWithObject:"), real);
+		}
+	}
 	if (fill != NULL && *fill != '0' && n <= 0) {
 		id ours = one_account_list(self);
 
@@ -9227,6 +10058,12 @@ static struct replacement replacements[] = {
 	{ "ACAccount", "ams_storefront", false, (IMP)new_ams_storefront, (IMP *)&old_ams_storefront, false },
 	{ "ACAccount", "ams_storefrontForMediaType:", false, (IMP)new_ams_storefront_media,
 	  (IMP *)&old_ams_storefront_media, false },
+	{ "ACAccount", "ams_DSID", false, (IMP)new_ams_dsid, (IMP *)&old_ams_dsid, false },
+	{ "ACAccountStore", "ams_secureTokenForAccount:", false, (IMP)new_secure_token,
+	  (IMP *)&old_secure_token, false },
+	{ "ACAccount", "ams_cookies", false, (IMP)new_ams_cookies, (IMP *)&old_ams_cookies, false },
+	{ "NSMutableURLRequest", "ams_addAuthKitHeaders", false, (IMP)new_add_authkit, (IMP *)&old_add_authkit, false },
+	{ "AMSDefaults", "reversePushEnabled", true, (IMP)new_reverse_push, (IMP *)&old_reverse_push, false },
 	{ "ACAccount", "ams_isLocalAccount", false, (IMP)new_is_local_account,
 	  (IMP *)&old_is_local_account, false },
 	{ "ACAccountStore", "ams_localiTunesAccount", false, (IMP)new_local_itunes_account,
@@ -9827,6 +10664,16 @@ hakios_store_init(void)
 	 * served there, and its AMS bag load hung exactly as appstored's did before these answers ("Awaiting bag
 	 * load", never loaded): Jetpack Joyride waited for its prices for ever at 40% of its loading screen.
 	 */
+	g_opt_store_account = boot_arg_one("store_account");
+	g_opt_store_owned = boot_arg_one("store_owned");
+	g_opt_store_session = g_opt_store_account && boot_arg_one("store_session") && is_store_daemon_proc();
+	for (size_t i = 0; !g_opt_store_session && i < replacement_count(); i++) {
+		/* without store_session=1 its three methods are not touched at all */
+		if (replacements[i].replacement == (IMP)new_ams_cookies || replacements[i].replacement == (IMP)new_add_authkit ||
+		    replacements[i].replacement == (IMP)new_reverse_push) {
+			replacements[i].done = true;
+		}
+	}
 	if (name == NULL || (strcmp(name, "appstored") != 0 && strcmp(name, "AppStore") != 0
 	    && strcmp(name, "jetpackassetd") != 0 && strcmp(name, "amsaccountsd") != 0
 	    && strcmp(name, "storekitd") != 0)) {
@@ -9850,6 +10697,7 @@ hakios_store_init(void)
 		const char *wanted = knob("HAKIOS_STOREFRONT");
 		const char *nothing = knob("HAKIOS_NO_HOOKS");
 
+		storefront_given = wanted != NULL;
 		storefront = CFStringCreateWithCString(NULL, wanted != NULL ? wanted : STOREFRONT,
 		    kCFStringEncodingUTF8);
 		if (nothing != NULL && *nothing != '0') {

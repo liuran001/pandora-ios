@@ -1,0 +1,25 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -7202,6 +7202,22 @@
+  // (hakios usage 0, work/ca-variants/patch-m2v-usage0.py) MTLTextureUsageUnknown is any use, as Apple's Metal takes it
+  if(d && d.usage==MTLTextureUsageUnknown && !gCountsSurfaceUse){MTLTextureDescriptor *any=[d copy];   // (apps only: not the window server)
+   any.usage=MTLTextureUsageShaderRead|MTLTextureUsageShaderWrite|MTLTextureUsageRenderTarget;d=any;}
++ // (hakios 2026-12-23) Apple's GPUs render into any surface texture of a renderable format, whatever usage it was made with: MapKit draws a map
++ // snapshot into one that does not say RenderTarget (Weather's map tile turned for ever). So such a texture is made a target too; where
++ // that cannot be made, it is made as asked. Apps only, as above.
++ if(d && surface && !gCountsSurfaceUse && d.usage!=MTLTextureUsageUnknown && !(d.usage&MTLTextureUsageRenderTarget) && IOSurfaceGetPlaneCount(surface)<2) {
++  switch((NSUInteger)d.pixelFormat){
++  case 10: case 30: case 70: case 71: case 80: case 81: case 90: case 94: case 115: {
++   static std::atomic<unsigned> told;
++   if(told.fetch_add(1)<4)fprintf(stderr,"metal2vulkan: %s surface texture fmt %lu %lux%lu usage %lx made a render target too\n",getprogname(),
++                                  (unsigned long)d.pixelFormat,(unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.usage);
++   MTLTextureDescriptor *too=[d copy];too.usage=d.usage|MTLTextureUsageRenderTarget;
++   id<MTLTexture> made=[(id<MTLDevice>)self newTextureWithDescriptor:too iosurface:surface plane:plane];
++   if(made)return made;
++   break;}
++  default: break;
++  }
++ }
+  // A planar surface (Apple's lossless-compressed BGRA spelling has one plane, video formats two) is imported whole; the texture starts at
+  // the plane's own address and rows. Only a plain surface has no planes, and then only plane 0 exists.
+  const size_t planes=surface?IOSurfaceGetPlaneCount(surface):0;

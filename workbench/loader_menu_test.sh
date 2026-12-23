@@ -4,7 +4,7 @@
 # the phone's power button. Once with HyperOS in slot a and the menu in slot b, once the other way round (GitHub issue
 # 14), held: choosing HyperOS makes the menu's slot unbootable and nothing else, also when the menu's bundle is damaged;
 # choosing iOS marks the menu's slot successful and starts what is in it; a menu sent from memory to a phone without our
-# image changes nothing; and HyperOS's partition and its GPT entry are never written.
+# image changes nothing; left alone, HyperOS starts after the menu's seconds, and one key ends that; and HyperOS's partition and its GPT entry are never written.
 #
 #   workbench/loader_menu_test.sh LOADER.EFI
 #
@@ -144,8 +144,11 @@ PY
 
 mkdir -p "$W/esp/EFI/BOOT"
 cp "$LOADER" "$W/esp/EFI/BOOT/BOOTAA64.EFI"
-python3 "$HERE/../arch/arm64/boot/mkpayload.py" -o "$W/payload.bin" loader.efi="$LOADER" \
-	--menu 0f100000:101:0 --autoboot boot_b,boot_a > /dev/null || exit 1
+payload() {     # payload SECONDS: a menu that waits so long (0: for ever)
+	python3 "$HERE/../arch/arm64/boot/mkpayload.py" -o "$W/payload.bin" loader.efi="$LOADER" \
+		--menu "0f100000:101:$1" --autoboot boot_b,boot_a > /dev/null || exit 1
+}
+payload 0
 
 # menu KEYS UNTIL: the menu on $W/disk, KEYS typed once it waits; until the log has UNTIL or the machine restarts
 menu() {
@@ -196,7 +199,7 @@ held() {
 }
 new() { python3 "$W/disk.py" make "$W/disk" "$hyperos" "$1" && python3 "$W/disk.py" state "$W/disk" > "$W/before"; }
 
-for hyperos in boot_a boot_b; do
+for hyperos in ${HYPEROS_SLOTS:-boot_a boot_b}; do     # (one of them: half the test, to run the two side by side)
 	[ $hyperos = boot_a ] && mine=boot_b || mine=boot_a
 	new whole; menu '\r' 'NEVER'
 	held "the menu in $mine: HyperOS chosen: $mine unbootable, $hyperos as it was" AU S noted
@@ -207,6 +210,19 @@ for hyperos in boot_a boot_b; do
 	if grep -aq "jumping to" "$W/log"; then echo "ok   and its kernel started"; else echo "FAIL its kernel did not start"; tail -20 "$W/log"; failed=1; fi
 	new memory; menu '\r' 'NEVER'
 	held "the menu from memory, our image in neither: nothing written" - AS clean
+	payload 10
+	new whole; menu '' 'NEVER'
+	held "the menu in $mine, no key for 10 s: HyperOS by itself" AU S noted
+	if grep -aq "10 s without a key: HyperOS" "$W/log"; then echo "ok   and it says why"; else echo "FAIL not by the time"; failed=1; fi
+	if [ $hyperos = boot_a ]; then
+		new whole; menu '\033[B' 'without a key: HyperOS'        # (90 s, nine times the menu's own)
+		if grep -aq "a key: no start by itself" "$W/log" && ! grep -aq "without a key: HyperOS" "$W/log"; then
+			echo "ok   one key ends the countdown"
+		else
+			echo "FAIL a key does not end the countdown"; tail -20 "$W/log"; failed=1
+		fi
+	fi
+	payload 0
 done
 [ $failed = 0 ] && echo "loader_menu_test: ok"
 exit $failed

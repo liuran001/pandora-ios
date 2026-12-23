@@ -43,6 +43,27 @@ diff --git a/SETUP/config/doconf b/SETUP/config/doconf
  set path = ($path .)
  ######################################################################
  # HISTORY
+@@ -78,6 +78,11 @@ set DEF_EXCLAVES="-UMASTER_CONFIG_ENABLE_EXCLAVES"
+ set DEF_SPTM="-UMASTER_CONFIG_ENABLE_SPTM"
+ set DEF_BUILD=""
+ set DEF_TAG=""
++set DEF_LEAN="-UHAKIOS_LEAN"
++# hakios: kernel/build.sh: KERNEL_LEAN=1, from the environment (config/MASTER.arm64.bcm2837 says what it leaves out)
++if ($?KERNEL_LEAN) then
++    if ("$KERNEL_LEAN" == 1) set DEF_LEAN="-DHAKIOS_LEAN"
++endif
+ 
+ 
+ unset doconfig
+@@ -209,7 +214,7 @@ foreach SYS ($argv)
+     cat $MASTER $MASTER_CPU - \
+         $MASTER $MASTER_CPU \
+     | \
+-    unifdef -t -DPLATFORM_${PLATFORM} -DCPU_$cpu -DSOC_CONFIG_${SOC_CONFIG} -DSYS_${SYS} $DEF_AVP $DEF_SEED $DEF_EXCLAVES $DEF_SPTM $DEF_BUILD $DEF_TAG - \
++    unifdef -t -DPLATFORM_${PLATFORM} -DCPU_$cpu -DSOC_CONFIG_${SOC_CONFIG} -DSYS_${SYS} $DEF_AVP $DEF_SEED $DEF_EXCLAVES $DEF_SPTM $DEF_BUILD $DEF_TAG $DEF_LEAN - \
+     | \
+     sed -n \
+ 	-e "/^+/{" \
 diff --git a/SETUP/kextsymboltool/kextsymboltool.c b/SETUP/kextsymboltool/kextsymboltool.c
 --- a/SETUP/kextsymboltool/kextsymboltool.c
 +++ b/SETUP/kextsymboltool/kextsymboltool.c
@@ -82,11 +103,12 @@ diff --git a/bsd/conf/Makefile.arm64 b/bsd/conf/Makefile.arm64
 diff --git a/bsd/conf/files b/bsd/conf/files
 --- a/bsd/conf/files
 +++ b/bsd/conf/files
-@@ -108,6 +108,89 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
+@@ -108,6 +108,106 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
  bsd/dev/unix_startup.c			standard
  
  bsd/dev/monotonic.c         optional config_cpu_counters
 +bsd/dev/board/soc.c	standard
++bsd/dev/board/shutdown_guard.c	standard
 +bsd/dev/board/input.c	standard
 +bsd/dev/board/hid.c	standard
 +bsd/dev/board/drivers.c	standard
@@ -119,9 +141,12 @@ diff --git a/bsd/conf/files b/bsd/conf/files
 +bsd/dev/board/guard.c	standard
 +bsd/dev/board/haptic.c	standard
 +bsd/dev/board/haptic_cs40l26.c	standard
++bsd/dev/board/haptic_pmih.c	standard
 +bsd/dev/board/imu.c	standard
 +bsd/dev/board/torch.c	standard
 +bsd/dev/board/vbat.c	standard
++bsd/dev/board/soccp_battery.c	standard
++bsd/dev/board/idle_probe.c	standard
 +bsd/dev/board/cs35l43.c	standard
 +bsd/dev/board/board.c	standard
 +bsd/dev/board/backlight.c	standard
@@ -129,6 +154,17 @@ diff --git a/bsd/conf/files b/bsd/conf/files
 +bsd/dev/board/thermal.c	standard
 +bsd/dev/board/camera.c	standard
 +bsd/dev/board/camera_sm8850.c	standard
++bsd/dev/board/iris_buffers.c	standard
++bsd/dev/board/iris_core.c	standard
++bsd/dev/board/iris_device.c	standard
++bsd/dev/board/iris_hfi.c	standard
++bsd/dev/board/iris_iova.c	standard
++bsd/dev/board/iris_session.c	standard
++bsd/dev/board/iris_sm8850.c	standard
++bsd/dev/board/iris_system.c	standard
++bsd/dev/board/iris_videocc.c	standard
++bsd/dev/board/iris_vpu.c	standard
++bsd/dev/board/iris_vpu_buffer.c	standard
 +bsd/dev/board/mic.c	standard
 +bsd/dev/board/wifi.c	standard
 +bsd/dev/board/adsp.c	standard
@@ -168,11 +204,13 @@ diff --git a/bsd/conf/files b/bsd/conf/files
 +bsd/dev/board/awdl_wire.c	standard
 +bsd/dev/board/awdl_apple80211.c	standard
 +bsd/dev/board/awdl0.c	standard
++bsd/dev/board/hotspot_core.c	standard
++bsd/dev/board/hotspot.c	standard
 +bsd/dev/board/apfs_check.c	optional apfs
  
  bsd/libkern/crc32.c			standard
  bsd/libkern/random.c			standard
-@@ -155,6 +238,14 @@ bsd/miscfs/devfs/devfs_vfsops.c		optional devfs
+@@ -155,6 +244,14 @@ bsd/miscfs/devfs/devfs_vfsops.c		optional devfs
  bsd/miscfs/mockfs/mockfs_fsnode.c	optional mockfs
  bsd/miscfs/mockfs/mockfs_vfsops.c	optional mockfs
  bsd/miscfs/mockfs/mockfs_vnops.c	optional mockfs
@@ -187,7 +225,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
  
  bsd/miscfs/routefs/routefs_ops.c	optional routefs
  
-@@ -380,6 +471,7 @@ bsd/security/audit/audit_syscalls.c		standard
+@@ -380,6 +477,7 @@ bsd/security/audit/audit_syscalls.c		standard
  bsd/security/audit/audit_worker.c		optional config_audit
  
  bsd/pthread/pthread_shims.c		standard
@@ -195,7 +233,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
  bsd/pthread/pthread_priority.c		standard
  bsd/pthread/pthread_workqueue.c		standard
  
-@@ -403,6 +495,7 @@ bsd/kern/kern_debug.c			standard
+@@ -403,6 +501,7 @@ bsd/kern/kern_debug.c			standard
  bsd/kern/kern_symfile.c			standard
  bsd/kern/kern_descrip.c			standard
  bsd/kern/kern_guarded.c			standard
@@ -381,7 +419,17 @@ diff --git a/makedefs/MakeInc.def b/makedefs/MakeInc.def
  MACHINE_FLAGS_ARM64_T8101 = -DARM64_BOARD_CONFIG_T8101			-mcpu=apple-a14
  MACHINE_FLAGS_ARM64_T8103 = -DARM64_BOARD_CONFIG_T8103                  -mcpu=apple-a14
  MACHINE_FLAGS_ARM64_T6000 = -DARM64_BOARD_CONFIG_T6000			-mcpu=apple-a14
-@@ -1148,10 +1149,14 @@ LDFILES_KERNEL_ONLY = $(TARGET)/all-kpi.exp $(TARGET)/all-alias.exp $(TARGET)/sy
+@@ -773,7 +774,8 @@ ifeq ($(PLATFORM),iPhoneOS)
+ # CFLAGS_DEVELOPMENT is folded into CFLAGS_KASAN. For the time being we leave this check here,
+ # as we work (independently) to both break the CFLAGS direct dependency and commonize the
+ # sanitizer runtimes.
+-UBSAN_MINIMAL_RUNTIME := DEVELOPMENT DEBUG
++# (hakios: not in a KERNEL_LEAN kernel, kernel/build.sh: RELEASE has none either)
++UBSAN_MINIMAL_RUNTIME := $(if $(filter 1,$(KERNEL_LEAN)),,DEVELOPMENT) DEBUG
+ ifneq ($(filter $(CURRENT_KERNEL_CONFIG), $(UBSAN_MINIMAL_RUNTIME)),)
+ 
+ # This is (unfortunately) intentional. Currently the "kasan" denylist, which folds both
+@@ -1148,10 +1150,14 @@ LDFILES_KERNEL_ONLY = $(TARGET)/all-kpi.exp $(TARGET)/all-alias.exp $(TARGET)/sy
  # Default runtime libraries to be linked with the kernel
  #
  LD_KERNEL_LIBS	   = -lcc_kext

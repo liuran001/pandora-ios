@@ -36,6 +36,7 @@
 
 extern void HakiosWLANStart(const char *interface, const uint8_t *address);  /* iokit/Kernel/BoardWLAN.cpp */
 #include "awdl_link.h"                  /* (AirDrop) awdl0 */
+#include "hotspot_link.h"               /* (Personal Hotspot) ap1 */
 #include "log.h"
 
 static LCK_GRP_DECLARE(net_lck_grp, "hakios-net");
@@ -420,6 +421,7 @@ hakios_net_attach(const struct hakios_net_link *link)
 		printf("net: en%u attached on %s (a radio), link %s\n", unit, link->name, n->up ? "up" : "down");
 		HakiosWLANStart(uniqueid + 7, address);
 		board_awdl_init(address);       /* (AirDrop, boot-arg awdl=1) awdl0 can be asked for from now on */
+		board_hotspot_init(address);    /* (Personal Hotspot, boot-arg hotspot=1) ap1, the access point's interface */
 	} else {
 		printf("net: en%u attached on %s, address %02x:%02x:%02x:%02x:%02x:%02x, link %s\n", unit, link->name, address[0],
 		    address[1], address[2], address[3], address[4], address[5], n->up ? "up" : "down");

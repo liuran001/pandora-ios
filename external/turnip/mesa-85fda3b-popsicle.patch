@@ -1203,10 +1203,10 @@ index 000000000..74e97e638
 +#endif
 diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
 new file mode 100644
-index 000000000..548321cc7
+index 000000000..b98404e46
 --- /dev/null
 +++ b/src/freedreno/vulkan/tu_knl_darwin.cc
-@@ -0,0 +1,1187 @@
+@@ -0,0 +1,1320 @@
 +/*
 + * Native Darwin kernel backend for Turnip: talks to the NativeAdreno IOKit user client (NativeAdrenoABI.h, version 1).
 + * Modelled on tu_knl_kgsl.cc (no libdrm) and tu_knl_drm_msm.cc (the client chooses GPU addresses).
@@ -1218,6 +1218,7 @@ index 000000000..548321cc7
 +#include <pthread.h>
 +#include <string.h>
 +#include <sys/mman.h>
++#include <sys/sysctl.h>
 +#include <unistd.h>
 +
 +#include <IOKit/IOKitLib.h>
@@ -1229,10 +1230,12 @@ index 000000000..548321cc7
 +#include "util/timespec.h"
 +#include "util/u_debug.h"
 +#include "util/u_vector.h"
++#include "vk_sync_timeline.h"
 +#include "vk_util.h"
 +
 +#include "tu_cmd_buffer.h"
 +#include "tu_cs.h"
++#include "tu_darwin_any.h"
 +#include "tu_device.h"
 +#include "tu_dynamic_rendering.h"
 +#include "tu_knl.h"
@@ -2091,6 +2094,132 @@ index 000000000..548321cc7
 +   .wait_many = vk_darwin_sync_wait_many,
 +};
 +
++/* ---- waiting for any of several timelines, asleep (tu_darwin_any.h) ---- */
++
++/* the thread's wait: it holds the connection for that long, as a device being destroyed may close it meanwhile */
++static enum dw_any_result
++dw_any_fence_wait(uint32_t fence, uint64_t ns)
++{
++   pthread_mutex_lock(&dw_conn_lock);
++   const bool open = dw.open && dw_conn_refs > 0;
++   if (open)
++      dw_conn_refs++;
++   pthread_mutex_unlock(&dw_conn_lock);
++   if (!open)
++      return DW_ANY_FAILED;
++   NativeAdrenoAbiWaitFence req = {.fence = fence, .timeout_ns = ns};
++   const kern_return_t kr = dw_call(NativeAdrenoMethodWaitFence, &req, sizeof(req), NULL, 0);
++   dw_close_connection();
++   return kr == KERN_SUCCESS ? DW_ANY_PASSED : kr == kIOReturnTimeout ? DW_ANY_NOT_YET : DW_ANY_FAILED;
++}
++
++static struct dw_any dw_any = DW_ANY_INIT(dw_any_fence_wait);
++
++/* (vk_sync_timeline.c, with the timeline's lock held) the host signalled it, or a submission's point went onto it */
++static void
++darwin_timeline_changed(const struct vk_sync_timeline_state *state, uint64_t value)
++{
++   dw_any_changed(&dw_any, state, value);
++}
++
++/* Whether one of the waits is over (VK_SUCCESS, or what is wrong), VK_TIMEOUT: not yet; then the submission's fence it hangs on, if it
++ * has one, goes into the oldest found so far. */
++static VkResult
++darwin_timeline_look(struct vk_device *device, const struct vk_sync_wait *wait, enum vk_sync_wait_flags flags, bool *has_fence,
++                     uint32_t *fence, bool *soon)
++{
++   struct vk_sync_timeline *timeline = vk_sync_as_timeline(wait->sync);
++   struct vk_sync_timeline_state *state = timeline->state;
++
++   mtx_lock(&state->mutex);
++   const bool past = state->highest_past >= wait->wait_value, pending = state->highest_pending >= wait->wait_value;
++   mtx_unlock(&state->mutex);
++   if (past || (pending && (flags & VK_SYNC_WAIT_PENDING)))
++      return VK_SUCCESS;
++   if (!pending)
++      return VK_TIMEOUT;               /* nothing submitted for it: darwin_timeline_changed() says when */
++
++   VkResult result = wait->sync->type->wait(device, wait->sync, wait->wait_value, flags, 0);
++   if (result != VK_TIMEOUT)
++      return result;
++   struct vk_sync_timeline_point *point = NULL;
++   result = vk_sync_timeline_get_point(device, timeline, wait->wait_value, &point);
++   if (result == VK_SUCCESS && !point)
++      return VK_SUCCESS;               /* (another thread saw it pass meanwhile) */
++   if (!point) {
++      *soon = true;
++      return VK_TIMEOUT;
++   }
++   const struct vk_darwin_sync *s = container_of(&point->sync, struct vk_darwin_sync, vk);
++   if (s->state != DARWIN_SYNC_FENCE)
++      *soon = true;
++   else if (!*has_fence || dw_any_before(s->fence, *fence)) {
++      *has_fence = true;
++      *fence = s->fence;
++   }
++   vk_sync_timeline_point_unref(device, point);
++   return VK_TIMEOUT;
++}
++
++static VkResult
++darwin_timeline_wait_many(struct vk_device *device, uint32_t wait_count, const struct vk_sync_wait *waits,
++                          enum vk_sync_wait_flags wait_flags, uint64_t abs_timeout_ns)
++{
++   const enum vk_sync_wait_flags flags = (enum vk_sync_wait_flags)(wait_flags & ~VK_SYNC_WAIT_ANY);
++
++   if (!(wait_flags & VK_SYNC_WAIT_ANY)) {
++      for (uint32_t i = 0; i < wait_count; i++) {
++         VkResult result = waits[i].sync->type->wait(device, waits[i].sync, waits[i].wait_value, flags, abs_timeout_ns);
++         if (result != VK_SUCCESS)
++            return result;
++      }
++      return VK_SUCCESS;
++   }
++
++   STACK_ARRAY(struct dw_any_item, items, wait_count);
++   if (!items)
++      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
++   for (uint32_t i = 0; i < wait_count; i++)
++      items[i] = {vk_sync_as_timeline(waits[i].sync)->state, waits[i].wait_value};
++   struct dw_any_waiter waiter;
++   dw_any_begin(&dw_any, &waiter, items, wait_count);
++   VkResult result;
++   for (;;) {
++      bool has_fence = false, soon = false;
++      uint32_t fence = 0;
++
++      dw_any_look(&dw_any, &waiter);
++      result = VK_TIMEOUT;
++      for (uint32_t i = 0; i < wait_count && result == VK_TIMEOUT; i++)
++         result = darwin_timeline_look(device, &waits[i], flags, &has_fence, &fence, &soon);
++      if (result != VK_TIMEOUT)
++         break;
++      const uint64_t now = abs_timeout_ns == UINT64_MAX ? 0 : os_time_get_nano();
++      if (now >= abs_timeout_ns)
++         break;
++      dw_any_sleep(&dw_any, &waiter, has_fence, fence, soon, abs_timeout_ns - now);
++   }
++   dw_any_end(&dw_any, &waiter);
++   STACK_ARRAY_FINISH(items);
++   return result;
++}
++
++/* The way back to Mesa's own wait (vk_sync.c: no pause between two looks): TU_DARWIN_WAIT_ANY=0 in the process, or for all of them
++ * boot-arg tu_wait_any=0. */
++static bool
++darwin_wait_any_on(void)
++{
++   const char *env = getenv("TU_DARWIN_WAIT_ANY");
++   if (env && *env)
++      return *env != '0';
++   char args[1024] = " ";
++   size_t size = sizeof(args) - 2;
++   if (sysctlbyname("kern.bootargs", args + 1, &size, NULL, 0) != 0)
++      return true;
++   args[sizeof(args) - 1] = 0;
++   return strstr(args, " tu_wait_any=0") == NULL;
++}
++
 +static void
 +darwin_note_fence(uint32_t fence)
 +{
@@ -2372,6 +2501,10 @@ index 000000000..548321cc7
 +      info->macrotile_mode ? FDL_MACROTILE_8_CHANNEL : FDL_MACROTILE_4_CHANNEL;
 +
 +   device->timeline_type = vk_sync_timeline_get_type(&vk_darwin_sync_type);
++   if (darwin_wait_any_on()) {
++      device->timeline_type.sync.wait_many = darwin_timeline_wait_many;
++      vk_sync_timeline_changed = darwin_timeline_changed;
++   }
 +   device->sync_types[0] = &vk_darwin_sync_type;
 +   device->sync_types[1] = &device->timeline_type.sync;
 +   device->sync_types[2] = NULL;
@@ -2396,10 +2529,10 @@ index 000000000..548321cc7
 +}
 diff --git a/src/freedreno/vulkan/tu_knl_darwin_redwood.h b/src/freedreno/vulkan/tu_knl_darwin_redwood.h
 new file mode 100644
-index 000000000..02882a0b2
+index 000000000..9e7684191
 --- /dev/null
 +++ b/src/freedreno/vulkan/tu_knl_darwin_redwood.h
-@@ -0,0 +1,596 @@
+@@ -0,0 +1,606 @@
 +/*
 + * dada (Xiaomi 15, Adreno 830, iOS 26): the NativeAdreno ABI carried over the kernel's RedwoodGPU service, which speaks Linux's msm DRM
 + * interface as IOKit calls (selector = the ioctl's low byte; the structures as Linux's; a buffer's CPU mapping is the client memory of
@@ -2621,6 +2754,10 @@ index 000000000..02882a0b2
 +}
 +
 +static kern_return_t rw_call_inner(uint32_t method, const void *in, size_t in_size, void *out, size_t out_size);
++/* ios-hyper: the fence waits asked of the kernel, and how many of them were only a look (no time to wait): rw_time()'s line says them.
++ * They are left out of its times, so a loop that did nothing but look (4 of 10 of backboardd's samples, prof5) was in no line. */
++static uint32_t rw_fence_waits, rw_fence_looks;
++
 +/* dada: how long each kind of call into the kernel takes (all but fence waits), on the console every 10 s: g2k7's render server took
 + * 5.3 ms a texture on the phone, 0.002 to 0.06 ms on the Mac */
 +static void
@@ -2650,6 +2787,10 @@ index 000000000..02882a0b2
 +            at += snprintf(line + at, sizeof(line) - at, " m%u %llu/%llums max %lluus slow %llu;", m, (unsigned long long)t[m].count,
 +                           (unsigned long long)(t[m].ns / 1000000), (unsigned long long)(t[m].max / 1000), (unsigned long long)t[m].slow);
 +      memset(t, 0, sizeof(t));
++      at += snprintf(line + at, sizeof(line) - at, " fence waits %u, looks %u", p_atomic_xchg(&rw_fence_waits, 0u),
++                     p_atomic_xchg(&rw_fence_looks, 0u));
++      if (at > (int)sizeof(line) - 2)
++         at = sizeof(line) - 2;
 +      line[at++] = '\n';
 +      int fd = open("/dev/console", O_WRONLY | O_NOCTTY | O_CLOEXEC);
 +      if (fd >= 0) {
@@ -2665,7 +2806,9 @@ index 000000000..02882a0b2
 +{
 +   uint64_t started = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 +   kern_return_t kr = rw_call_inner(method, in, in_size, out, out_size);
-+   if (method != NativeAdrenoMethodWaitFence)
++   if (method == NativeAdrenoMethodWaitFence)
++      p_atomic_inc(((const NativeAdrenoAbiWaitFence *)in)->timeout_ns ? &rw_fence_waits : &rw_fence_looks);
++   else
 +      rw_time(method, clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - started);
 +   if (method == NativeAdrenoMethodBoAlloc || method == NativeAdrenoMethodBoImport)
 +      rw_census();
@@ -2996,3 +3139,307 @@ index 000000000..02882a0b2
 +   rw.queue = 0;
 +   return true;
 +}
+diff --git a/src/freedreno/vulkan/tu_darwin_any.h b/src/freedreno/vulkan/tu_darwin_any.h
+new file mode 100644
+index 000000000..20df22be9
+--- /dev/null
++++ b/src/freedreno/vulkan/tu_darwin_any.h
+@@ -0,0 +1,252 @@
++/*
++ * ios-hyper: waiting for any of several things that become true in two places: a submission's fence passes in the kernel, or the host
++ * signals (or submits work for) a timeline. Nothing but pthreads, so that external/turnip/test/wait_any_test.cc runs it on the host.
++ *
++ * Why: metal2vulkan's completion thread waits with vkWaitSemaphores(WAIT_ANY, no time limit) for its progress timeline and a timeline
++ * the host wakes it with. Mesa's emulated timeline cannot wait for any of several, and vk_sync.c then looks at each in turn without a
++ * pause: one core and a call into the kernel after another for as long as the GPU had work (prof5, 2026-12-22: 32 to 44 % of
++ * backboardd's samples were in those calls).
++ *
++ * How: the waiter sleeps on a condition variable. Who signals a timeline or installs a point says so (dw_any_changed). For fences one
++ * thread of the process sleeps in the kernel until the oldest fence a waiter named has passed, and wakes that waiter.
++ *
++ * No wake-up is lost: a waiter is on the list, its `woken` cleared, BEFORE it looks at what it waits for; a change after that sets
++ * `woken`, which is read under the lock before it sleeps. Should one be lost all the same, or the thread not be there, the waiter
++ * looks again by itself after DW_ANY_TICK_NS or DW_ANY_SHORT_NS.
++ * SPDX-License-Identifier: MIT
++ */
++#ifndef TU_DARWIN_ANY_H
++#define TU_DARWIN_ANY_H
++
++#include <pthread.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <stddef.h>
++#include <time.h>
++#include <errno.h>
++#ifdef __APPLE__
++#include <pthread/qos.h>
++#endif
++
++#define DW_ANY_SLICE_NS 100000000ull   /* the thread's one wait in the kernel, at most */
++#ifndef DW_ANY_TICK_NS           /* (the test sets its own) */
++#define DW_ANY_TICK_NS  10000000ull    /* a waiter looks again by itself after this long */
++#endif
++#ifndef DW_ANY_SHORT_NS
++#define DW_ANY_SHORT_NS 500000ull      /* ... and after this when the thread cannot tell it (none, or it is waiting for a later fence) */
++#endif
++
++#define DW_ANY_PAUSE_NS 2000000        /* the thread's pause after a wait that ended long before its time */
++
++enum dw_any_result { DW_ANY_PASSED, DW_ANY_NOT_YET, DW_ANY_FAILED };
++
++/* one thing a waiter waits for: `what` (a timeline's state) having `value` or more */
++struct dw_any_item {
++   const void *what;
++   uint64_t value;
++};
++
++struct dw_any_waiter {
++   struct dw_any_waiter *next;
++   const struct dw_any_item *items;
++   unsigned count;
++   bool woken;
++   bool want;                          /* the thread is to wait for `fence` */
++   uint32_t fence;
++};
++
++struct dw_any {
++   pthread_mutex_t lock;
++   pthread_cond_t changed;             /* a waiter was woken */
++   pthread_cond_t wanted;              /* (the thread's) a waiter named a fence */
++   /* waits for a fence in the kernel, `ns` at most; called without the lock */
++   enum dw_any_result (*fence_wait)(uint32_t fence, uint64_t ns);
++   struct dw_any_waiter *waiters;
++   bool thread, thread_refused;
++   bool busy;                          /* the thread is in the kernel, waiting for busy_fence */
++   uint32_t busy_fence;
++};
++
++#define DW_ANY_INIT(wait) { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, PTHREAD_COND_INITIALIZER, wait, NULL, false, false, false, 0 }
++
++static inline uint64_t
++dw_any_now(void)
++{
++   struct timespec t;
++   clock_gettime(CLOCK_MONOTONIC, &t);
++   return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
++}
++
++/* fence numbers wrap: a before b */
++static inline bool
++dw_any_before(uint32_t a, uint32_t b)
++{
++   return (int32_t)(a - b) < 0;
++}
++
++static inline void *
++dw_any_thread(void *arg)
++{
++   struct dw_any *any = (struct dw_any *)arg;
++
++#ifdef __APPLE__
++   pthread_setname_np("tu-fence");
++#endif
++   pthread_mutex_lock(&any->lock);
++   for (;;) {
++      const struct dw_any_waiter *first = NULL;
++      for (const struct dw_any_waiter *w = any->waiters; w; w = w->next)
++         if (w->want && (!first || dw_any_before(w->fence, first->fence)))
++            first = w;
++      if (!first) {
++         pthread_cond_wait(&any->wanted, &any->lock);
++         continue;
++      }
++      const uint32_t fence = first->fence;    /* (the waiter may be gone once the lock is let go) */
++      any->busy_fence = fence;
++      any->busy = true;
++      pthread_mutex_unlock(&any->lock);
++      const uint64_t began = dw_any_now();
++      const enum dw_any_result result = any->fence_wait(fence, DW_ANY_SLICE_NS);
++      if (result == DW_ANY_NOT_YET && dw_any_now() - began < DW_ANY_SLICE_NS / 2) {
++         /* a kernel that has given the GPU up refuses to wait: not asked again at once */
++         const struct timespec pause = {0, DW_ANY_PAUSE_NS};
++         nanosleep(&pause, NULL);
++      }
++      pthread_mutex_lock(&any->lock);
++      any->busy = false;
++      if (result == DW_ANY_NOT_YET)
++         continue;
++      bool woke = false;
++      for (struct dw_any_waiter *w = any->waiters; w; w = w->next) {
++         if (!w->want || dw_any_before(fence, w->fence))
++            continue;
++         /* A wait that failed wakes nobody: the waiter looks by itself, slowly, and is told by its own look what is wrong. */
++         w->want = false;
++         if (result == DW_ANY_PASSED)
++            w->woken = woke = true;
++      }
++      if (woke)
++         pthread_cond_broadcast(&any->changed);
++   }
++   return NULL;
++}
++
++/* (with the lock) the thread, made at the first fence; false: there is none */
++static inline bool
++dw_any_thread_there(struct dw_any *any)
++{
++   if (any->thread || any->thread_refused)
++      return any->thread;
++   pthread_attr_t attr;
++   pthread_t thread;
++   if (pthread_attr_init(&attr) != 0) {
++      any->thread_refused = true;
++      return false;
++   }
++   pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
++#ifdef __APPLE__
++   /* a frame's completion waits for it, and it runs for microseconds at a time */
++   pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INTERACTIVE, 0);
++#endif
++   any->thread = pthread_create(&thread, &attr, dw_any_thread, any) == 0;
++   any->thread_refused = !any->thread;
++   pthread_attr_destroy(&attr);
++   return any->thread;
++}
++
++/* `what` has `value` now: every waiter that waits for that much of it or less is woken */
++static inline void
++dw_any_changed(struct dw_any *any, const void *what, uint64_t value)
++{
++   bool woke = false;
++
++   pthread_mutex_lock(&any->lock);
++   for (struct dw_any_waiter *w = any->waiters; w; w = w->next) {
++      for (unsigned i = 0; i < w->count && !w->woken; i++) {
++         if (w->items[i].what == what && w->items[i].value <= value)
++            w->woken = woke = true;
++      }
++   }
++   if (woke)
++      pthread_cond_broadcast(&any->changed);
++   pthread_mutex_unlock(&any->lock);
++}
++
++static inline void
++dw_any_begin(struct dw_any *any, struct dw_any_waiter *w, const struct dw_any_item *items, unsigned count)
++{
++   w->items = items;
++   w->count = count;
++   w->woken = w->want = false;
++   w->fence = 0;
++   pthread_mutex_lock(&any->lock);
++   w->next = any->waiters;
++   any->waiters = w;
++   pthread_mutex_unlock(&any->lock);
++}
++
++static inline void
++dw_any_end(struct dw_any *any, struct dw_any_waiter *w)
++{
++   pthread_mutex_lock(&any->lock);
++   struct dw_any_waiter **at = &any->waiters;
++   while (*at != w)
++      at = &(*at)->next;
++   *at = w->next;
++   pthread_mutex_unlock(&any->lock);
++}
++
++/* before each look at what is waited for: what changes from here on is not missed */
++static inline void
++dw_any_look(struct dw_any *any, struct dw_any_waiter *w)
++{
++   pthread_mutex_lock(&any->lock);
++   w->woken = false;
++   pthread_mutex_unlock(&any->lock);
++}
++
++static inline void
++dw_any_timedwait(pthread_cond_t *cond, pthread_mutex_t *lock, uint64_t ns)
++{
++   struct timespec t;
++#ifdef __APPLE__
++   t.tv_sec = (time_t)(ns / 1000000000ull);
++   t.tv_nsec = (long)(ns % 1000000000ull);
++   (void)pthread_cond_timedwait_relative_np(cond, lock, &t);
++#else
++   clock_gettime(CLOCK_REALTIME, &t);
++   ns += (uint64_t)t.tv_nsec;
++   t.tv_sec += (time_t)(ns / 1000000000ull);
++   t.tv_nsec = (long)(ns % 1000000000ull);
++   (void)pthread_cond_timedwait(cond, lock, &t);
++#endif
++}
++
++/*
++ * After a look that found nothing: sleep until something may have changed, `left` ns at most. fence: the oldest one that would do
++ * (has_fence false: none is submitted). soon: look again shortly whatever happens. The caller looks again after it in every case.
++ */
++static inline void
++dw_any_sleep(struct dw_any *any, struct dw_any_waiter *w, bool has_fence, uint32_t fence, bool soon, uint64_t left)
++{
++   uint64_t tick = soon ? DW_ANY_SHORT_NS : DW_ANY_TICK_NS;
++
++   pthread_mutex_lock(&any->lock);
++   if (!w->woken) {
++      if (has_fence) {
++         if (!dw_any_thread_there(any) || (any->busy && dw_any_before(fence, any->busy_fence)))
++            tick = DW_ANY_SHORT_NS;
++         w->fence = fence;
++         w->want = true;
++         if (any->thread && !any->busy)
++            pthread_cond_signal(&any->wanted);
++      }
++      /* (once: a wake-up for no reason only costs a look) */
++      dw_any_timedwait(&any->changed, &any->lock, left < tick ? left : tick);
++      w->want = false;
++   }
++   pthread_mutex_unlock(&any->lock);
++}
++
++#endif
+diff --git a/src/vulkan/runtime/vk_sync_timeline.c b/src/vulkan/runtime/vk_sync_timeline.c
+index 4df11d81b..a94b5f8d7 100644
+--- a/src/vulkan/runtime/vk_sync_timeline.c
++++ b/src/vulkan/runtime/vk_sync_timeline.c
+@@ -32,6 +32,8 @@
+ #include "vk_device.h"
+ #include "vk_log.h"
+ 
++void (*vk_sync_timeline_changed)(const struct vk_sync_timeline_state *state, uint64_t value);
++
+ static struct vk_sync_timeline *
+ to_vk_sync_timeline(struct vk_sync *sync)
+ {
+@@ -393,6 +395,8 @@ vk_sync_timeline_point_install(struct vk_device *device,
+    list_addtail(&point->link, &state->pending_points);
+ 
+    int ret = u_cnd_monotonic_broadcast(&state->cond);
++   if (vk_sync_timeline_changed)
++      vk_sync_timeline_changed(state, state->highest_pending);
+ 
+    mtx_unlock(&state->mutex);
+ 
+@@ -461,6 +465,8 @@ vk_sync_timeline_signal_locked(struct vk_device *device,
+    state->highest_pending = state->highest_past = value;
+ 
+    int ret = u_cnd_monotonic_broadcast(&state->cond);
++   if (vk_sync_timeline_changed)
++      vk_sync_timeline_changed(state, value);
+    if (ret == thrd_error)
+       return vk_errorf(device, VK_ERROR_UNKNOWN, "cnd_broadcast failed");
+ 
+diff --git a/src/vulkan/runtime/vk_sync_timeline.h b/src/vulkan/runtime/vk_sync_timeline.h
+index 50642efc5..38b019aae 100644
+--- a/src/vulkan/runtime/vk_sync_timeline.h
++++ b/src/vulkan/runtime/vk_sync_timeline.h
+@@ -111,6 +111,10 @@ VkResult vk_sync_timeline_alloc_point(struct vk_device *device,
+ void vk_sync_timeline_point_unref(struct vk_device *device,
+                                   struct vk_sync_timeline_point *point);
+ 
++/* ios-hyper: told, with the state's lock held, that the host signalled a timeline or that a point was installed on it (`value`: the
++ * highest submitted or signalled now). For a driver whose wait_many sleeps (tu_knl_darwin.cc); NULL: nobody. */
++extern void (*vk_sync_timeline_changed)(const struct vk_sync_timeline_state *state, uint64_t value);
++
+ /* This consumes the reference to point */
+ VkResult vk_sync_timeline_point_install(struct vk_device *device,
+                                         struct vk_sync_timeline_point *point);

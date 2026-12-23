@@ -116,6 +116,8 @@ static pthread_mutex_t reports_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct hakios_battery_state reports[REPORTS];
 static unsigned reported;
 
+bool hakios_soccp_battery_speaks(void) { return false; }        /* (soccp_battery_test.c's) */
+
 void
 hakios_battery_report(const struct hakios_battery_state *state)
 {

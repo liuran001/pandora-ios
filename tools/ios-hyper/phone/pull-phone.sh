@@ -14,11 +14,15 @@ command -v adb > /dev/null || { echo "pull-phone.sh: no adb (Android platform-to
 # (tr -d '\r': Windows' adb.exe, used from WSL, ends its lines with CR LF)
 state=$(adb get-state 2>/dev/null | tr -d '\r' || true)
 [ "$state" = device ] || { echo "pull-phone.sh: no phone in HyperOS on adb (USB debugging on, this computer allowed?)" >&2; exit 1; }
-[ "$(adb shell getprop ro.product.device | tr -d '\r')" = popsicle ] ||
-	{ echo "pull-phone.sh: this is not a Xiaomi 17 Pro Max (popsicle): $(adb shell getprop ro.product.device)" >&2; exit 1; }
+DEVICE=$(adb shell getprop ro.product.device | tr -d '\r')
+case "$DEVICE" in
+popsicle|pandora) ;;     # Xiaomi 17 Pro Max, Xiaomi 17 Pro: the same SM8850 and the same places for everything below
+*) echo "pull-phone.sh: this is not a Xiaomi 17 Pro Max (popsicle) or 17 Pro (pandora): $DEVICE" >&2; exit 1 ;;
+esac
 su_() { adb exec-out su -c "$1"; }
 [ "$(su_ 'id -u' | tr -d '\r')" = 0 ] || { echo "pull-phone.sh: no root for the shell (grant \"Shell\" in KernelSU/Magisk)" >&2; exit 1; }
 mkdir -p "$OUT/partitions" "$OUT/sys/firmware"
+echo "$DEVICE" > "$OUT/device"     # (arrange-phone-files.py: the build's BOARD must be this phone)
 
 # folders, with the phone's paths (links kept as links: arrange-phone-files.py leaves them out)
 for d in /vendor/firmware_mnt/image /vendor/firmware /odm/firmware /vendor/bt_firmware/image /vendor/modem_firmware/image \

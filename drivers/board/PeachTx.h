@@ -20,7 +20,10 @@ typedef struct {
     unsigned in_flight, next;
     unsigned control_pending, control_done, control_acked;
     uint32_t control_cookie;
-    unsigned char owned[PEACH_TX_BUFFERS];
+    unsigned char owned[PEACH_TX_BUFFERS];      /* 1 the station's packet, 2 the hotspot's */
+    unsigned short owner[PEACH_TX_BUFFERS];     /* the peer it went to */
+    unsigned ap_in_flight, ap_bank_lmac;        /* (Personal Hotspot); its bank's MAC + 1, 0: no bank yet */
+    uint64_t ap_acked, ap_dropped;
     uint32_t cookies[PEACH_TX_BUFFERS];
     uint64_t submitted_at[PEACH_TX_BUFFERS];
     uint64_t submitted, acked, dropped;
@@ -43,5 +46,11 @@ int peach_tx_send(PeachTx *, const void *, size_t, unsigned tid);
  * Destination/source must match the selected BSS and local station. Completion
  * is a real TQM/FW result; a successful enqueue is not a transmitted handshake. */
 int peach_tx_eapol(PeachTx *, const unsigned char local[6], const void *, size_t);
+/*
+ * (Personal Hotspot) a packet to one of its clients, PEER the radio's map of it, on the MAC (LMAC, PDEV) its access point is on.
+ * NOTIFY: a message of the WPA2 handshake (as peach_tx_eapol's). At most PEACH_TX_AP_MOST at once: PeachCeFull.
+ */
+#define PEACH_TX_AP_MOST 256u
+int peach_tx_client(PeachTx *, const PeachHttPeer *, unsigned lmac, unsigned pdev, const void *, size_t, unsigned tid, unsigned notify);
 int peach_tx_poll(PeachTx *);
 #endif

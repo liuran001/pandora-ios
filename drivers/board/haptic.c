@@ -921,7 +921,8 @@ hakios_haptic_init(void)
 	}
 	if (!hakios_board_has(HAKIOS_HAS_HAPTIC_AW86927)) {
 		/* every address below is one phone's: not on a board that does not say it is wired the same */
-		if (!hakios_board_has(HAKIOS_HAS_HAPTIC_CS40L26)) {     /* (that one is board/haptic_cs40l26.c's) */
+		/* (those are board/haptic_cs40l26.c's and board/haptic_pmih.c's) */
+		if (!hakios_board_has(HAKIOS_HAS_HAPTIC_CS40L26) && !hakios_board_has(HAKIOS_HAS_HAPTIC_PMIH010X)) {
 			say("haptic: disabled: this board's board.dts lists no \"haptic-aw86927\"\n");
 		}
 		level = 0;

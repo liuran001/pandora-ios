@@ -71,6 +71,43 @@ hakios_sta_ask_scan(const struct hakios_sta_scan *what)
 	return 0;
 }
 
+/* ---- the other two interfaces the radio can have: AirDrop's, which is not here, and Personal Hotspot's ---- */
+
+#include "../drivers/board/awdl_link.h"
+#include "../drivers/board/hotspot_link.h"
+
+int board_awdl_capable(void) { return 0; }
+int board_awdl_vif_create(void *payload, size_t length) { (void)payload; (void)length; return ENXIO; }
+int board_awdl_vif_delete(const void *payload, size_t length) { (void)payload; (void)length; return ENXIO; }
+int board_awdl_vif_state(const void *payload, size_t length) { (void)payload; (void)length; return ENXIO; }
+
+static bool hotspot_there, hotspot_runs;
+static struct hotspot_config asked_hotspot;
+static char asked_passphrase[65];
+static unsigned hotspots_asked, hotspots_off;
+
+int board_hotspot_capable(void) { return hotspot_there; }
+int board_hotspot_running(void) { return hotspot_runs; }
+int board_hotspot_off(void) { hotspots_off++; return 0; }
+
+int
+board_hotspot_ask(struct hotspot_config *config, const uint8_t *passphrase, size_t length)
+{
+	asked_hotspot = *config;
+	memset(asked_passphrase, 0, sizeof(asked_passphrase));
+	if (passphrase != NULL) {
+		memcpy(asked_passphrase, passphrase, length);
+	}
+	hotspots_asked++;
+	return 0;
+}
+
+uint64_t mach_continuous_time(void) { return mach_absolute_time(); }
+/* (asked only when the frames of a leaving process are said) */
+struct vm_shared_region;
+void *current_task(void) { return NULL; }
+int vm_shared_region_start_address(struct vm_shared_region *region, uint64_t *start) { (void)region; (void)start; return 0; }
+
 /* what the driver prints (the kernel's printf: its console, not the loader's log) */
 static char printed[1 << 15];
 
@@ -723,10 +760,88 @@ capabilities(void)
 	    bits[52 / 8], bits[75 / 8]);
 }
 
+/* Personal Hotspot (HOST_AP_MODE, 25): not there without the boot-arg; with it what wifid asks for arrives, and nothing weaker */
+static void
+hotspot(void)
+{
+	static uint8_t raw[0x6e8];
+	struct apple80211_host_ap_27 *ask = (void *)raw;
+	struct apple80211req r = { .req_if_name = "en0", .req_type = 25, .req_val = 1, .req_len = sizeof(raw),
+		                   .req_data = (user_addr_t)(uintptr_t)raw };
+	struct apple80211req answered;
+	uint8_t bits[13], mac[6] = { 2, 4, 6, 8, 10, 12 };
+
+	ask->version = 1;
+	ask->mode = 2;
+	ask->auth_lower = 1;
+	ask->auth_upper = 8;
+	ask->channel = (struct apple80211_channel){ .version = 1, .channel = 149, .flags = CHANNEL_5GHZ | CHANNEL_20MHZ };
+	ask->ssid_length = 5;
+	memcpy(ask->ssid, "phone", 5);
+	ask->key_length = 32;
+	ask->key_cipher = 6;
+	memset(ask->key, 0xa7, 32);
+	CHECK(hakios_apple80211_ioctl(SIOCSA80211, &r) == EOPNOTSUPP && hotspots_asked == 0, "without the boot-arg");
+	CHECK(request(false, 12, bits, sizeof(bits), NULL) == 0 && !(bits[4] & 0x80) && !(bits[7] & 0x20), "nor said to be there");
+	CHECK(request(false, 15, NULL, 0, &answered) == 0 && answered.req_val == 1, "a station");
+
+	hotspot_there = true;
+	CHECK(request(false, 12, bits, sizeof(bits), NULL) == 0 && bits[4] & 0x80 && bits[7] & 0x20 && !(bits[9] & 8), "39 and 61, not 75");
+	CHECK(hakios_apple80211_ioctl(SIOCSA80211, &r) == 0 && hotspots_asked == 1, "asked");
+	CHECK(asked_hotspot.secured && !asked_hotspot.hidden && asked_hotspot.frequency == 5745 && asked_hotspot.ssid_length == 5 &&
+	    memcmp(asked_hotspot.ssid, "phone", 5) == 0 && asked_hotspot.pmk[31] == 0xa7 && asked_passphrase[0] == 0, "with its PMK");
+	ask->mode = 0x202;
+	ask->channel.channel = 0;
+	ask->key_cipher = 10;
+	ask->key_length = 10;
+	memcpy(ask->key, "secretpass", 10);
+	ask->auth_upper = 0x1008;
+	CHECK(hakios_apple80211_ioctl(SIOCSA80211, &r) == 0 && hotspots_asked == 2 && asked_hotspot.hidden && asked_hotspot.secured &&
+	    asked_hotspot.frequency == 2437 && strcmp(asked_passphrase, "secretpass") == 0, "WPA3 or WPA2: WPA2, with the passphrase");
+	/* never less than was asked for */
+	ask->auth_upper = 0x1000;
+	CHECK(hakios_apple80211_ioctl(SIOCSA80211, &r) == EOPNOTSUPP, "WPA3 alone");
+	ask->auth_upper = 0;
+	CHECK(hakios_apple80211_ioctl(SIOCSA80211, &r) == EINVAL, "a key and no protection");
+	ask->auth_upper = 8;
+	ask->key_length = 0;
+	CHECK(hakios_apple80211_ioctl(SIOCSA80211, &r) == EINVAL, "protection and no key");
+	ask->key_length = 0x7fffffff;
+	CHECK(hakios_apple80211_ioctl(SIOCSA80211, &r) == EINVAL, "a key of any length");
+	ask->key_length = 10;
+	ask->ssid_length = 33;
+	CHECK(hakios_apple80211_ioctl(SIOCSA80211, &r) == EINVAL, "a name of 33 bytes");
+	ask->ssid_length = 5;
+	r.req_len = 0x100;
+	CHECK(hakios_apple80211_ioctl(SIOCSA80211, &r) == EINVAL, "a short request");
+	r.req_len = sizeof(raw);
+	CHECK(hotspots_asked == 2, "none of them arrived");
+	ask->auth_upper = 0;
+	ask->key_length = 0;
+	CHECK(hakios_apple80211_ioctl(SIOCSA80211, &r) == 0 && !asked_hotspot.secured, "an open one, asked for as such");
+
+	hotspot_runs = true;
+	hakios_apple80211_hotspot_state();
+	CHECK(fake_last_event.event_code == 8, "event 8");
+	CHECK(request(false, 15, NULL, 0, &answered) == 0 && answered.req_val == 9, "a station and an access point");
+	hakios_apple80211_hotspot_client(mac, 1, 2);
+	CHECK(fake_last_event.event_code == 12 && fake_last_event_length == 32 && memcmp(fake_last_event_data + 16, mac, 6) == 0 &&
+	    fake_last_event_data[24] == 2, "event 12: who, and how many");
+	hakios_apple80211_hotspot_client(mac, 0, 1);
+	CHECK(fake_last_event.event_code == 13, "event 13");
+	r.req_val = 2;
+	r.req_data = 0;
+	r.req_len = 0;
+	CHECK(hakios_apple80211_ioctl(SIOCSA80211, &r) == 0 && hotspots_off == 1, "off");
+	CHECK(strstr(log_text, "secretpass") == NULL && strstr(log_text, "phone") == NULL && !printed_has("secretpass") &&
+	    !printed_has("phone"), "neither the key nor the name in the log");
+}
+
 int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
+		{ "hotspot", hotspot },
 		{ "scan_results", scan_results }, { "radio_says_too_much", radio_says_too_much }, { "caller_room", caller_room },
 		{ "short_buffer", short_buffer }, { "join", join }, { "scan_request", scan_request }, { "channels_by_number", channels_by_number },
 		{ "rates_in_two_elements", rates_in_two_elements }, { "a_cut_off_element", a_cut_off_element }, { "refusals", refusals },

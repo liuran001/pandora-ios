@@ -31,6 +31,8 @@
 #include "board.h"
 #include "log.h"
 #include <sys/systm.h>
+#include <sys/param.h>
+#include "gov_ease.h"
 
 #define SCMI_SHMEM_SIZE 0x80UL
 #define SCMI_MAILBOX_SIZE 0x1000UL
@@ -531,6 +533,63 @@ hakios_scmi_perf_quiesce(void)
 #define GOV_MAIN_LEAST_KHZ      1200000
 static uint32_t gov_prime_least_khz = GOV_PRIME_LEAST_KHZ, gov_main_least_khz = GOV_MAIN_LEAST_KHZ;
 #define GOV_FAILURES    5
+/*
+ * (2026-12-22, heat) The top is for bursts. One core busy for minutes (an app of 1 GB being decrypted after its download) held
+ * the prime cores at 4.6 GHz until the thermal guard, at 85-90 C, took them away. By the firmware's own figures 3.4 GHz costs
+ * them 43 % of the power for 74 % of the speed, 2.6 GHz the main cores 69 % for 86 %. So a domain above that speed for
+ * GOV_SUSTAIN_MS, taken together, is held at it until it has been quiet for half as long: an app's start, a page turned, a
+ * scroll of a moment have the top as before.
+ * scmi_sustain=MS (2000 when not given): how long the cores may run above their sustained speed under a lasting load; 0: without end.
+ */
+#define GOV_SUSTAIN_MS          2000
+#define GOV_SUSTAIN_PRIME_KHZ   3398400
+#define GOV_SUSTAIN_MAIN_KHZ    2611200
+#define GOV_QUIET               50              /* percent busy, and under it a look is a quiet one */
+static uint32_t gov_sustain_ms = GOV_SUSTAIN_MS;
+/*
+ * cpu_ease=N (gov_ease.h): 1: while the screen has not been touched for 3 s the cores get the speed their work fills to 70 %, not the
+ * top at the first busy 20 ms; 2: also while it is touched (to measure with); 0 (when not given): as before.
+ */
+static uint32_t gov_ease;
+extern uint64_t hakios_touch_last;      /* input.c */
+
+struct gov_burst {
+	uint32_t spent;         /* milliseconds above the sustained speed, less twice the quiet ones since */
+	bool held;
+};
+
+/* one look at a domain that is at `khz`, its busiest core `busy` percent: true when it is to be held at `sustain_khz` */
+static bool
+govern_held(struct gov_burst *b, uint32_t khz, uint32_t sustain_khz, uint32_t busy, uint32_t budget_ms)
+{
+	if (budget_ms == 0) {
+		return false;
+	}
+	if (busy < GOV_QUIET) {
+		b->spent -= MIN(b->spent, 2 * GOV_LOOK_MS);
+		if (b->spent == 0) {
+			b->held = false;
+		}
+	} else if (khz > sustain_khz) {
+		b->spent = MIN(b->spent + GOV_LOOK_MS, budget_ms);
+		if (b->spent >= budget_ms) {
+			b->held = true;
+		}
+	}
+	return b->held;
+}
+
+/*
+ * Do the prime cores run at the speed asked for? Then heat is met by slowing them (board/thermal.c), and only great heat by leaving
+ * them out. Yes from the start of their governor on, over the fast channel; no while the firmware reads a level over the one asked.
+ */
+static volatile bool prime_obeys;
+bool hakios_scmi_prime_obeys(void);
+bool
+hakios_scmi_prime_obeys(void)
+{
+	return prime_obeys;
+}
 
 extern uint64_t hakios_cpu_idle_mach(int cpu);
 extern int hakios_cpu_cluster(int cpu);
@@ -578,6 +637,33 @@ scmi_limits_set(unsigned d, uint32_t top)
 	return status;
 }
 
+/* (idle_probe=N, board/idle_probe.c) every domain may go down to the firmware's lowest level; and fewer looks at rest */
+static volatile bool idle_floor;
+static volatile uint32_t gov_look_ms = GOV_LOOK_MS;
+static volatile bool governing;
+
+bool hakios_scmi_idle_floor(bool on);
+bool
+hakios_scmi_idle_floor(bool on)
+{
+	if (on && !governing) {
+		return false;
+	}
+	idle_floor = on;
+	return true;
+}
+
+bool hakios_scmi_idle_looks(bool on);
+bool
+hakios_scmi_idle_looks(bool on)
+{
+	if (on && !governing) {
+		return false;
+	}
+	gov_look_ms = on ? 5 * GOV_LOOK_MS : GOV_LOOK_MS;
+	return true;
+}
+
 static void
 scmi_govern_thread(void *argument, __unused wait_result_t result)
 {
@@ -592,14 +678,23 @@ scmi_govern_thread(void *argument, __unused wait_result_t result)
 	const ml_topology_info_t *topology = ml_get_topology_info();
 	uint64_t idle_was[MAX_CPUS] = { 0 }, then = mach_absolute_time(), said = then, ns;
 	uint32_t at = scmi_found[d], down = 0, down_most = 0, sets = 0, failures = 0, looks = 0, low = UINT32_MAX, high = 0;
-	uint32_t limit_failures = 0;
+	uint32_t limit_failures = 0, held_looks = 0, eased_looks = 0, full = 0;
+	const uint32_t sustain_khz = prime ? GOV_SUSTAIN_PRIME_KHZ : GOV_SUSTAIN_MAIN_KHZ;
+	struct gov_burst burst = { 0, false };
+	bool resting = false;
 
+	if (prime) {
+		prime_obeys = fc;
+	}
 	for (;;) {
 		uint64_t now;
 		uint32_t busiest = 0, guard, cap, least, want, need;
-		bool ours = false;
+		uint64_t touched = hakios_touch_last;
+		bool ours = false, eased;
 
-		delay_for_interval(GOV_LOOK_MS, NSEC_PER_MSEC);
+		governing = true;
+		/* (seldom only at the lowest speed with next to nothing to do: neither the way down nor a burst's count takes longer) */
+		delay_for_interval(resting ? gov_look_ms : GOV_LOOK_MS, NSEC_PER_MSEC);
 		now = mach_absolute_time();
 		for (unsigned i = 0; i < topology->num_cpus && i < MAX_CPUS; i++) {
 			uint64_t idle, busy;
@@ -619,8 +714,12 @@ scmi_govern_thread(void *argument, __unused wait_result_t result)
 			return;
 		}
 		guard = hakios_thermal_guard();
-		least = govern_level_under(d, least_khz);
+		least = idle_floor ? MIN(scmi_limit_floor[d], scmi_floor[d]) : govern_level_under(d, least_khz);
 		cap = MAX(least, govern_level_under(d, most_khz - 200000 * MIN(guard, 9)));
+		if (govern_held(&burst, at < SCMI_LEVELS_MAX ? scmi_khz[d][at] : 0, sustain_khz, busiest, gov_sustain_ms)) {
+			cap = MIN(cap, MAX(least, govern_level_under(d, sustain_khz)));
+			held_looks++;
+		}
 		/* (12-07) the prime cores' ceiling as a limit, the one thing their firmware is known to be asked for and maybe take */
 		if (prime && scmi_prime_limit_khz != 0) {
 			uint32_t top = scmi_limit_top[d], khz = scmi_prime_limit_khz - 300000 * MIN(guard, 9), limit = scmi_limit_floor[d];
@@ -639,10 +738,18 @@ scmi_govern_thread(void *argument, __unused wait_result_t result)
 		if (at >= SCMI_LEVELS_MAX || scmi_khz[d][at] == 0) {
 			want = cap;             /* (where it was found, its speed not known) */
 		} else {
-			need = (uint32_t)((uint64_t)scmi_khz[d][at] * busiest * 125 / 10000);
+			absolutetime_to_nanoseconds(now > touched ? now - touched : 0, &ns);
+			eased = ease_now(gov_ease, ns / NSEC_PER_MSEC);
+			if (eased) {
+				need = ease_cpu_khz(scmi_khz[d][at], busiest, &full);
+				eased_looks++;
+			} else {
+				need = (uint32_t)((uint64_t)scmi_khz[d][at] * busiest * 125 / 10000);
+				full = 0;
+			}
 			for (want = least; want < cap && scmi_khz[d][want] < need; want++) {
 			}
-			if (busiest >= jump) {
+			if (!eased && busiest >= jump) {
 				want = cap;
 			}
 		}
@@ -668,9 +775,11 @@ scmi_govern_thread(void *argument, __unused wait_result_t result)
 			} else if (++failures >= GOV_FAILURES) {
 				hakios_say("scmi-perf: domain %u: level %u not taken (status %d), %u times: left as it is\n", d, want,
 				    status, failures);
+				prime_obeys = prime ? false : prime_obeys;
 				return;
 			}
 		}
+		resting = at <= least && busiest <= 10;
 		low = MIN(low, at);
 		high = MAX(high, at);
 		looks++;
@@ -683,11 +792,15 @@ scmi_govern_thread(void *argument, __unused wait_result_t result)
 			lck_mtx_lock(&scmi_lock);
 			read = scmi_query(SCMI_PERF_LEVEL_GET, &(uint32_t){ d }, 1, &level, 1, &words) == 0 && words >= 1;
 			lck_mtx_unlock(&scmi_lock);
+			if (prime) {
+				prime_obeys = fc && !(read && level > at);
+			}
 			hakios_say("scmi-perf: gov: domain %u at level %u (%u kHz; the firmware says %d), %u to %u in %u looks, %u set, guard %u, "
-			    "ceiling %u, limit %u\n", d, at, at < SCMI_LEVELS_MAX ? scmi_khz[d][at] : 0, read ? (int)level : -1, low, high, looks,
-			    sets, guard, cap, scmi_limit_now[d]);
+			    "ceiling %u, limit %u, held at the sustained speed in %u, eased in %u\n", d, at,
+			    at < SCMI_LEVELS_MAX ? scmi_khz[d][at] : 0, read ? (int)level : -1, low, high, looks,
+			    sets, guard, cap, scmi_limit_now[d], held_looks, eased_looks);
 			said = now;
-			looks = sets = high = 0;
+			looks = sets = high = held_looks = eased_looks = 0;
 			low = UINT32_MAX;
 		}
 	}
@@ -709,6 +822,9 @@ scmi_govern_start(void)
 	(void)PE_parse_boot_argn("scmi_prime_max", &scmi_prime_limit_khz, sizeof(scmi_prime_limit_khz));
 	(void)PE_parse_boot_argn("scmi_prime_least", &gov_prime_least_khz, sizeof(gov_prime_least_khz));
 	(void)PE_parse_boot_argn("scmi_main_least", &gov_main_least_khz, sizeof(gov_main_least_khz));
+	(void)PE_parse_boot_argn("scmi_sustain", &gov_sustain_ms, sizeof(gov_sustain_ms));
+	(void)PE_parse_boot_argn("cpu_ease", &gov_ease, sizeof(gov_ease));
+	gov_sustain_ms = MIN(gov_sustain_ms, 600000);
 	{
 		extern uint64_t hakios_fast_cores(void);
 		extern uint32_t hakios_fast_cores_pri(void);
@@ -791,7 +907,7 @@ scmi_set(unsigned domain, uint32_t level)
 	int status;
 
 	/* (the top wins over a floor above it: a domain not raised has the level found for its top) */
-	level = MIN(MAX(level, scmi_floor[domain]), scmi_top[domain]);
+	level = MIN(MAX(level, idle_floor ? MIN(scmi_limit_floor[domain], scmi_floor[domain]) : scmi_floor[domain]), scmi_top[domain]);
 	in[0] = domain;
 	in[1] = level;
 	lck_mtx_lock(&scmi_lock);

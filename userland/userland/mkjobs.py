@@ -355,6 +355,10 @@ for label in labels:
                                            else '   (NOT in the system image!)')
     print(f'  job {label}: {program}{missing}')
 
+# the jobs of --rest that keep Apple's own background events: weatherd fetches the forecast before Weather is opened (its
+# XPC activities, run by dasd, and its finished downloads). Every other one starts only when a program asks for it.
+KEEP_EVENTS = ('com.apple.weatherd',)
+
 if rest:
     count = 0
     rest_jobs = [(src, name) for name in sorted(os.listdir(src))]
@@ -371,6 +375,8 @@ if rest:
             continue
         for key in ('RunAtLoad', 'KeepAlive', 'StartInterval', 'StartCalendarInterval', 'WatchPaths',
                     'QueueDirectories', 'StartOnMount', 'LaunchEvents', '_Conclave', '_LimitLoadToDeviceTree'):
+            if key == 'LaunchEvents' and label in KEEP_EVENTS:
+                continue
             job.pop(key, None)
         job['StandardErrorPath'] = '/dev/console'
         job['StandardOutPath'] = '/dev/console'

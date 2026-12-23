@@ -30,6 +30,10 @@
 
 # Processes: exec, code signing, entitlements, sysctls and system calls of newer Darwin user space.
 0006-bsd-process.patch          bsd/kern/ bsd/dev/arm/ bsd/sys/spawn_internal.h bsd/uxkern/ux_exception.c
+0006-bsd-process.patch          bsd/sys/event_private.h bsd/sys/eventvar.h bsd/sys/kern_memorystatus.h bsd/sys/kern_memorystatus_notify.h
 
 # File systems: the root in memory, APFS and ramfs registered, paths and attributes Darwin asks for.
 0007-vfs.patch                  bsd/vfs/ bsd/miscfs/ bsd/dev/memdev.c bsd/sys/disk_private.h
+
+# Networking: NECP local-network negation fix and Darwin 27 signing-identifier retry (boot-arg necp_signid=1).
+0008-bsd-net.patch              bsd/net/

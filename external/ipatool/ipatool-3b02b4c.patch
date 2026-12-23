@@ -45,6 +45,14 @@ index 7099ab0..1914595 100644
  
  	return cmd
  }
+@@ -132,6 +145,7 @@ func infoCmd() *cobra.Command {
+ 			dependencies.Logger.Log().
+ 				Str("name", output.Account.Name).
+ 				Str("email", output.Account.Email).
++				Str("storefront", output.Account.StoreFront).
+ 				Bool("success", true).
+ 				Send()
+ 
 diff --git a/internal/store/backend.go b/internal/store/backend.go
 index 646ebe3..6c5781c 100644
 --- a/internal/store/backend.go

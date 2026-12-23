@@ -2296,6 +2296,44 @@ hakios_pcie_set_link(uint32_t speed, uint32_t width, uint32_t *status_out)
 }
 
 /*
+ * (idle_probe=2, board/idle_probe.c) ASPM L1 on both ends of the link, and off again: what boot-arg pcie_aspm=1 sets at the start
+ * (the upstream end first; Linux's aspm.c), while it runs; without the L1 substates. False: no link, or an end without L1.
+ */
+bool hakios_pcie_idle_l1(bool on);
+bool
+hakios_pcie_idle_l1(bool on)
+{
+	static uint32_t pm_found;
+	static bool is_on;
+
+	if (on == is_on) {
+		return true;
+	}
+	if (!hakios_pcie_link_ready() || dbi == 0 || parf == 0) {
+		is_on = is_on && on;            /* (a link made again begins without it) */
+		return false;
+	}
+	if (on) {
+		if (!(rd(dbi + DBI_LINK_CTRL_STATUS - 4) & hakios_pcie_config_read(0x7c, 4) & 1u << 11) ||
+		    ((rd(dbi + DBI_LINK_CTRL_STATUS) | hakios_pcie_config_read(0x80, 2)) & 3) != 0) {
+			return false;           /* (or it is on already: pcie_aspm=N) */
+		}
+		pm_found = rd(parf + 0x20);
+		wr(parf + 0x20, pm_found & ~(1u << 5));
+		wr(dbi + DBI_LINK_CTRL_STATUS, (rd(dbi + DBI_LINK_CTRL_STATUS) & 0xfffcu) | 2);
+		hakios_pcie_config_write(0x80, 2, (hakios_pcie_config_read(0x80, 2) & ~3u) | 2);
+	} else {
+		hakios_pcie_config_write(0x80, 2, hakios_pcie_config_read(0x80, 2) & ~3u);
+		wr(dbi + DBI_LINK_CTRL_STATUS, rd(dbi + DBI_LINK_CTRL_STATUS) & 0xfffcu);
+		wr(parf + 0x20, pm_found);
+	}
+	is_on = on;
+	hakios_say("pcie: L1 %s: root LNKCTL/STA %#x, radio LNKCTL %#x; turns into L1 so far %u\n", on ? "on" : "off",
+	    rd(dbi + DBI_LINK_CTRL_STATUS), hakios_pcie_config_read(0x80, 2), rd(parf + 0xc0c));
+	return true;
+}
+
+/*
  * for hakios.nw.c's link dump (work/wifi-scripts/add-aspm-android.py): PARF PM_STTS, PM_STTS_1, the counters of time
  * in L0s / L1 / L1 substate 1 / L1 substate 2, CLKREQ override, pin 103's configuration and level -- read live
  */

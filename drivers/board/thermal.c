@@ -20,7 +20,8 @@
  * The guard (popsicle, 2026-11-25; th_guard=0: off), in every mode but thermal=0, writes no clock of the cores': a step a
  * look more from TH_GUARD_TRIP, a step less at TH_GUARD_CLEAR, all at TH_GUARD_CRITICAL.
  *   - the GPU's highest speed is that many steps lower (hakios_thermal_guard(), read by board/adreno_gen8.c);
- *   - from TH_GUARD_PARK steps the scheduler is told to leave the prime cores alone until the guard is at 0 again
+ *   - from TH_GUARD_PARK steps the scheduler is told to leave the prime cores alone until the guard is at 0 again (from
+ *     TH_GUARD_PARK_LATE to TH_GUARD_BACK where they can be slowed instead)
  *     (sched_perfcontrol_update_recommended_cores(), as board/cpufreq.c's parking; only with park_small=0, which leaves
  *     that call to nobody else). A prime core at the 4.4 GHz and more the boot loader leaves it at costs some six times
  *     what a performance core does for the same work (dynamic-power-coefficient 0x24c against 0xee in the device tree,
@@ -261,6 +262,15 @@ static int poke;
 #define TH_GUARD_MOST           9
 #define TH_GUARD_PARK           2
 /*
+ * (2026-12-22, a 17 Pro) The prime cores' firmware did not take a level when that was written; over its fast channel it does, and
+ * the guard's steps slow them. Weather, at 70-78 C, never came back to step 0: its main thread had the main cores, held at 1.8 GHz,
+ * with both prime cores idle, 35-50 ms a frame, and its page could not be scrolled. So cores that obey (scmi_perf.c) are left out
+ * from TH_GUARD_PARK_LATE steps on only, and are back at TH_GUARD_BACK.
+ */
+#define TH_GUARD_PARK_LATE      8
+#define TH_GUARD_BACK           5
+extern bool hakios_scmi_prime_obeys(void);
+/*
  * trip, clear, critical: tenths of a degree. (perf 2026-12-10, owner's item 3) 85 / 77 C, were 80 / 70: in the robot benchmark
  * the hottest sensor sat at 76-80 C, so a step taken at 80 was never given back (70 never came) and the GPU ran the whole
  * time at 646-967 MHz of its 1050, the prime cores parked from step 2. Boot-args th_gtrip=N th_gclear=N (tenths; 800 700 =
@@ -272,6 +282,7 @@ static struct th_policy guard_policy = { 800, 700, 1000 };
 static TUNABLE(uint32_t, guard_on, "th_guard", 1);
 static volatile uint32_t guard;                 /* 0 to TH_GUARD_MOST */
 static bool guard_may_park, guard_parked;
+static bool battery_hot;                        /* (the battery's floor under the guard is where the prime cores are left out, below) */
 
 /*
  * Low Power Mode (2026-12-18): iOS's own switch, told here through sysctl kern.hakios.low_power by SpringBoard
@@ -282,12 +293,45 @@ static TUNABLE(uint32_t, low_power_steps, "low_power_steps", 5);
 static volatile uint32_t low_power;
 static bool low_power_was;
 
+/*
+ * The battery's own temperature (2026-12-22, a 17 Pro: 61 C after ten minutes of Weather, with the SoC's sensors at 75 to 83 and
+ * their guard going up and down: a battery warms over minutes, and stops charging from about 50). Told by board/soccp_battery.c
+ * every ten seconds or so. From 44 C on the guard is not let under a floor, a step a degree; from 50 on that is everything it has.
+ * Boot-arg th_battery=N: another first temperature, tenths of a degree (0: not looked at).
+ */
+static TUNABLE(uint32_t, battery_from, "th_battery", 440);
+static volatile uint32_t battery_floor;
+static volatile int32_t battery_tenths;
+void hakios_thermal_battery(int32_t tenths);
+void
+hakios_thermal_battery(int32_t tenths)
+{
+	int32_t over = tenths - (int32_t)battery_from;
+	uint32_t was = battery_floor, is;
+
+	battery_tenths = tenths;
+	if (battery_from == 0 || !guard_on) {
+		return;
+	}
+	is = over < 0 ? 0 : MIN(3 + (uint32_t)over / 10, TH_GUARD_MOST);
+	/* (down only when it is a degree cooler than what the step was taken at) */
+	if (is < was && over + 10 >= 0 && MIN(3 + (uint32_t)(over + 10) / 10, TH_GUARD_MOST) >= was) {
+		return;
+	}
+	if (is != was) {
+		battery_floor = is;
+		say("thermal: the battery is at %d tenths C: the guard at %u of %u at least\n", tenths, is, TH_GUARD_MOST);
+	}
+}
+
 /* how far the guard holds back now: 0 (not at all) to 9 */
 uint32_t hakios_thermal_guard(void);
 uint32_t
 hakios_thermal_guard(void)
 {
-	return low_power ? MAX(guard, MIN(low_power_steps, TH_GUARD_MOST)) : guard;
+	uint32_t least = low_power ? MAX(battery_floor, MIN(low_power_steps, TH_GUARD_MOST)) : battery_floor;
+
+	return MAX(guard, least);
 }
 
 /* the prime cores (those the loader does not call small) left out of the scheduler's recommended ones, or given back */
@@ -316,7 +360,9 @@ guard_park(bool park)
  * cools within a second of their stopping, and given back at once they made it again as fast -- 66 -> 81 -> 101.5 C, parked,
  * back, again, through iOS's whole start-up (dd4-120). Looked at every look the guard is at 0 (guard_look_idle()).
  */
+#ifndef TH_GUARD_PARK_S
 #define TH_GUARD_PARK_S         20
+#endif
 static uint64_t guard_parked_at;
 
 static void
@@ -324,13 +370,20 @@ guard_unpark_when_due(void)
 {
 	uint64_t ns;
 
-	if (!guard_parked || low_power) {
+	if (!guard_parked || low_power || battery_hot) {
 		return;
 	}
 	absolutetime_to_nanoseconds(mach_absolute_time() - guard_parked_at, &ns);
 	if (ns >= (uint64_t)TH_GUARD_PARK_S * NSEC_PER_SEC) {
 		guard_park(false);
 	}
+}
+
+/* the guard's step the prime cores are given back at */
+static uint32_t
+guard_back(void)
+{
+	return hakios_scmi_prime_obeys() ? TH_GUARD_BACK : 0;
 }
 
 /* the switch as it is now, taken up by the thermal thread (the one that parks) */
@@ -347,8 +400,28 @@ low_power_look(void)
 	    on ? MIN(low_power_steps, TH_GUARD_MOST) : 0);
 	if (on) {
 		guard_park(true);
-	} else if (guard == 0) {
+	} else if (guard <= guard_back() && !battery_hot) {
 		guard_park(false);
+	}
+}
+
+/* the battery's floor, taken up by the same thread: as many steps as the SoC's own heat leaves the prime cores out at */
+static void
+battery_look(void)
+{
+	bool hot = battery_floor >= TH_GUARD_PARK_LATE;
+
+	if (hot == battery_hot) {
+		return;
+	}
+	battery_hot = hot;
+	if (hot) {
+		if (!guard_parked) {
+			guard_parked_at = mach_absolute_time();
+		}
+		guard_park(true);
+	} else if (guard <= guard_back()) {
+		guard_unpark_when_due();
 	}
 }
 
@@ -361,21 +434,22 @@ guard_look(int32_t t, unsigned silent)
 	if (!guard_on) {
 		return;
 	}
+	battery_look();
 	next = th_next_step(guard, TH_GUARD_MOST, t, &guard_policy);
-	if (next == 0 && guard == 0) {
-		guard_unpark_when_due();        /* (parked, the guard back at 0 earlier than TH_GUARD_PARK_S after) */
+	if (next == guard && guard <= guard_back()) {
+		guard_unpark_when_due();        /* (parked, the guard back earlier than TH_GUARD_PARK_S after) */
 	}
 	if (next == guard || (silent != 0 && next < guard)) {
 		return;
 	}
 	guard = next;
 	say("thermal: the guard: %d tenths C: step %u of %u\n", t, next, TH_GUARD_MOST);
-	if (next >= TH_GUARD_PARK) {
+	if (next >= (hakios_scmi_prime_obeys() ? TH_GUARD_PARK_LATE : TH_GUARD_PARK)) {
 		if (!guard_parked) {
 			guard_parked_at = mach_absolute_time();
 		}
 		guard_park(true);
-	} else if (next == 0) {
+	} else if (next <= guard_back()) {
 		guard_unpark_when_due();
 	}
 }

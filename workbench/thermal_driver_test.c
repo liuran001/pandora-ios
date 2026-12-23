@@ -171,8 +171,13 @@ hakios_scmi_perf_set(unsigned domain, uint32_t level)
 	return 0;
 }
 
+/* do the prime cores run at the speed they are asked for? */
+static volatile bool prime_obeys;
+bool hakios_scmi_prime_obeys(void) { return prime_obeys; }
+
 #include "board/board.c"
 #define HAKIOS_MMIO_TEST 1
+#define TH_GUARD_PARK_S 1                       /* (20 on a phone) */
 #include "board/thermal.c"
 
 /* ---- the scenarios ------------------------------------------------------------------------------ */
@@ -783,6 +788,76 @@ low_power_mode(void)
 	CHECK(logged("Low Power Mode off") && writes == 0, "said, no clock written: %s", log_text);
 }
 
+/* the guard and the prime cores: left out from step 2 on until it is back at 0 ... */
+static void
+prime_parked(void)
+{
+	fake_cores = 7;
+	fake_small_cores = 0x1f;                /* (a 17 Pro's: five main cores, two prime ones) */
+	phone(850);
+	boot_args = "thermal=1 th_period_ms=100 park_small=0";
+	hakios_thermal_init();
+	WAIT_FOR(logged("parked"), 2000);
+	CHECK(guard >= 2 && fake_recommended_cores != ~0u && logged("parked"), "step %u, cores %#x", guard, fake_recommended_cores);
+	phone(750);
+	usleep(1500000);
+	CHECK(!logged("back\n"), "not given back at step %u: %s", guard, log_text);
+	phone(650);
+	WAIT_FOR(logged("back\n"), 4000);
+	CHECK(guard == 0 && logged("back\n"), "back at 0: %u", guard);
+}
+
+/* ... and where they obey, slowed by its steps: left out at 8, back at 5 */
+static void
+prime_slowed_first(void)
+{
+	prime_obeys = true;
+	fake_cores = 7;
+	fake_small_cores = 0x1f;
+	phone(850);
+	boot_args = "thermal=1 th_period_ms=300 park_small=0";
+	hakios_thermal_init();
+	WAIT_FOR(guard == 4, 4000);
+	phone(750);                             /* warm, as an app keeps it: the step stays */
+	usleep(1500000);
+	CHECK(guard >= 4 && guard < 8 && !logged("parked"), "step %u: slowed, not left out: %s", guard, log_text);
+	phone(850);
+	WAIT_FOR(logged("parked"), 4000);
+	CHECK(guard >= 8 && logged("parked"), "step %u", guard);
+	usleep(1200000);
+	phone(650);
+	WAIT_FOR(logged("back\n"), 4000);
+	CHECK(guard > 0 && guard <= 5 && logged("back\n"), "back at 5, not at 0: %u", guard);
+}
+
+/* a hot battery: a floor under the guard, whatever the SoC's sensors say, and given back a degree later than it was taken */
+static void
+battery_warm(void)
+{
+	prime_obeys = true;
+	fake_cores = 7;
+	fake_small_cores = 0x1f;
+	phone(600);
+	boot_args = "thermal=1 th_period_ms=100 park_small=0";
+	hakios_thermal_init();
+	hakios_thermal_battery(430);
+	CHECK(hakios_thermal_guard() == 0, "43 C: %u", hakios_thermal_guard());
+	hakios_thermal_battery(450);
+	CHECK(hakios_thermal_guard() == 4, "45 C: %u", hakios_thermal_guard());
+	hakios_thermal_battery(440);
+	CHECK(hakios_thermal_guard() == 4, "44 C after 45: as it was: %u", hakios_thermal_guard());
+	hakios_thermal_battery(430);
+	CHECK(hakios_thermal_guard() == 0, "43 C after 45: %u", hakios_thermal_guard());
+	hakios_thermal_battery(610);
+	CHECK(hakios_thermal_guard() == 9, "61 C: %u", hakios_thermal_guard());
+	WAIT_FOR(logged("parked"), 2000);
+	CHECK(logged("parked") && guard == 0, "the prime cores left out: %s", log_text);
+	hakios_thermal_battery(480);
+	CHECK(hakios_thermal_guard() == 7, "48 C: %u", hakios_thermal_guard());
+	WAIT_FOR(logged("back\n"), 4000);
+	CHECK(logged("back\n"), "and given back: %s", log_text);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -790,12 +865,13 @@ main(int argc, char **argv)
 		{ "looks_by_default", looks_by_default }, { "off_when_asked", off_when_asked },
 		{ "throttled_by_the_hardware", throttled_by_the_hardware }, { "look_only", look_only }, { "heat_and_cool", heat_and_cool },
 		{ "osm_chip", osm_chip }, { "group_not_in_charge", group_not_in_charge },
-		{ "critical", critical }, { "never_raises", never_raises }, { "row_past_the_table", row_past_the_table }, { "sensor_between_readings", sensor_between_readings }, { "silent_sensors", silent_sensors }, { "hottest_sensor_silent", hottest_sensor_silent }, { "silence_said_once_each_time", silence_said_once_each_time },
+		{ "critical", critical }, { "battery_warm", battery_warm }, { "never_raises", never_raises }, { "row_past_the_table", row_past_the_table }, { "sensor_between_readings", sensor_between_readings }, { "silent_sensors", silent_sensors }, { "hottest_sensor_silent", hottest_sensor_silent }, { "silence_said_once_each_time", silence_said_once_each_time },
 		{ "tuned_while_running", tuned_while_running }, { "thresholds_held_to_sense", thresholds_held_to_sense }, { "unknown_board", unknown_board }, { "board_without_thermal", board_without_thermal },
 		{ "bad_policy", bad_policy }, { "clear_at_the_trip", clear_at_the_trip }, { "said_off", said_off },
 		{ "slowest_period", slowest_period }, { "too_short_a_period", too_short_a_period }, { "scmi_heat_and_cool", scmi_heat_and_cool }, { "scmi_refused", scmi_refused }, { "scmi_refused_at_critical", scmi_refused_at_critical },
 		{ "said_every_tenth_look", said_every_tenth_look }, { "below_freezing_said", below_freezing_said }, { "step_for_the_gpu", step_for_the_gpu },
 		{ "scmi_without_levels", scmi_without_levels }, { "quiesce_when_cool", quiesce_when_cool }, { "low_power_mode", low_power_mode },
+		{ "prime_parked", prime_parked }, { "prime_slowed_first", prime_slowed_first },
 	};
 
 	if (argc < 2) {

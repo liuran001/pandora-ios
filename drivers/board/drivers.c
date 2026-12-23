@@ -35,7 +35,9 @@ extern void hakios_imu_init(void);              /* bsd/dev/board/imu.c */
 extern void hakios_rtc_init(void);              /* bsd/dev/board/rtc.c */
 extern void hakios_peach_init(void);            /* bsd/dev/board/nw.c */
 extern void hakios_cam8_init(void);             /* bsd/dev/board/camera_sm8850.c */
+extern void hakios_iris_init(void);             /* bsd/dev/board/iris_sm8850.c */
 extern void hakios_haptic_cs40l26_init(void);   /* bsd/dev/board/haptic_cs40l26.c */
+extern void hakios_haptic_pmih_init(void);      /* bsd/dev/board/haptic_pmih.c */
 
 /* The touch screen: the driver of the controller this board has, if it lists one. */
 static void
@@ -165,6 +167,9 @@ hakios_drivers_init(void)
 	if (CONFIG_HAPTIC_CS40L26) {
 		hakios_haptic_cs40l26_init();  /* (popsicle) haptic=N: its CS40L26 (feature haptic-cs40l26; it checks the board) */
 	}
+	if (CONFIG_HAPTIC_PMIH010X) {
+		hakios_haptic_pmih_init();     /* (pandora) haptic=N: its PMIC's haptics module (feature haptic-pmih010x; it checks the board) */
+	}
 	if (CONFIG_IMU_LSM6DSO) {
 		hakios_imu_init();  /* boot-arg sensors=N: the motion sensor, the phone's orientation */
 	}
@@ -172,11 +177,16 @@ hakios_drivers_init(void)
 		hakios_torch_init();  /* boot-arg torch=N: the flashlight */
 	}
 	hakios_vbat_init();  /* boot-arg vbat=1: popsicle's battery level from its voltage (after the buttons' SPMI lock exists) */
+	hakios_soccp_battery_init();  /* boot-arg soccp=N: an SM8850's battery and charger as their own processor tells them */
+	hakios_idle_probe_init();     /* boot-arg idle_probe=N: what each thing left on costs, measured with the screen off (needs soccp=2 gauge=1) */
 	if (CONFIG_CAMERA_SM7325) {
 		hakios_camera_init();  /* boot-arg cam=N: the cameras */
 	}
 	if (CONFIG_CAMERA_SM8850) {
 		hakios_cam8_init();  /* (popsicle) cam=5 or cam8=N: the four cameras (feature camera-sm8850; it checks the board) */
+	}
+	if (CONFIG_IRIS_SM8850) {
+		hakios_iris_init();  /* (pandora) iris=N: the hardware video decoder (it checks the board) */
 	}
 	if (CONFIG_BT_WCN_UART) {
 		hakios_bt_uart_init();  /* boot-arg bt=1: Bluetooth UART identification, after RPMh/SPMI users */

@@ -45,6 +45,8 @@
 #include "kernel.h"          /* (ml_io_map_unmappable, kvtophys: as XNU defines them) */
 #include "log.h"
 
+extern const char *hakios_peach_board_file(void);      /* board.c: bd_p2.elf, bd_q200.elf */
+
 /*
  * (12377) every boot-arg of this file through hakios_nw_bootarg() (the end of this file): nw=1 stands for the set 16.5's
  * start-ios.ps1 -WiFi gave -- the kernel's command line keeps 607 characters
@@ -1794,8 +1796,8 @@ peach_file(const char *name, uint64_t *size)
 			say("firmware %s is fw/bdwlan.elf\n", name);
 			return hakios_nw_fw_file("fw", "bdwlan.elf", size, NULL);
 		}
-		say("firmware %s is fw/bd_p2.elf (Android's choice for this phone)\n", name);
-		return hakios_nw_fw_file("fw", "bd_p2.elf", size, NULL);
+		say("firmware %s is fw/%s (Android's choice for this phone)\n", name, hakios_peach_board_file());
+		return hakios_nw_fw_file("fw", hakios_peach_board_file(), size, NULL);
 	}
 	say("firmware %s: not one the phone has (peach_board=N gives board.bin)\n", name);
 	return NULL;

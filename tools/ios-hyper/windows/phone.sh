@@ -54,7 +54,11 @@ root_rc() {
 }
 in_hyperos() {
 	[ "$(adb get-state 2> /dev/null < /dev/null | tr -d '\r')" = device ] || die "no phone in HyperOS (USB debugging on, this computer allowed?)"
-	[ "$(adb shell getprop ro.product.device < /dev/null | tr -d '\r')" = popsicle ] || die "this is not a Xiaomi 17 Pro Max (popsicle)"
+	DEVICE=$(adb shell getprop ro.product.device < /dev/null | tr -d '\r')
+	case "$DEVICE" in
+		popsicle|pandora) ;;
+		*) die "this is not a Xiaomi 17 Pro Max (popsicle) or 17 Pro (pandora): '$DEVICE'" ;;
+	esac
 	[ "$(root_ 'id -u')" = 0 ] || die "no root for the shell (allow \"Shell\" in KernelSU/Magisk)"
 }
 # H: the slot HyperOS runs from; M: the other one, the menu's
@@ -76,7 +80,7 @@ copy_menu() {
 case ${1:-} in
 state)
 	in_hyperos; slots
-	echo "device=popsicle"
+	echo "device=$DEVICE"
 	echo "slot=$H"
 	echo "menu_slot=$M"
 	case $(root_ 'service call android.hardware.boot.IBootControl/default 1') in
@@ -133,7 +137,7 @@ try)
 		[ $i -lt 45 ] || die "the computer does not see the phone in fastboot (on Windows: its driver is missing; Windows Update > optional updates has it). Hold Power until the phone restarts: it goes back to HyperOS"
 		sleep "$POLL"
 	done
-	"$FASTBOOT" getvar product 2>&1 < /dev/null | tr -d '\r' | grep -qx 'product: *popsicle' || die "fastboot does not say popsicle: not going on"
+	"$FASTBOOT" getvar product 2>&1 < /dev/null | tr -d '\r' | grep -qx "product: *$DEVICE" || die "fastboot does not say $DEVICE: not going on"
 	"$FASTBOOT" boot "$(file "$OUT/test-boot.img")" < /dev/null || die "fastboot could not start it"
 	;;
 switch)

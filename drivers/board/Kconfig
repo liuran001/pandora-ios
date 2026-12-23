@@ -306,6 +306,13 @@ config HAPTIC_CS40L26
 	  The Xiaomi 17 Pro Max's haptics chip at 0x43 beside its CS35L43s, its ROM firmware's effects, and the motor
 	  Darwin plays (board/haptic_cs40l26.c through board/cs35l43.c's bus; the board's "haptic-cs40l26", haptic=).
 
+config HAPTIC_PMIH010X
+	bool "pandora's vibration motor: the haptics module of its PMIH010x PMIC"
+	default y
+	help
+	  The Xiaomi 17 Pro's motor, driven by the PMIC itself over SPMI, and the motor Darwin plays
+	  (board/haptic_pmih.c; the board's "haptic-pmih010x", haptic=).
+
 config IMU_LSM6DSO
 	bool "An LSM6DSO or BMI160 accelerometer on I2C: the phone's orientation"
 	default y
@@ -332,6 +339,17 @@ config CAMERA_SM8850
 	  The Xiaomi 17 Pro Max's front and ultra-wide OV50M, wide STX9500U and tele S5KGN8 through CSIPHY, CSID-lite 0 and
 	  IFE-lite 0, /dev/hakios-camera for Darwin (board/camera_sm8850.c, from our iOS 16.5 driver; the board's
 	  "camera-sm8850", cam=5 or cam8=N). Its clocks, supplies and addresses are SM8850's and that phone's.
+
+config IRIS_SM8850
+	bool "The hardware video decoder of the SM8850 (Qualcomm iris, VPU 4.0)"
+	default y
+	select QCOM_RPMH
+	select QCOM_SCM
+	select QCOM_SMMU
+	help
+	  H.264 and HEVC decoded by the SoC's own unit: its rails, clocks and firmware, and /dev/hakios-iris for the video toolbox
+	  (board/iris_sm8850.c, board/iris_device.c and the core they drive, iris_*.c, from UniXNU/QcomIris; iris=N, off without it).
+	  The phone's own firmware, vpu40_2v.mbn, is needed at run time. The addresses are the Xiaomi 17 Pro's (pandora).
 
 config BT_WCN_UART
 	bool "Qualcomm Bluetooth on a UART, and Darwin's side of it"

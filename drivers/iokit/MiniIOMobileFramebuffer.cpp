@@ -41,6 +41,8 @@ extern struct vc_info vinfo;            /* the boot framebuffer, as the text con
 #include <arm_neon.h>
 
 #include "MiniIOSurface.h"
+#include "../../bsd/dev/board/half_core.h"
+#include "../../bsd/dev/board/comp_core.h"
 
 extern "C" void hakios_tl(const char * format, ...) __printflike(1, 2);
 /* (direct display step 1: where a surface's pages are) */
@@ -64,6 +66,7 @@ enum {
 	kFBMethodGetDisplayArea         = 29,
 	kFBMethodSwapCancel             = 52,
 	kFBMethodSetMatrix              = 55,
+	kFBMethodSetParameter           = 68,   /* (iOS 27) */
 	kFBMethodGetColorRemapMode      = 57,
 	kFBMethodNotifications          = 72,
 	kFBMethodChangeFrameInfo        = 73,
@@ -73,6 +76,9 @@ enum {
 	kFBMethodSwapCancelAll          = 81,
 	kFBMethodGetProtectionOptions   = 82,
 };
+
+/* what kFBMethodSetParameter sets (QuartzCore's IOMFBDisplay::swap_display_edr_factor) */
+#define kFBParameterEDRFactor   6
 
 /* The swap request (IOMobileFramebufferSwapEnd): 0x46c bytes, of which we read these. */
 #define SWAP_SIZE               0x46c
@@ -193,6 +199,18 @@ extern "C" bool hakios_dd_show(const void * pixels, uint32_t width, uint32_t hei
 extern "C" void hakios_dd_off(void);
 extern "C" bool hakios_display_colour(const int64_t matrix[9]);
 /*
+ * Boot-arg hdr=N (2026-12-22; 0, the default: nothing of it; board/backlight.c says what each level is). From 2 on the window
+ * server's frames may be half floats ('RGhA', 64 bits a pixel, more than sRGB in them): the display reads them itself where it
+ * reads 8-bit ones (fb_direct); any other -- one of several layers, the first, one the display refuses -- is made an 8-bit one
+ * first (halfToBytes()) and goes the way those go. From 3 on iOS's EDR factor is passed on.
+ */
+static TUNABLE(uint32_t, gHDR, "hdr", 0);
+extern "C" bool hakios_dd_show_half(const void * pixels, uint32_t width, uint32_t height, uint32_t stride);
+extern "C" void hakios_dd_edr(uint64_t factor);
+extern "C" void hakios_dd_half_matrix(int32_t matrix[9]);
+#define FORMAT_BGRA             0x42475241u     /* 'BGRA' */
+#define FORMAT_HALF             0x52476841u     /* 'RGhA' */
+/*
  * Boot-arg fb_neon=0: a pixel at a time, as before (popsicle, 2026-11-25). fb_one=0: with fb_double=1, the copy to the panel's
  * memory after the whole frame is drawn, as before; by default, when one layer covers the panel and no readout is waited
  * for, each stripe is copied right after it is drawn, out of the cache of the core that drew it.
@@ -224,6 +242,21 @@ static TUNABLE(uint32_t, gYUV, "fb_yuv", 1);
  * makes backboardd send ONE swap and then nothing (no UI, the boot dies back to the loader, twice); a plain number (ml2) is ignored.
  */
 static TUNABLE(uint32_t, gLayers, "fb_layers", 0);
+/*
+ * Boot-arg fb_comp=1 (OFF by default): composite two-layer swaps (1:1 BGRA+BGRA, or 420f/420v YCbCr + BGRA)
+ * at display resolution into a ping-pong pair of cached kernel buffers (skipping opaque and transparent runs),
+ * then hand the result to the display's hardware pipes (hakios_dd_show()) so the DPU scales it to the panel.
+ * Any ineligible swap or DPU refusal falls back to the existing CPU road.
+ */
+static TUNABLE(uint32_t, gComp, "fb_comp", 0);
+/*
+ * Boot-arg fb_bw=N (OFF by default): publish QuartzCore's "MaxDisplayBandwidthLimitKey" dictionary
+ * (checked in IOMFBDisplay::detach_layer() without clearing the display's supports_detaching flag, unlike fb_layers=1).
+ *   1: MaxGP=1, MaxGPLite=1, MaxGPSum=1 (reject all detaches via bandwidth limit)
+ *   2: MaxGP=0x7fffffff, MaxGPLite=0x7fffffff, MaxGPSum=1 (allow 1-layer solo flips, reject 2-layer UI+detach)
+ *  >2: MaxGP=0x7fffffff, MaxGPLite=0x7fffffff, MaxGPSum=N (custom sum limit)
+ */
+static TUNABLE(uint32_t, gBWLimit, "fb_bw", 0);
 /*
  * (popsicle, 2026-11-25) A swap names the layers it gives (SWAP_LAYERS_SET) and, of those, the ones it takes away
  * (SWAP_LAYERS_CLEARED): IOMobileFramebufferSwapSetLayer sets a layer's bit in both without a surface, in the first alone with
@@ -583,7 +616,15 @@ public:
 	bool            fSameValid;             /* the panel's memory and fBackBuffer are fSame drawn as fSameKey says */
 	bool            fSameUsed;              /* (show()) this frame was drawn that way */
 	MiniIOSurface * fDirect;                /* fb_direct: the surface the display reads now (held, shownReading) */
+	bool            fDirectShowing;         /* DPU currently scans out fDirect or fCompBuf (needs hakios_dd_off on CPU fallback) */
 	uint32_t        fStatDirect;            /* fb_direct: frames shown that way, since the last statistics */
+	uint8_t *       fCompBuf[2];            /* fb_comp: ping-pong display-space buffers handed to hakios_dd_show() */
+	IOBufferMemoryDescriptor * fCompDesc[2];
+	uint32_t        fCompStride;
+	uint32_t *      fCompColMap;            /* fb_comp YUV: display-space luma/chroma column map (fWidth entries) */
+	unsigned        fCompNext;
+	uint32_t        fStatComp, fStatCompYUV;
+	uint64_t        fStatCompOpaque, fStatCompTrans, fStatCompBlend;
 	int32_t         fSameKey[11];
 	uint32_t        fSameRest;              /* frames still drawn whole after one that changed nearly every block */
 	uint32_t        fStatSameFrames, fStatSameWhole, fStatSameStripes, fStatSameSkipped, fStatSameLow, fStatSameHigh;
@@ -615,6 +656,8 @@ public:
 	bool stripeChanged(const struct RowJob * job, int32_t y0, int32_t y1);
 	bool sameRoom(size_t pixels, uint32_t blocks);
 	void drawYUVRows(const struct RowJob * job, int32_t y0, int32_t y1);
+	bool composeDirect(const uint8_t * swap, MiniIOSurface ** surfaces, uint32_t * layersOut);
+	void compRows(const struct RowJob * job, int32_t y0, int32_t y1);
 	void runJob(struct RowJob * job);
 	static void helperMain(void * self, wait_result_t result);
 	void copyBackBuffer(void);
@@ -803,6 +846,21 @@ IOMobileFramebuffer::publishModes(void)
 			numLayers->release();
 		}
 	}
+	if (gBWLimit != 0) {
+		OSDictionary * bw = OSDictionary::withCapacity(3);
+		uint32_t gp = gBWLimit == 1 ? 1u : 0x7fffffffu;
+		uint32_t sum = gBWLimit <= 2 ? 1u : gBWLimit;
+
+		if (bw != NULL) {
+			setNumber(bw, "MaxGPBandwidthLimitKey", gp);
+			setNumber(bw, "MaxGPLiteBandwidthLimitKey", gp);
+			setNumber(bw, "MaxGPSumBandwidthLimitKey", sum);
+			setProperty("MaxDisplayBandwidthLimitKey", bw);
+			bw->release();
+			IOLog("MiniIOMobileFramebuffer: fb_bw=%u: published MaxDisplayBandwidthLimitKey (GP=%u GPLite=%u GPSum=%u)\n",
+			    gBWLimit, gp, gp, sum);
+		}
+	}
 out:
 	OSSafeReleaseNULL(timings);
 	OSSafeReleaseNULL(colors);
@@ -926,6 +984,36 @@ IOMobileFramebuffer::start(IOService * provider)
 		fBackBuffer = NULL;
 		fBackBufferDescriptor = NULL;
 	}
+	if (gComp != 0 && gDirect != 0 && fWidth >= 2 && (fWidth & 1u) == 0 && fHeight > 0) {
+		uint32_t stride = (fWidth * 4u + 63u) & ~63u;
+		vm_size_t compBytes = (vm_size_t) fHeight * stride;
+
+		if (compBytes <= (8u << 20)) {
+			fCompDesc[0] = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut, compBytes, PAGE_SIZE);
+			fCompDesc[1] = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut, compBytes, PAGE_SIZE);
+			fCompColMap = IONewZero(uint32_t, fWidth);
+			if (fCompDesc[0] != NULL && fCompDesc[1] != NULL && fCompColMap != NULL) {
+				fCompBuf[0] = (uint8_t *) fCompDesc[0]->getBytesNoCopy();
+				fCompBuf[1] = (uint8_t *) fCompDesc[1]->getBytesNoCopy();
+				bzero(fCompBuf[0], compBytes);
+				bzero(fCompBuf[1], compBytes);
+				fCompStride = stride;
+				IOLog("MiniIOMobileFramebuffer: fb_comp: allocated 2x%u KB (%ux%u, stride %u) for display-space composition\n",
+				    (unsigned) (compBytes >> 10), fWidth, fHeight, fCompStride);
+			} else {
+				OSSafeReleaseNULL(fCompDesc[0]);
+				OSSafeReleaseNULL(fCompDesc[1]);
+				if (fCompColMap != NULL) {
+					IODeleteData(fCompColMap, uint32_t, fWidth);
+					fCompColMap = NULL;
+				}
+				IOLog("MiniIOMobileFramebuffer: fb_comp: buffer allocation failed, using CPU fallback\n");
+			}
+		} else {
+			IOLog("MiniIOMobileFramebuffer: fb_comp: display buffer %u KB exceeds 8 MB SMMU slot, disabled\n",
+			    (unsigned) (compBytes >> 10));
+		}
+	}
 	if (fBackBuffer != NULL && hakios_backlight_soft()) {
 		fLightCall = thread_call_allocate(&IOMobileFramebuffer::lightCall, this);
 		gLightFramebuffer = this;
@@ -979,18 +1067,38 @@ extern "C" void hakios_rear_mirror_drawn(void);
 extern "C" int hakios_rear_mirror_x(void);
 extern "C" kern_return_t kernel_thread_start_priority(thread_continue_t continuation, void * parameter, integer_t priority,
     thread_t * new_thread);
-#define MIRROR_PANEL_COLS       596u            /* the rear picture's width (the short axis) */
-#define MIRROR_PANEL_ROWS       976u
-#define MIRROR_STRIDE           2384u
+/*
+ * The rear picture's size (the short axis across its rows): popsicle 596 x 976 at 2384, pandora 572 x 904 at 2288 (2026-12-21),
+ * from board/rear.c (hakios_rear_geometry) before each frame; popsicle's until the panel is ready.
+ */
+extern "C" void hakios_rear_geometry(uint32_t * w, uint32_t * h, uint32_t * stride);
+static uint32_t gMirrorCols = 596u, gMirrorRows = 976u, gMirrorStride = 2384u;
+#define MIRROR_PANEL_COLS       gMirrorCols     /* the rear picture's width (the short axis) */
+#define MIRROR_PANEL_ROWS       gMirrorRows
+#define MIRROR_STRIDE           gMirrorStride
 #define MIRROR_ROW0             0u              /* (mirror2: the whole panel; owner: the left third was empty) */
-#define MIRROR_ROWS             976u
+#define MIRROR_ROWS             gMirrorRows
+#define MIRROR_COLS_MOST        1024u           /* (gMirrorLine's room) */
+
+static void
+mirrorGeometry(void)
+{
+	uint32_t w = 0, h = 0, stride = 0;
+
+	hakios_rear_geometry(&w, &h, &stride);
+	if (w >= 64 && w <= MIRROR_COLS_MOST && (w & 1) == 0 && h >= 64 && stride >= w * 4) {
+		gMirrorCols = w;
+		gMirrorRows = h;
+		gMirrorStride = stride;
+	}
+}
 #define MIRROR_GAP_US           15000u
 static IOLock *         gMirrorLock;
 static MiniIOSurface *  gMirrorNext;
 static uint64_t         gMirrorLast, gMirrorBusyAbs, gMirrorSaidAt;
 static uint32_t         gMirrorDone, gMirrorSkipped, gMirrorSig = 0xffffffffu;
 static bool             gMirrorStarted;
-static uint32_t         gMirrorLine[MIRROR_PANEL_COLS];
+static uint32_t         gMirrorLine[MIRROR_COLS_MOST];
 /* (mirror2) the last frame's layout, for rear touches taken back to the main screen (hakios_rear_mirror_touch) */
 static struct {
 	volatile uint32_t valid, W, H, scale, outRows, outCols, rowOff, colOff, srcRow0, srcCol0, turn;
@@ -1032,6 +1140,7 @@ mirrorDraw(MiniIOSurface * s)
 	    !s->holds(0, (uint64_t) (H - 1) * stride + (uint64_t) W * 4)) {
 		return;
 	}
+	mirrorGeometry();
 	/* (16.16) source pixels per rear pixel: the long axis (H) along the rear's rows, the short (W) along its columns */
 	{
 		uint32_t byRows = (uint32_t) (((uint64_t) H << 16) / MIRROR_ROWS), byCols = (uint32_t) (((uint64_t) W << 16) / MIRROR_PANEL_COLS);
@@ -1187,6 +1296,54 @@ hakios_rear_mirror_touch(uint32_t * x, uint32_t * y)
 	*x = (uint32_t) (mc * 65535 / (W - 1));
 	*y = (uint32_t) (mr * 65535 / (H - 1));
 	return true;
+}
+
+/*
+ * (the display's thread; hdr=2) A surface of half floats as one of BGRA, by the same matrix as the display's own block has for
+ * them now. One surface a layer, kept for the next frame; NULL when it cannot be.
+ */
+static MiniIOSurface *
+halfToBytes(MiniIOSurface * s, unsigned layer)
+{
+	static MiniIOSurface * made[SWAP_LAYERS];
+	static struct half_tables * tables;
+	static uint32_t converted;
+	MiniIOSurface * to = made[layer];
+	uint64_t began = mach_absolute_time(), nanos;
+	int32_t matrix[9];
+
+	if (s->pixels() == NULL || s->info.width == 0 || s->info.height == 0 || s->info.bytesPerElement != 8 ||
+	    !s->holds(0, (uint64_t) (s->info.height - 1) * s->info.bytesPerRow + (uint64_t) s->info.width * 8)) {
+		return NULL;
+	}
+	if (tables == NULL) {
+		tables = (struct half_tables *) IOMallocData(sizeof(*tables));
+		if (tables == NULL) {
+			return NULL;
+		}
+		half_tables_make(tables);
+	}
+	if (to != NULL && (to->info.width != s->info.width || to->info.height != s->info.height)) {
+		MiniIOSurfaceDrop(to);
+		to = made[layer] = NULL;
+	}
+	if (to == NULL) {
+		to = made[layer] = MiniIOSurfaceCreateSimple(s->info.width, s->info.height, FORMAT_BGRA);
+		if (to == NULL || to->pixels() == NULL) {
+			return NULL;
+		}
+	}
+	hakios_dd_half_matrix(matrix);
+	for (uint32_t y = 0; y < s->info.height; y++) {
+		half_row(tables, matrix, (const uint16_t *) (s->pixels() + (size_t) y * s->info.bytesPerRow),
+		    (uint32_t *) (to->pixels() + (size_t) y * to->info.bytesPerRow), s->info.width);
+	}
+	if (converted++ < 4 || converted % 500 == 0) {
+		absolutetime_to_nanoseconds(mach_absolute_time() - began, &nanos);
+		IOLog("MiniIOMobileFramebuffer: hdr: layer %u, surface %u (%ux%u half floats) made 8-bit by the CPU in %llu us (%u so far)\n",
+		    layer, s->sid, s->info.width, s->info.height, nanos / NSEC_PER_USEC, converted);
+	}
+	return to;
 }
 
 /* (the display's thread) a shown frame offered to the rear mirror */
@@ -1403,6 +1560,31 @@ sample_at(int64_t i, int64_t in, int64_t out)
  * scaling a whole frame takes one processor some 9 ms, so with boot-arg fb_threads=N it is shared
  * out between N of them, each with rows of its own and a row of blending of its own.
  */
+enum CompKind {
+	COMP_BOT_SUBRECT,               /* full-screen BGRA top over 1:1 BGRA bottom (full-screen or sub-rect) */
+	COMP_TOP_SUBRECT,               /* 1:1 BGRA top sub-rect over full-screen 1:1 BGRA bottom */
+	COMP_YUV,                       /* two-plane 420f/420v YCbCr (any scale) under optional full-screen BGRA top */
+};
+
+struct CompJob {
+	enum CompKind   kind;
+	uint8_t *       out;
+	uint32_t        outStride, width;
+	const uint8_t * bot;            /* BGRA bottom or YUV luma */
+	uint32_t        botStride;
+	const uint8_t * top;            /* BGRA top (NULL for standalone YUV) */
+	uint32_t        topStride;
+	int32_t         subX0, subX1, subY0, subY1;     /* destination rect of sub-rect / YUV layer, clipped to display */
+	int32_t         srcX, srcY;                     /* source origin in BGRA sub-rect (or YUV sy) */
+	int32_t         yuvSrcH, yuvDstY0, yuvDstH;     /* unclipped YUV vertical mapping */
+	const uint8_t * chroma;
+	uint32_t        chromaStride, chromaHeight;
+	const uint32_t * colMap;
+	struct comp_yuv_tables yuv;
+	bool            useNeon;
+	volatile uint64_t pxOpaque, pxTrans, pxBlend;
+};
+
 struct RowJob {
 	const uint8_t * pixels;
 	uint32_t        stride;
@@ -1419,6 +1601,8 @@ struct RowJob {
 	bool            compareAll;             /* ... with nothing to compare with: every block copied and changed */
 	const uint8_t * dirty;                  /* (drawing) which blocks of SAME_ROWS rows of the picture changed; NULL: all drawn */
 	volatile uint32_t stripesDrawn, stripesSkipped;
+	/* (fb_comp) */
+	struct CompJob * comp;                  /* non-NULL: display-space composition into fCompBuf[next] + dc cvac */
 };
 
 #define STEAL_STRIPE    32                      /* rows at a time: 150 KB of the panel, within a core's own cache */
@@ -1697,6 +1881,323 @@ IOMobileFramebuffer::drawYUVRows(const RowJob * job, int32_t y0, int32_t y1)
 }
 
 /*
+ * (fb_comp) Composite display rows [y0, y1) into fCompBuf and clean those cache lines to PoC so
+ * the display controller reads them cleanly after a single dsb sy once all helpers finish.
+ */
+void
+IOMobileFramebuffer::compRows(const RowJob * job, int32_t y0, int32_t y1)
+{
+	struct CompJob * c = job->comp;
+	struct comp_stats st = { 0, 0, 0 };
+
+	for (int32_t y = y0; y < y1; y++) {
+		uint32_t * outRow = (uint32_t *) (c->out + (size_t) y * c->outStride);
+
+		if (c->kind == COMP_BOT_SUBRECT) {
+			const uint32_t * topRow = (const uint32_t *) (c->top + (size_t) y * c->topStride);
+			const uint32_t * botRow = (y >= c->subY0 && y < c->subY1) ?
+			    (const uint32_t *) (c->bot + (size_t) (c->srcY + (y - c->subY0)) * c->botStride) + c->srcX : NULL;
+
+			comp_blend_row_bot_subrect(outRow, botRow, (uint32_t) c->subX0, (uint32_t) c->subX1, topRow, c->width, c->useNeon, &st);
+		} else if (c->kind == COMP_TOP_SUBRECT) {
+			const uint32_t * botRow = (const uint32_t *) (c->bot + (size_t) y * c->botStride);
+			const uint32_t * topRow = (y >= c->subY0 && y < c->subY1) ?
+			    (const uint32_t *) (c->top + (size_t) (c->srcY + (y - c->subY0)) * c->topStride) + c->srcX : NULL;
+
+			comp_blend_row_top_subrect(outRow, botRow, topRow, (uint32_t) c->subX0, (uint32_t) c->subX1, c->width, c->useNeon, &st);
+		} else {
+			const uint32_t * topRow = c->top != NULL ? (const uint32_t *) (c->top + (size_t) y * c->topStride) : NULL;
+
+			if (y >= c->subY0 && y < c->subY1) {
+				int32_t row = c->srcY + (int32_t) ((int64_t) (y - c->yuvDstY0) * c->yuvSrcH / c->yuvDstH);
+				int32_t crow = row / 2 < (int32_t) c->chromaHeight ? row / 2 : (int32_t) c->chromaHeight - 1;
+				const uint8_t * yl = c->bot + (size_t) row * c->botStride;
+				const uint8_t * cl = c->chroma + (size_t) crow * c->chromaStride;
+
+				comp_blend_yuv_row(outRow, &c->yuv, yl, cl, c->colMap, (uint32_t) c->subX0, (uint32_t) c->subX1, topRow, c->width, &st);
+			} else {
+				comp_blend_yuv_row(outRow, &c->yuv, NULL, NULL, NULL, 0, 0, topRow, c->width, &st);
+			}
+		}
+	}
+	/* Clean only the rows this drawer wrote while they are still hot in cache. */
+	uintptr_t from = (uintptr_t) (c->out + (size_t) y0 * c->outStride);
+	uintptr_t to = (uintptr_t) (c->out + (size_t) y1 * c->outStride);
+
+	for (uintptr_t line = from & ~(uintptr_t) 63; line < to; line += 64) {
+		__asm__ volatile ("dc cvac, %0" : : "r" (line) : "memory");
+	}
+	__atomic_fetch_add(&c->pxOpaque, st.px_opaque, __ATOMIC_RELAXED);
+	__atomic_fetch_add(&c->pxTrans, st.px_transparent, __ATOMIC_RELAXED);
+	__atomic_fetch_add(&c->pxBlend, st.px_blended, __ATOMIC_RELAXED);
+}
+
+/*
+ * (fb_comp) Composite an eligible two-layer (or standalone YUV) swap in display space into
+ * fCompBuf[fCompNext] and hand it to hakios_dd_show() so the DPU scales it in hardware.
+ * Returns true if the DPU latched the frame; false leaves everything untouched for the CPU road.
+ */
+bool
+IOMobileFramebuffer::composeDirect(const uint8_t * swap, MiniIOSurface ** surfaces, uint32_t * layersOut)
+{
+	unsigned bgraIdx[SWAP_LAYERS], nBgra = 0;
+	unsigned yuvIdx = SWAP_LAYERS, nYuv = 0;
+	uint32_t activeMask = 0;
+
+	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+		uint32_t sid = swapWord(swap, SWAP_SURFACE(layer));
+		MiniIOSurface * s = surfaces[layer];
+
+		if (sid == 0) {
+			continue;
+		}
+		if (s == NULL || s->pixels() == NULL) {
+			return false;
+		}
+		activeMask |= 1u << layer;
+		if (s->info.planeCount == 2 &&
+		    (s->info.pixelFormat == FOURCC('4', '2', '0', 'f') || s->info.pixelFormat == FOURCC('4', '2', '0', 'v'))) {
+			yuvIdx = layer;
+			nYuv++;
+		} else if (s->info.planeCount <= 1 && s->info.bytesPerElement == 4 && s->info.pixelFormat == FORMAT_BGRA) {
+			bgraIdx[nBgra++] = layer;
+		} else {
+			return false;           /* HDR half-float or unfamiliar format: let existing CPU road handle it */
+		}
+	}
+	if (nYuv > 1 || nYuv + nBgra == 0 || nYuv + nBgra > 2) {
+		return false;
+	}
+
+	struct CompJob comp;
+	RowJob job;
+	MiniIOSurface * heldA = NULL, * heldB = NULL;
+
+	bzero(&comp, sizeof(comp));
+	bzero(&job, sizeof(job));
+	comp.out = fCompBuf[fCompNext];
+	comp.outStride = fCompStride;
+	comp.width = fWidth;
+	comp.useNeon = gNeon != 0;
+
+	if (nYuv == 1) {
+		if (gYUV == 0) {
+			return false;
+		}
+		MiniIOSurface * ys = surfaces[yuvIdx];
+		const struct minisurf_plane * luma = &ys->planes[0], * chroma = &ys->planes[1];
+		int32_t src[4], dst[4];
+
+		if (luma->width == 0 || luma->height == 0 || chroma->width == 0 || chroma->height == 0 ||
+		    luma->width > 0x8000 || chroma->width > 0x4000) {
+			return false;
+		}
+		memcpy(src, swap + SWAP_SOURCE(yuvIdx), sizeof(src));
+		memcpy(dst, swap + SWAP_DEST(yuvIdx), sizeof(dst));
+		if (src[2] <= 0 || src[3] <= 0) {
+			src[0] = src[1] = 0;
+			src[2] = (int32_t) luma->width;
+			src[3] = (int32_t) luma->height;
+		}
+		if (dst[2] <= 0 || dst[3] <= 0) {
+			dst[0] = dst[1] = 0;
+			dst[2] = (int32_t) fWidth;
+			dst[3] = (int32_t) fHeight;
+		}
+		if (src[0] < 0 || src[1] < 0 || (uint32_t) (src[0] + src[2]) > luma->width ||
+		    (uint32_t) (src[1] + src[3]) > luma->height) {
+			return false;
+		}
+		{
+			uint64_t chromaRow = MIN((uint32_t) (src[1] + src[3] - 1) / 2, chroma->height - 1);
+			uint64_t chromaBytes = (uint64_t) MIN((uint32_t) (src[0] + src[2] - 1) / 2, chroma->width - 1) * 2 + 2;
+
+			if (!ys->holds(luma->offset + (uint64_t) (src[1] + src[3] - 1) * luma->bytesPerRow, (uint64_t) (src[0] + src[2])) ||
+			    !ys->holds(chroma->offset + chromaRow * chroma->bytesPerRow, chromaBytes)) {
+				return false;
+			}
+		}
+		int32_t cx0 = dst[0] < 0 ? 0 : dst[0];
+		int32_t cx1 = dst[0] + dst[2] > (int32_t) fWidth ? (int32_t) fWidth : dst[0] + dst[2];
+		int32_t cy0 = dst[1] < 0 ? 0 : dst[1];
+		int32_t cy1 = dst[1] + dst[3] > (int32_t) fHeight ? (int32_t) fHeight : dst[1] + dst[3];
+
+		if (nBgra == 1) {
+			/*
+			 * Whichever way round the two are numbered the picture is laid under, as the road below lays it (fb_yuv). Camera
+			 * (iOS 27, 2026-12-23) has the interface in layer 1 and the picture in 2; refused here for that, every frame was
+			 * converted, scaled and blended by the processors: 20 to 25 s of them in 30.
+			 */
+			MiniIOSurface * ts = surfaces[bgraIdx[0]];
+			int32_t tsrc[4], tdst[4];
+
+			memcpy(tsrc, swap + SWAP_SOURCE(bgraIdx[0]), sizeof(tsrc));
+			memcpy(tdst, swap + SWAP_DEST(bgraIdx[0]), sizeof(tdst));
+			if (tsrc[2] <= 0 || tsrc[3] <= 0) {
+				tsrc[0] = tsrc[1] = 0;
+				tsrc[2] = (int32_t) ts->info.width;
+				tsrc[3] = (int32_t) ts->info.height;
+			}
+			if (tdst[2] <= 0 || tdst[3] <= 0) {
+				tdst[0] = tdst[1] = 0;
+				tdst[2] = (int32_t) fWidth;
+				tdst[3] = (int32_t) fHeight;
+			}
+			if (tsrc[0] < 0 || tsrc[1] < 0 || tsrc[2] != (int32_t) fWidth || tsrc[3] != (int32_t) fHeight ||
+			    (uint32_t) (tsrc[0] + tsrc[2]) > ts->info.width || (uint32_t) (tsrc[1] + tsrc[3]) > ts->info.height ||
+			    tdst[0] != 0 || tdst[1] != 0 || tdst[2] != (int32_t) fWidth || tdst[3] != (int32_t) fHeight ||
+			    !ts->holds((uint64_t) (tsrc[1] + tsrc[3] - 1) * ts->info.bytesPerRow, (uint64_t) (tsrc[0] + tsrc[2]) * 4)) {
+				return false;
+			}
+			comp.top = ts->pixels() + (size_t) tsrc[1] * ts->info.bytesPerRow + (size_t) tsrc[0] * 4;
+			comp.topStride = ts->info.bytesPerRow;
+			heldB = ts;
+		}
+		for (int32_t x = cx0; x < cx1; x++) {
+			int32_t col = src[0] + (int32_t) ((int64_t) (x - dst[0]) * src[2] / dst[2]);
+			int32_t c2 = (col / 2 < (int32_t) chroma->width ? col / 2 : (int32_t) chroma->width - 1) * 2;
+
+			fCompColMap[x] = (uint32_t) col | ((uint32_t) c2 << 16);
+		}
+		comp_yuv_init(&comp.yuv, ys->info.pixelFormat == FOURCC('4', '2', '0', 'v'));
+		comp.kind = COMP_YUV;
+		comp.bot = ys->pixels() + luma->offset;
+		comp.botStride = luma->bytesPerRow;
+		comp.chroma = ys->pixels() + chroma->offset;
+		comp.chromaStride = chroma->bytesPerRow;
+		comp.chromaHeight = chroma->height;
+		comp.colMap = fCompColMap;
+		comp.subX0 = cx0;
+		comp.subX1 = cx1;
+		comp.subY0 = cy0;
+		comp.subY1 = cy1;
+		comp.srcY = src[1];
+		comp.yuvSrcH = src[3];
+		comp.yuvDstY0 = dst[1];
+		comp.yuvDstH = dst[3];
+		heldA = ys;
+	} else {
+		if (nBgra != 2 || gOverLayers == 0) {
+			return false;
+		}
+		MiniIOSurface * bs = surfaces[bgraIdx[0]], * ts = surfaces[bgraIdx[1]];
+		int32_t bsrc[4], bdst[4], tsrc[4], tdst[4];
+
+		memcpy(bsrc, swap + SWAP_SOURCE(bgraIdx[0]), sizeof(bsrc));
+		memcpy(bdst, swap + SWAP_DEST(bgraIdx[0]), sizeof(bdst));
+		memcpy(tsrc, swap + SWAP_SOURCE(bgraIdx[1]), sizeof(tsrc));
+		memcpy(tdst, swap + SWAP_DEST(bgraIdx[1]), sizeof(tdst));
+		if (bsrc[2] <= 0 || bsrc[3] <= 0) {
+			bsrc[0] = bsrc[1] = 0;
+			bsrc[2] = (int32_t) bs->info.width;
+			bsrc[3] = (int32_t) bs->info.height;
+		}
+		if (bdst[2] <= 0 || bdst[3] <= 0) {
+			bdst[0] = bdst[1] = 0;
+			bdst[2] = (int32_t) fWidth;
+			bdst[3] = (int32_t) fHeight;
+		}
+		if (tsrc[2] <= 0 || tsrc[3] <= 0) {
+			tsrc[0] = tsrc[1] = 0;
+			tsrc[2] = (int32_t) ts->info.width;
+			tsrc[3] = (int32_t) ts->info.height;
+		}
+		if (tdst[2] <= 0 || tdst[3] <= 0) {
+			tdst[0] = tdst[1] = 0;
+			tdst[2] = (int32_t) fWidth;
+			tdst[3] = (int32_t) fHeight;
+		}
+		/* Both layers must be 1:1 unscaled within display and surface bounds. */
+		if (bsrc[0] < 0 || bsrc[1] < 0 || bsrc[2] <= 0 || bsrc[3] <= 0 || bsrc[2] != bdst[2] || bsrc[3] != bdst[3] ||
+		    (uint32_t) (bsrc[0] + bsrc[2]) > bs->info.width || (uint32_t) (bsrc[1] + bsrc[3]) > bs->info.height ||
+		    bdst[0] < 0 || bdst[1] < 0 || bdst[0] + bdst[2] > (int32_t) fWidth || bdst[1] + bdst[3] > (int32_t) fHeight ||
+		    !bs->holds((uint64_t) (bsrc[1] + bsrc[3] - 1) * bs->info.bytesPerRow, (uint64_t) (bsrc[0] + bsrc[2]) * 4)) {
+			return false;
+		}
+		if (tsrc[0] < 0 || tsrc[1] < 0 || tsrc[2] <= 0 || tsrc[3] <= 0 || tsrc[2] != tdst[2] || tsrc[3] != tdst[3] ||
+		    (uint32_t) (tsrc[0] + tsrc[2]) > ts->info.width || (uint32_t) (tsrc[1] + tsrc[3]) > ts->info.height ||
+		    tdst[0] < 0 || tdst[1] < 0 || tdst[0] + tdst[2] > (int32_t) fWidth || tdst[1] + tdst[3] > (int32_t) fHeight ||
+		    !ts->holds((uint64_t) (tsrc[1] + tsrc[3] - 1) * ts->info.bytesPerRow, (uint64_t) (tsrc[0] + tsrc[2]) * 4)) {
+			return false;
+		}
+		if (tdst[0] == 0 && tdst[1] == 0 && tdst[2] == (int32_t) fWidth && tdst[3] == (int32_t) fHeight) {
+			comp.kind = COMP_BOT_SUBRECT;
+			comp.bot = bs->pixels();
+			comp.botStride = bs->info.bytesPerRow;
+			comp.top = ts->pixels() + (size_t) tsrc[1] * ts->info.bytesPerRow + (size_t) tsrc[0] * 4;
+			comp.topStride = ts->info.bytesPerRow;
+			comp.subX0 = bdst[0];
+			comp.subX1 = bdst[0] + bdst[2];
+			comp.subY0 = bdst[1];
+			comp.subY1 = bdst[1] + bdst[3];
+			comp.srcX = bsrc[0];
+			comp.srcY = bsrc[1];
+		} else if (bdst[0] == 0 && bdst[1] == 0 && bdst[2] == (int32_t) fWidth && bdst[3] == (int32_t) fHeight) {
+			comp.kind = COMP_TOP_SUBRECT;
+			comp.bot = bs->pixels() + (size_t) bsrc[1] * bs->info.bytesPerRow + (size_t) bsrc[0] * 4;
+			comp.botStride = bs->info.bytesPerRow;
+			comp.top = ts->pixels();
+			comp.topStride = ts->info.bytesPerRow;
+			comp.subX0 = tdst[0];
+			comp.subX1 = tdst[0] + tdst[2];
+			comp.subY0 = tdst[1];
+			comp.subY1 = tdst[1] + tdst[3];
+			comp.srcX = tsrc[0];
+			comp.srcY = tsrc[1];
+		} else {
+			return false;
+		}
+		heldA = bs;
+		heldB = ts;
+	}
+
+	job.comp = &comp;
+	job.cy0 = 0;
+	job.cy1 = (int32_t) fHeight;
+	job.target = 0;
+	if (heldA != NULL) {
+		OSIncrementAtomic((volatile SInt32 *) &heldA->shownReading);
+	}
+	if (heldB != NULL && heldB != heldA) {
+		OSIncrementAtomic((volatile SInt32 *) &heldB->shownReading);
+	}
+	runJob(&job);
+	if (heldB != NULL && heldB != heldA) {
+		OSDecrementAtomic((volatile SInt32 *) &heldB->shownReading);
+	}
+	if (heldA != NULL) {
+		OSDecrementAtomic((volatile SInt32 *) &heldA->shownReading);
+	}
+	__asm__ volatile ("dsb sy" ::: "memory");
+
+	if (!hakios_dd_show(comp.out, fWidth, fHeight, fCompStride)) {
+		static bool compRefusedSaid;
+
+		if (!compRefusedSaid) {
+			compRefusedSaid = true;
+			IOLog("MiniIOMobileFramebuffer: fb_comp: hakios_dd_show refused %ux%u (stride %u); falling back to CPU road\n",
+			    fWidth, fHeight, fCompStride);
+		}
+		return false;
+	}
+	fCompNext ^= 1u;
+	fDirectShowing = true;
+	if (fDirect != NULL) {
+		MiniIOSurfaceDrop(fDirect);
+		fDirect = NULL;
+	}
+	fStatComp++;
+	if (comp.kind == COMP_YUV) {
+		fStatCompYUV++;
+	}
+	fStatCompOpaque += comp.pxOpaque;
+	fStatCompTrans += comp.pxTrans;
+	fStatCompBlend += comp.pxBlend;
+	*layersOut = activeMask;
+	return true;
+}
+
+/*
  * Share `share` of fThreads of a layer's rows. Written for a readout of the panel (job->target), the
  * shares are stripes taken in turn, so that all the drawers go down the frame together, top first,
  * ahead of the readout that comes down after them: the top of the frame is done almost at once and
@@ -1728,6 +2229,10 @@ IOMobileFramebuffer::drawShare(const RowJob * job, unsigned share, uint32_t * bl
 
 			if (y0 >= job->cy1) {
 				return;
+			}
+			if (job->comp != NULL) {
+				compRows(job, y0, y1);
+				continue;
 			}
 			if (job->dirty != NULL) {
 				/* (fb_same) none of its rows of the picture changed: the panel has this stripe already */
@@ -1769,6 +2274,10 @@ IOMobileFramebuffer::runJob(RowJob * job)
 			for (uint32_t block = 0; (int64_t) block * SAME_ROWS < job->sh; block++) {
 				compareBlock(job, block);
 			}
+			return;
+		}
+		if (job->comp != NULL) {
+			compRows(job, job->cy0, job->cy1);
 			return;
 		}
 		if (job->chroma != NULL) {
@@ -2618,11 +3127,14 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 
 		memcpy(src, swap + SWAP_SOURCE(0), sizeof(src));
 		memcpy(dst, swap + SWAP_DEST(0), sizeof(dst));
-		if (fOnlyLayer && fGraphics && s != NULL && gRecSeconds == 0 && s->info.bytesPerElement == 4 && s->info.planeCount <= 1 &&
-		    s->info.pixelFormat == 0x42475241 /* 'BGRA' */ && src[0] == 0 && src[1] == 0 && (uint32_t) src[2] == s->info.width &&
+		/* (hdr=2) a frame of half floats, eight bytes a pixel */
+		const bool halves = gHDR >= 2 && s != NULL && s->info.pixelFormat == FORMAT_HALF && s->info.bytesPerElement == 8;
+
+		if (fOnlyLayer && fGraphics && s != NULL && gRecSeconds == 0 && (s->info.bytesPerElement == 4 || halves) &&
+		    s->info.planeCount <= 1 && (s->info.pixelFormat == FORMAT_BGRA || halves) && src[0] == 0 && src[1] == 0 && (uint32_t) src[2] == s->info.width &&
 		    (uint32_t) src[3] == s->info.height && dst[0] == 0 && dst[1] == 0 && (uint32_t) dst[2] == fWidth &&
 		    (uint32_t) dst[3] == fHeight && s->pixels() != NULL && s->info.height != 0 &&
-		    s->holds(0, (uint64_t) (s->info.height - 1) * s->info.bytesPerRow + (uint64_t) s->info.width * 4)) {
+		    s->holds(0, (uint64_t) (s->info.height - 1) * s->info.bytesPerRow + (uint64_t) s->info.width * s->info.bytesPerElement)) {
 			MiniIOSurface * held = MiniIOSurfaceCopy(s->sid);
 
 			/*
@@ -2641,7 +3153,8 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 					}
 					__asm__ volatile ("dsb sy" ::: "memory");
 				}
-				direct = hakios_dd_show(held->pixels(), held->info.width, held->info.height, held->info.bytesPerRow);
+				direct = halves ? hakios_dd_show_half(held->pixels(), held->info.width, held->info.height, held->info.bytesPerRow) :
+				    hakios_dd_show(held->pixels(), held->info.width, held->info.height, held->info.bytesPerRow);
 				if (direct) {
 					mirrorOffer(held);      /* (12-09) the rear mirror */
 				}
@@ -2651,11 +3164,15 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 					MiniIOSurfaceDrop(fDirect);
 				}
 				fDirect = held;
+				fDirectShowing = true;
 				fStatDirect++;
 				layers = 1;
 			} else if (held != NULL) {
 				MiniIOSurfaceDrop(held);
 			}
+		}
+		if (!direct && gComp != 0 && fGraphics && gRecSeconds == 0 && !fDiff && fCompBuf[0] != NULL && fCompBuf[1] != NULL) {
+			direct = composeDirect(swap, surfaces, &layers);
 		}
 		if (!direct && fGraphics) {
 			/*
@@ -2704,7 +3221,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 				undirectSaid++;
 			}
 		}
-		if (!direct && fDirect != NULL) {
+		if (!direct && fDirectShowing) {
 			/*
 			 * (dd3) The pipes go back to the panel's memory only once this frame is drawn there (after copyBackBuffer below):
 			 * switched first, the panel showed for a refresh what that memory held from before the direct frames -- a flicker
@@ -2771,6 +3288,9 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		memcpy(src, swap + SWAP_SOURCE(layer), sizeof(src));
 		memcpy(dst, swap + SWAP_DEST(layer), sizeof(dst));
 		s = surfaces[layer];
+		if (gHDR >= 2 && s != NULL && s->info.pixelFormat == FORMAT_HALF) {
+			s = halfToBytes(s, layer);      /* (hdr=2) an 8-bit one in its place from here on */
+		}
 		if (report) {
 			printf("MiniIOMobileFramebuffer: swap %u layer %u: surface %u%s (%ux%u '%c%c%c%c') "
 			    "from %d,%d %dx%d to %d,%d %dx%d, layers set 0x%x\n", swapWord(swap, SWAP_ID), layer, sid,
@@ -2881,8 +3401,11 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		/* (dd3) the frame is in the panel's memory now: the pipes back on it, then the last direct frame let go */
 		__asm__ volatile ("dsb sy" ::: "memory");
 		hakios_dd_off();
-		MiniIOSurfaceDrop(fDirect);
-		fDirect = NULL;
+		if (fDirect != NULL) {
+			MiniIOSurfaceDrop(fDirect);
+			fDirect = NULL;
+		}
+		fDirectShowing = false;
 	}
 	if (fScanTarget != 0) {
 		uint64_t up = usToAbs(500), down = usToAbs(100), floor = usToAbs(1000), ceiling = usToAbs(8000);
@@ -2993,6 +3516,18 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		if (fStatLaid != 0) {
 			IOLog("MiniIOMobileFramebuffer: fb_over: a layer laid over another in %u of these frames\n", fStatLaid);
 			fStatLaid = 0;
+		}
+		if (fStatComp != 0) {
+			uint64_t total = fStatCompOpaque + fStatCompTrans + fStatCompBlend;
+
+			IOLog("MiniIOMobileFramebuffer: fb_comp: %u frames (%u YUV) composited in display space for DPU; "
+			    "pixels: %llu%% opaque, %llu%% transparent, %llu%% blended\n",
+			    fStatComp, fStatCompYUV,
+			    total ? fStatCompOpaque * 100 / total : 0ULL,
+			    total ? fStatCompTrans * 100 / total : 0ULL,
+			    total ? fStatCompBlend * 100 / total : 0ULL);
+			fStatComp = fStatCompYUV = 0;
+			fStatCompOpaque = fStatCompTrans = fStatCompBlend = 0;
 		}
 		fStatSwapsLate = fStatStale = fStatStaleShown = 0;
 		/*
@@ -3455,6 +3990,18 @@ IOMobileFramebufferUserClient::method(uint32_t selector, IOExternalMethodArgumen
 		}
 		return kIOReturnSuccess;
 
+	case kFBMethodSetParameter:                     /* in: which; its 64-bit numbers. 6: the EDR factor (hdr=3) */
+		if (gHDR < 3 || args->scalarInputCount < 1 || in[0] != kFBParameterEDRFactor || args->structureInput == NULL ||
+		    args->structureInputSize < sizeof(uint64_t)) {
+			break;
+		} else {
+			uint64_t factor;
+
+			memcpy(&factor, args->structureInput, sizeof(factor));
+			hakios_dd_edr(factor);
+		}
+		return kIOReturnSuccess;
+
 	case kFBMethodGetCurrentAbsoluteTime:
 		if (args->scalarOutputCount < 1) {
 			return kIOReturnBadArgument;
@@ -3487,6 +4034,17 @@ IOMobileFramebufferUserClient::method(uint32_t selector, IOExternalMethodArgumen
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
 
 /*
+ * promotion=1: this panel is a ProMotion one, said the way an iPhone says it: "supports-apt" on /arm-io/disp0, from which MobileGestalt
+ * has its SupportsPerseus and CoreAnimation all it does about the rate of a frame. (pandora, 2026-12-22, heat) iOS takes this phone
+ * for the iPhone whose system it runs, one with a fixed 60 Hz panel; its panel's 120 are then the one step there is, and every
+ * animation that asks for no rate of its own gets all 120 of them, the ambient ones of an app nobody touches too. With it the step is
+ * 1/240 s (from displayMinRefreshInterval below), the shortest frame two of them and what asks for nothing four: 60 a second, while
+ * a scroll, a display link or an animation that asks for more has its 120. Apps from the App Store get above 60 only with
+ * CADisableMinimumFrameDurationOnPhone in their Info.plist, as on an iPhone. Off when not given.
+ */
+static TUNABLE(uint32_t, gPromotion, "promotion", 0);
+
+/*
  * IOMobileFramebuffer.framework counts the displays it should wait for by looking for
  * children of /arm-io in the device tree whose device_type is "display-subsystem".
  */
@@ -3514,6 +4072,14 @@ publishDisplayNode(void)
 		data = OSData::withBytes("disp0", sizeof("disp0"));
 		props->setObject("name", data);
 		OSSafeReleaseNULL(data);
+		if (gPromotion == 1) {
+			const uint32_t yes = 1;
+
+			data = OSData::withBytes(&yes, sizeof(yes));
+			props->setObject("supports-apt", data);
+			OSSafeReleaseNULL(data);
+			IOLog("MiniIOMobileFramebuffer: promotion=1: disp0 says supports-apt: what asks for no rate is drawn at 60 a second\n");
+		}
 		if (node->init(props)) {
 			node->setName("disp0");
 			node->attachToParent(armio, gIODTPlane);

@@ -7,6 +7,8 @@
  * its new size; a packet too long for our intent is dropped whole -- its last piece is not handed on as a datagram
  * of its own -- and the intent given back; a late answer to an INIT_DRIVER sent before is not taken for the answer
  * to the one sent last; and a request for the modem's files with an empty list of pieces reads nothing past it.
+ * (2026-12-22) And the modem's restart after a crash (mpss_restart.h), TrustZone's half and the IPA's stood in for: off
+ * unless asked for, its order, what is told as over, what is forgotten, and where it gives up.
  *
  *   mpss_driver_test SCENARIO      one scenario a process: the driver keeps its state in statics
  */
@@ -94,6 +96,59 @@ bool hakios_ipa_data_setup(void) { return false; }
 void hakios_ipa_data_stop(bool leaving __unused) { }
 bool hakios_board_has(uint32_t feature __unused) { return true; }
 void loader_return(void) { }
+void hakios_adsp_voice(bool on);
+void hakios_adsp_voice_mute(bool on __unused) { }
+void hakios_adsp_voice_sim(unsigned sim __unused) { }
+void hakios_adsp_voice_speaker(bool on __unused) { }
+bool hakios_ipa_data_ready(void) { return false; }
+bool hakios_ipa_transmit(uint8_t mux __unused, const void *packet __unused, size_t length __unused) { return false; }
+void hakios_ipa55_watch(const char *when __unused) { }
+void hakios_ipa55_crash_rings(void) { }
+
+/* ---- what the modem's restart calls elsewhere: written down in the order it comes, and answered as a scenario wants --- */
+
+static char order[256];                         /* "ipa off on open cell 8 9 10 11 ..." */
+static bool ipa_refuses, off_refuses, on_refuses, on_waits, modem_is_off, audio_on = true;
+static uint32_t barks;
+static void modem_state(uint32_t value);        /* its SMP2P word */
+
+static void
+came(const char *what)
+{
+	strlcat(order, what, sizeof(order));
+	strlcat(order, " ", sizeof(order));
+}
+
+void hakios_adsp_voice(bool on) { audio_on = on; }
+uint32_t hakios_modem_barks(void) { return barks; }
+bool hakios_modem_is_off(void) { return modem_is_off; }
+bool hakios_ipa_modem_crashed(void) { came("ipa"); return !ipa_refuses; }
+void hakios_ipa_modem_started(void) { came("open"); }
+void hakios_cell_modem_restarted(void) { came("cell"); }
+
+bool
+hakios_modem_power_off(void)
+{
+	came("off");
+	modem_is_off = !off_refuses;
+	if (modem_is_off) {
+		modem_state(0);
+	}
+	return modem_is_off;
+}
+
+bool
+hakios_modem_power_on(void (*listen)(void), const volatile bool *give_up)
+{
+	came("on");
+	listen();
+	while (on_waits && !*give_up) {
+		usleep(1000);
+	}
+	modem_is_off = on_refuses || on_waits;
+	modem_state(modem_is_off ? 0 : 2 /* READY */);
+	return !modem_is_off;
+}
 
 static char *
 host_strnstr(const char *s, const char *find, size_t slen)
@@ -112,11 +167,32 @@ host_strnstr(const char *s, const char *find, size_t slen)
 #pragma GCC diagnostic ignored "-Wmissing-field-initializers"
 #pragma GCC diagnostic ignored "-Wsign-compare"
 #pragma GCC diagnostic ignored "-Wformat-truncation"
+#pragma GCC diagnostic ignored "-Wincompatible-pointer-types"    /* (a string or bytes, whichever is there: clang only warns) */
 #define __offsetof offsetof
 #define strnstr host_strnstr
 #define trunc_page(x)                   ((x) & ~(vm_offset_t)PAGE_MASK)
 #define SYSCTL_STRING(parent, nbr, name, access, ptr, len, descr) extern int fake_unused_string_##name
 #define VM_WIMG_IO 2
+
+/* (what the settings' sysctls are made of: a number read or written, a string read, root asking) */
+#define oid_name name
+static int
+sysctl_handle_int(struct sysctl_oid *oidp __unused, void *value, int arg2 __unused, struct sysctl_req *req)
+{
+	int error = SYSCTL_OUT(req, value, sizeof(int));
+
+	if (error == 0 && req->newptr != NULL) {
+		memcpy(value, req->newptr, sizeof(int));
+	}
+	return error;
+}
+static int
+sysctl_handle_string(struct sysctl_oid *oidp __unused, void *text, int size __unused, struct sysctl_req *req)
+{
+	return SYSCTL_OUT(req, text, strlen(text) + 1);
+}
+#define kauth_cred_issuser(cred) 1
+
 #define KERNEL 1
 #define HAKIOS_MMIO_TEST 1
 #include "board/nas.c"
@@ -554,10 +630,339 @@ rmtfs_no_pieces(void)
 	free(datagram);
 }
 
+/* ---- the modem started again after a crash (mpss_restart.h) ------------------------------------------------ */
+
+#define FATAL_WORDS     "IPA Assert"
+
+static uint32_t words_at, our_words_at;         /* its SMP2P item and ours */
+static unsigned dies_again;                     /* the modem dies this many times more while step 11 runs */
+
+static void
+smp2p_made(uint32_t at, const char *entry, uint32_t value)
+{
+	struct smp2p words = { .magic = SMP2P_MAGIC, .version = SMP2P_RESTART_ACKS << 8 | SMP2P_VERSION, .total = 16, .valid = 1 };
+
+	strncpy(words.entry[0].name, entry, sizeof(words.entry[0].name));
+	words.entry[0].value = value;
+	memcpy(smem_bytes + at, &words, sizeof(words));
+}
+
+static void
+modem_state(uint32_t value)
+{
+	smem_set_u32(words_at + (uint32_t)offsetof(struct smp2p, entry[0].value), value);
+}
+
+static bool
+step_said(void)
+{
+	static const char *const names[] = { "8", "9", "10", "11" };
+
+	came(names[step - 8]);
+	if (step == 9) {
+		/* (the link's thread, as the real step starts it) */
+		thread_t thread;
+
+		CHECK(!link_runs, "one link's thread at a time");
+		CHECK(!glink.stopping, "senders are let through again");
+		modem_state(DSP_READY);
+		link_taken_up();
+		link_wanted = link_runs = true;
+		return kernel_thread_start(link_thread, NULL, &thread) == KERN_SUCCESS;
+	}
+	if (step == 11 && dies_again != 0) {
+		dies_again--;
+		modem_state(DSP_READY | DSP_FATAL);
+		WAIT_FOR(modem_dead, 5000);
+	}
+	return true;
+}
+
+static bool (*const steps_said[STEPS])(void) = {
+	NULL, NULL, NULL, NULL, NULL, NULL, NULL, step_said, step_said, step_said, step_said,
+};
+
+/* A modem that is up, with a call on each SIM, a text under way, mobile data on SIM 2, and services known. */
+static void
+modem_up(const char *arguments)
+{
+	uint32_t reason;
+	thread_t thread;
+
+	phone();
+	boot_args = arguments;
+	shared_memory();
+	words_at = smem_item_made(ITEM_SMP2P_THEIRS, sizeof(struct smp2p));
+	our_words_at = smem_item_made(ITEM_SMP2P_OURS, sizeof(struct smp2p));
+	reason = smem_item_made(ITEM_CRASH_REASON, 128);
+	strcpy((char *)smem_bytes + reason, FATAL_WORDS);
+	smp2p_made(words_at, "slave-kernel", DSP_READY);
+	smp2p_made(our_words_at, OUR_ENTRY_STOP, 0);
+	glink_queues();
+	modem_restart_steps = steps_said;
+	modem_restart_arguments();
+	dsp_started = true;
+	step = 9;
+	CHECK(rmtfs_start(), "our services");
+	link_taken_up();
+	link_wanted = link_runs = true;
+	CHECK(kernel_thread_start(link_thread, NULL, &thread) == KERN_SUCCESS, "the link's thread");
+	dms_port = qrtr_open(dms_receive, dms_server, NULL);
+	qrtr_lookup(dms_port, QMI_DMS, 0, 0);
+	CHECK(hakios_nas_client_open(&nas, &qrtr_ops, nas_changed, NULL) == 0, "NAS");
+	nas_opened = true;
+	wds_open();
+	wms_open();
+	line_open();
+	call_probe_open();
+	gnss_open();
+	qrtr_servers[0].service = QMI_DMS;
+	qrtr_servers[0].instance = 1;
+	qrtr_servers[0].node = 0;
+	qrtr_servers[0].port = 0x21;
+	qrtr_servers[0].there = true;
+	dms_port_number = 0x21;
+	voice_calls[0][1] = (struct voice_call){ 3, 2, 1, 4 };
+	voice_calls[1][2] = (struct voice_call){ 3, 2, 2, 4 };
+	voice_audio_on[1] = calling_on[1] = true;
+	sms_out[3].used = true;
+	wds_handle = 0x1234;
+	wds_up = true;
+	cellular_data = 1;
+	cellular_up = cellular_registered = cellular2_registered = 1;  /* (as step 11 leaves them) */
+	cellular_bars = cellular2_bars = 4;
+	voice_ims_registered = voice_ims2_registered = true;
+	data_line_now = 1;
+	loc_started = true;
+	dms2_step = 2;
+	nas_start();
+	modem_restart_attached();
+	usleep(50000);
+}
+
+static void
+modem_dies(void)
+{
+	modem_state(DSP_READY | DSP_FATAL);
+	WAIT_FOR(modem_dead, 5000);
+	CHECK(modem_dead, "the crash is seen");
+}
+
+/* how many ports of ours are open: none may be lost over a restart */
+static unsigned
+ports_open(void)
+{
+	unsigned n = 0;
+
+	for (unsigned p = 0; p < sizeof(qrtr_ports) / sizeof(qrtr_ports[0]); p++) {
+		n += qrtr_ports[p].number != 0;
+	}
+	return n;
+}
+
+/* Without the boot-arg: as before. Said once, no service, nothing touched. */
+static void
+crash_stays(void)
+{
+	modem_up("dual_sim=1 ims=1 modem_again=1");
+	modem_dies();
+	WAIT_FOR(cellular_no_service, 5000);
+	usleep(200000);
+	CHECK(order[0] == 0 && !restart_runs && modem_restarts == 0, "no restart: \"%s\"", order);
+	CHECK(!hakios_modem_crash_handled(), "a watchdog's bark is not left to a restart that does not come");
+	CHECK(cellular_no_service == 1 && cellular_registered == 0 && cellular_data == 0, "iOS sees no service");
+	CHECK(logged("\"" FATAL_WORDS "\"") && logged("no service until the next boot"), "said");
+	CHECK(modem_restart_over(), "nothing to wait for");
+	nas_stop();
+}
+
+/* A real crash without modem_again=1: no DSP is started after a stop it did not acknowledge. */
+static void
+crash_refused(void)
+{
+	modem_up("dual_sim=1 ims=1 modem_restart=2");
+	modem_dies();
+	WAIT_FOR(cellular_no_service, 5000);
+	usleep(200000);
+	CHECK(order[0] == 0 && !restart_runs && modem_restarts == 0, "no restart: \"%s\"", order);
+	CHECK(logged("NOT DONE: the modem did not stop by its word"), "and why");
+	CHECK(cellular_no_service == 1, "no service");
+	nas_stop();
+}
+
+/* What must be as at a boot after the restart, and that the calls and the text were told as over. */
+static void
+as_after_a_boot(void)
+{
+	CHECK(voice_head == 2 && strcmp(voice_lines[0], "C 1 9 1 2 4 -\n") == 0 && strcmp(voice_lines[1], "C 102 9 2 2 4 -\n") == 0,
+	    "both calls told ended: %u lines, \"%s\" \"%s\"", voice_head, voice_lines[0], voice_lines[1]);
+	CHECK(!audio_on && !calling_on[0] && !calling_on[1], "no call's audio goes on");
+	CHECK(!sms_out[3].used && sms_send_failed == 1, "the text failed: %u", sms_send_failed);
+	CHECK(dms_port_number == 0 && dms2_step == 0 && !loc_started && !voice_ims_registered && !voice_ims2_registered,
+	    "nothing of the last modem's known");
+	CHECK(data_line_now == 0 && wds_handle == 0 && !wds_up && cellular_data == 0, "mobile data as at boot");
+}
+
+/* The whole of it, in order, and once: the next crash finds the limit reached. */
+static void
+crash_restarted(void)
+{
+	modem_up("dual_sim=1 ims=1 modem_restart=1 modem_again=1");
+	CHECK(hakios_modem_crash_handled(), "a watchdog's bark is ours to hear");
+	/* (its flags say it has restarted by the time it is listened to again: answered in ours) */
+	smem_set_u32(words_at + (uint32_t)offsetof(struct smp2p, flags), SMP2P_RESTART_DONE);
+	modem_dies();
+	CHECK(restart_runs || modem_restarts == 1, "begun");
+	WAIT_FOR(!restart_runs, 20000);
+	CHECK(strcmp(order, "ipa off on open cell 8 9 10 11 ") == 0, "in order: \"%s\"", order);
+	CHECK(!modem_dead && cellular_no_service == 0 && cellular_up == 1 && nas_runs, "service comes back");
+	CHECK(modem_restarts == 1 && logged("crash restart: DONE"), "said");
+	CHECK(logged("it is started again"), "the crash's line says so");
+	CHECK(smem_u32(our_words_at + (uint32_t)offsetof(struct smp2p, flags)) & SMP2P_RESTART_ACK, "its SMP2P restart acknowledged");
+	as_after_a_boot();
+	/* (the steps of this test open none: what is left is a port that was forgotten) */
+	CHECK(ports_open() == 0, "every port closed: %u open", ports_open());
+
+	modem_dies();
+	WAIT_FOR(cellular_no_service, 5000);
+	usleep(100000);
+	CHECK(modem_restarts == 1 && !restart_runs && logged("NOT DONE: 1 restarts in this run already"), "the limit");
+	CHECK(cellular_no_service == 1, "no service");
+	nas_stop();
+}
+
+/* It dies again before it is up, every time: as often as allowed, never more than three times, then no service. */
+static void
+crash_again_and_again(void)
+{
+	modem_up("dual_sim=1 ims=1 modem_restart=9 modem_again=1");
+	dies_again = 100;
+	modem_dies();
+	WAIT_FOR(!restart_runs, 60000);
+	CHECK(modem_restarts == 3, "three restarts: %u", modem_restarts);
+	WAIT_FOR(cellular_no_service, 5000);
+	CHECK(cellular_no_service == 1 && modem_dead, "then no service");
+	CHECK(strcmp(order, "ipa off on open cell 8 9 10 11 ipa off on open cell 8 9 10 11 ipa off on open cell 8 9 10 11 ") == 0,
+	    "in order: \"%s\"", order);
+	nas_stop();
+}
+
+/* Whatever does not go as it should ends it there: the step after it is not taken. */
+static void
+gives_up(const char *expected, const char *why, bool off)
+{
+	modem_up("dual_sim=1 ims=1 modem_restart=3 modem_again=1");
+	modem_dies();
+	WAIT_FOR(!restart_runs, 20000);
+	CHECK(strcmp(order, expected) == 0, "in order: \"%s\"", order);
+	CHECK(logged("GIVEN UP") && logged(why), "and why");
+	CHECK(modem_restarts == 1 && modem_dead && cellular_no_service == 1 && !nas_runs, "no service, and nothing tries again");
+	CHECK(dsp_started == !off, "the run's end shuts it down unless it is surely off");
+	CHECK(modem_restart_over(), "nothing to wait for");
+}
+
+static void give_up_ipa(void) { ipa_refuses = true; gives_up("ipa ", "the IPA is not to be cleaned up", false); }
+static void give_up_off(void) { off_refuses = true; gives_up("ipa off ", "its memory is still its own", false); }
+static void give_up_on(void) { on_refuses = true; gives_up("ipa off on ", "the modem did not start", true); }
+
+/* The run ends while the modem starts: the start is cut short, and nothing begins after it. */
+static void
+run_ends_meanwhile(void)
+{
+	modem_up("dual_sim=1 ims=1 modem_restart=3 modem_again=1");
+	on_waits = true;
+	modem_dies();
+	WAIT_FOR(strstr(order, "on ") != NULL, 20000);
+	CHECK(modem_restart_over(), "the restart ends");
+	CHECK(strcmp(order, "ipa off on ") == 0, "and goes no further: \"%s\"", order);
+	modem_restart_begin("another", true);
+	CHECK(!restart_runs, "none begins any more");
+}
+
+/* The modem's side of the stop: acknowledged once asked. */
+static void *
+stop_thread(void *parameter __unused)
+{
+	uint32_t value = our_words_at + (uint32_t)offsetof(struct smp2p, entry[0].value);
+
+	for (unsigned waited = 0; waited < 10000 && !(smem_u32(value) & DSP_STOP); waited++) {
+		usleep(1000);
+	}
+	modem_state(DSP_READY | DSP_STOP_ACK);
+	return NULL;
+}
+
+/* modem_restart_test=S: stopped by its word, which needs no modem_again=1. */
+static void
+crash_test_asked(void)
+{
+	pthread_t thread;
+
+	modem_up("dual_sim=1 ims=1 modem_restart=1 modem_restart_test=1");
+	pthread_create(&thread, NULL, stop_thread, NULL);
+	WAIT_FOR(modem_restarts != 0, 20000);
+	pthread_join(thread, NULL);
+	WAIT_FOR(!restart_runs, 20000);
+	CHECK(strcmp(order, "ipa off on open cell 8 9 10 11 ") == 0, "in order: \"%s\"", order);
+	CHECK(!modem_dead && logged("crash restart: DONE"), "back");
+	as_after_a_boot();
+	nas_stop();
+}
+
+/* ... and a modem that does not acknowledge the stop is left alone. */
+static void
+crash_test_unheard(void)
+{
+	modem_up("dual_sim=1 ims=1 modem_restart=1 modem_restart_test=1");
+	WAIT_FOR(logged("did not acknowledge the stop"), 30000);
+	CHECK(logged("crash test: NOT DONE"), "said");
+	CHECK(order[0] == 0 && !modem_dead && modem_restarts == 0, "and nothing done: \"%s\"", order);
+	nas_stop();
+}
+
+/* In airplane mode at the crash: the next modem is left in low power, and taken for being in it. */
+static void
+crash_in_airplane_mode(void)
+{
+	modem_up("dual_sim=1 ims=1 modem_restart=1 modem_again=1");
+	cellular_mode = MODE_AIRPLANE;
+	modem_dies();
+	WAIT_FOR(!restart_runs, 20000);
+	CHECK(logged("crash restart: DONE"), "back");
+	CHECK(cellular_mode_applied == MODE_AIRPLANE && !data_restart, "it is in low power as it came up, and stays so");
+	nas_stop();
+}
+
+/* Its watchdog barks and it says nothing (mpss_wdog=1): taken for crashed. */
+static void
+crash_watchdog(void)
+{
+	modem_up("dual_sim=1 ims=1 modem_restart=1 modem_again=1");
+	barks = 1;
+	WAIT_FOR(modem_restarts != 0, 5000);
+	WAIT_FOR(!restart_runs, 20000);
+	CHECK(logged("WATCHDOG BARKED") && !modem_dead && modem_restarts == 1, "started again");
+	usleep(100000);
+	CHECK(modem_restarts == 1 && !modem_dead, "that bark is not heard twice");
+	nas_stop();
+}
+
 static const struct {
 	const char *name;
 	void (*run)(void);
 } scenarios[] = {
+	{ "crash_stays", crash_stays },
+	{ "crash_refused", crash_refused },
+	{ "crash_restarted", crash_restarted },
+	{ "crash_again_and_again", crash_again_and_again },
+	{ "give_up_ipa", give_up_ipa },
+	{ "give_up_off", give_up_off },
+	{ "give_up_on", give_up_on },
+	{ "run_ends_meanwhile", run_ends_meanwhile },
+	{ "crash_test_asked", crash_test_asked },
+	{ "crash_test_unheard", crash_test_unheard },
+	{ "crash_in_airplane_mode", crash_in_airplane_mode },
+	{ "crash_watchdog", crash_watchdog },
 	{ "qrtr_hello_again", qrtr_hello_again },
 	{ "intent_told_again", intent_told_again },
 	{ "data_too_long", data_too_long },

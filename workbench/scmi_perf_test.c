@@ -585,6 +585,42 @@ quiesce_with_the_channel_left_busy(void)
 	    log_text);
 }
 
+/* what the governor's thread asks the rest of the kernel (no scenario runs the thread) */
+uint64_t hakios_cpu_idle_mach(int cpu) { (void)cpu; return 0; }
+int hakios_cpu_cluster(int cpu) { return cpu < 6 ? 0 : 1; }
+uint32_t hakios_thermal_guard(void) { return 0; }
+uint64_t hakios_touch_last;
+uint64_t hakios_fast_cores(void) { return 0; }
+uint32_t hakios_fast_cores_pri(void) { return 0; }
+
+/* a lasting load is held at the sustained speed; a burst is not; quiet for half the time releases it (2026-12-22, heat) */
+static void
+lasting_load_held(void)
+{
+	struct gov_burst b = { 0, false };
+	unsigned looks = 0;
+
+	while (!govern_held(&b, 4608000, GOV_SUSTAIN_PRIME_KHZ, 100, 2000) && looks < 1000) {
+		looks++;
+	}
+	CHECK((looks + 1) * GOV_LOOK_MS == 2000, "held after two seconds: %u looks", looks + 1);
+	for (unsigned i = 0; i < 3000; i++) {
+		CHECK(govern_held(&b, GOV_SUSTAIN_PRIME_KHZ, GOV_SUSTAIN_PRIME_KHZ, 100, 2000), "held for as long as it lasts");
+	}
+	for (looks = 0; govern_held(&b, GOV_SUSTAIN_PRIME_KHZ, GOV_SUSTAIN_PRIME_KHZ, 10, 2000) && looks < 1000; looks++) {
+	}
+	CHECK((looks + 1) * GOV_LOOK_MS == 1000, "released after a second of quiet: %u looks", looks + 1);
+
+	b = (struct gov_burst){ 0, false };
+	for (unsigned i = 0; i < 3000; i++) {   /* 400 ms of work in each 600 ms: a scroll, frame after frame */
+		CHECK(!govern_held(&b, 4608000, GOV_SUSTAIN_PRIME_KHZ, i % 30 < 20 ? 100 : 20, 2000), "bursts have the top");
+	}
+	b = (struct gov_burst){ 0, false };
+	for (unsigned i = 0; i < 3000; i++) {
+		CHECK(!govern_held(&b, 4608000, GOV_SUSTAIN_PRIME_KHZ, 100, 0), "scmi_sustain=0: never");
+	}
+}
+
 /* (the board is looked up once a process: another board is another scenario) */
 static void
 board_without_it(void)
@@ -617,6 +653,7 @@ main(int argc, char **argv)
 		{ "set_below_the_floor_clamped", set_below_the_floor_clamped, 1 },
 		{ "not_indexed_not_handed_on", not_indexed_not_handed_on, 1 },
 		{ "quiesce_with_the_channel_left_busy", quiesce_with_the_channel_left_busy, 1 },
+		{ "lasting_load_held", lasting_load_held, 1 },
 	};
 
 	if (argc < 2) {

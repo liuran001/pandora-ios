@@ -291,3 +291,87 @@ command_mmap_coherent(int argc, char **argv)
 	say(seen_edge ? ", and one across two pages" : ", one across two pages NOT");
 	say(read_back ? "; written through it, read at once\n" : "; written through it, NOT read\n");
 }
+
+/* ---- a daemon that goes idle above its inactive limit (kern_memorystatus.c, memstat_idle_warn) ---- */
+
+#define SYS_wait4               7
+#define SYS_kqueue              362
+#define SYS_kevent              363
+#define SYS_memorystatus_control 440
+#define PROC_INFO_CALL_DIRTYCONTROL 8
+#define PROC_DIRTYCONTROL_TRACK 1
+#define PROC_DIRTY_TRACK        0x1
+#define PROC_DIRTY_ALLOW_IDLE_EXIT 0x2
+#define PROC_DIRTY_DEFER        0x4
+#define MEMORYSTATUS_CMD_SET_MEMLIMIT_PROPERTIES 7
+#define EVFILT_MEMORYSTATUS     (-14)
+#define NOTE_MEMORYSTATUS_PRESSURE_WARN 0x02
+#define NOTE_MEMORYSTATUS_PROC_LIMIT_WARN 0x10
+#define DAEMON_HOLDS            (16 * 1024 * 1024)
+#define DAEMON_MAY_MB           8
+
+struct kevent_plain {                   /* bsd/sys/event.h, struct kevent */
+	uint64_t        ident;
+	int16_t         filter;
+	uint16_t        flags;
+	uint32_t        fflags;
+	int64_t         data;
+	uint64_t        udata;
+};
+
+/* the daemon: more memory than it may hold when idle, then clean (which ages it to idle), and what it is told */
+static void
+idle_daemon(uint32_t seconds)
+{
+	static volatile uint8_t held[DAEMON_HOLDS];    /* (volatile: else the compiler drops the writes) */
+	const int32_t limits[4] = { -1, 0, DAEMON_MAY_MB, 0 };  /* active: none; inactive: so many MB, not fatal */
+	struct kevent_plain change = { .filter = EVFILT_MEMORYSTATUS, .flags = 1 /* EV_ADD */,
+		                       .fflags = NOTE_MEMORYSTATUS_PRESSURE_WARN | NOTE_MEMORYSTATUS_PROC_LIMIT_WARN }, event = { 0 };
+	const int64_t patience[2] = { seconds, 0 };
+	const long pid = syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
+
+	for (size_t i = 0; i < sizeof(held); i += 4096) {
+		held[i] = 1;
+	}
+	const long queue = syscall6(SYS_kqueue, 0, 0, 0, 0, 0, 0);
+	const long listens = syscall6(SYS_kevent, queue, (long)&change, 1, 0, 0, 0);
+	const long limited = syscall6(SYS_memorystatus_control, MEMORYSTATUS_CMD_SET_MEMLIMIT_PROPERTIES, pid, 0, (long)limits,
+	    sizeof(limits), 0);
+	const long tracked = syscall6(SYS_proc_info, PROC_INFO_CALL_DIRTYCONTROL, pid, PROC_DIRTYCONTROL_TRACK,
+	    PROC_DIRTY_TRACK | PROC_DIRTY_ALLOW_IDLE_EXIT | PROC_DIRTY_DEFER, 0, 0);
+	if (queue < 0 || listens < 0 || limited < 0 || tracked < 0) {
+		say("idle_daemon: ");
+		say_error(queue < 0 ? queue : listens < 0 ? listens : limited < 0 ? limited : tracked);
+		say(" on the way\n");
+		return;
+	}
+	const int64_t start = now_us();
+	const long told = syscall6(SYS_kevent, queue, 0, 0, (long)&event, 1, (long)patience);
+	say("idle_daemon: ");
+	say(told > 0 ? "told of its limit (" : "NOT told of its limit (");
+	say_number(event.fflags);
+	say(") after ");
+	say_number((uint64_t)(now_us() - start) / 1000);
+	say(" ms\n");
+}
+
+/* [SECONDS]: a process of its own as a daemon that holds more than its inactive limit; whether it is told on going idle */
+void
+command_idle_daemon(int argc, char **argv)
+{
+	int in_child = 0;
+	int32_t status = 0;
+	const uint32_t seconds = argc > 1 ? parse_number(argv[1]) : 45;
+	const long pid = syscall_fork(&in_child);
+
+	if (in_child) {
+		idle_daemon(seconds);
+		syscall6(SYS_exit, 0, 0, 0, 0, 0, 0);
+	}
+	if (pid > 0) {
+		syscall6(SYS_wait4, pid, (long)&status, 0, 0, 0, 0);
+	}
+	if (pid < 0 || status != 0) {
+		say("idle_daemon: it did not end by itself\n");
+	}
+}

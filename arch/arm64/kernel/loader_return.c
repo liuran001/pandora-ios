@@ -57,6 +57,7 @@ extern void hakios_mpss_quiesce(void);
 extern void hakios_ddr_quiesce(void);
 extern void hakios_haptic_quiesce(void);
 extern void hakios_haptic_cs40l26_quiesce(void);
+extern void hakios_haptic_pmih_quiesce(void);
 extern void hakios_imu_quiesce(void);
 extern void hakios_goodix_quiesce(void);
 extern void hakios_fts_quiesce(void);
@@ -431,7 +432,7 @@ static_kvtophys(const void *va)
 uint64_t loader_return_why;
 
 /*
- * Jump to the loader's return stub. reason: 0 = orderly end, 2 = checkpoint, 3 = power off.
+ * Jump to the loader's return stub. reason: 0 = orderly end, 2 = checkpoint, 3 = power off, 4 = restart asked for.
  * Returns only if no loader is listening.
  */
 static void
@@ -603,6 +604,7 @@ loader_return(void)
 	hakios_ddr_quiesce();          /* and the vote for the memory's bandwidth taken away */
 	hakios_haptic_quiesce();       /* the vibration motor's chip back into reset, if it was let out */
 	hakios_haptic_cs40l26_quiesce(); /* ... popsicle's CS40L26 likewise (no I2C: its reset pin only) */
+	hakios_haptic_pmih_quiesce();  /* ... pandora's motor off, the PMIC's haptics module as it was found */
 	hakios_imu_quiesce();          /* the motion sensor's chip powered down, if it was switched on */
 	hakios_goodix_quiesce();       /* the Goodix touch controller's polling stopped, the chip powered down, if it was powered up */
 	hakios_fts_quiesce();          /* the FocalTech touch controller's polling stopped and the chip powered off, likewise */

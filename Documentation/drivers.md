@@ -121,6 +121,7 @@ side to see it by.
 | `bsd/dev/board/haptic.c` | An Awinic AW86927 vibration motor driver. | `haptic-aw86927` / `haptic=` | part; which pins it is on and the motor's calibration are data (`haptic { }`) |
 | `bsd/dev/board/torch.c` | The flash LED module of a PM8350C. | `torch-pm8350c` / `torch=` | part; the arbiter and where the module is on the PMICs' bus are data (`spmi { }`, `torch { }`) |
 | `bsd/dev/board/camera.c` | cameras on an SM7325 as the board's `camera { }` wires them: sensors (four chips known), CSI, ISP. | `camera-sm7325` / `cam=` | part; each sensor's wiring and supplies, and which is Darwin's back and front camera, are data (`camera { }`), as are where the camera's clocks are in its clock controller and how its PLLs are configured (the SoC file's `camera { }`) |
+| `bsd/dev/board/iris_sm8850.c`, `iris_device.c`, `iris_*.c` | The SM8850's hardware video decoder (Qualcomm iris, VPU 4.0): `/dev/hakios-iris`, H.264 and HEVC. | — / `iris=` | phone: the addresses, streams and clocks are the SM8850's; runs on `pandora` only |
 | `bsd/dev/board/virtio_sound.c` | QEMU's sound device as the sink. | QEMU only | any (QEMU) |
 
 ## Wi-Fi, network
@@ -176,6 +177,7 @@ driver's work (`cancel_work_sync`) as before.
 | `bsd/dev/board/lx.c`, `board/qmi.c`, `board/sta.c` | The kernel's side of the Linux Wi-Fi driver's object; QMI; the station boundary. | — | any |
 | `bsd/dev/board/apple80211.c` | Apple80211 requests of Darwin's Wi-Fi daemon, answered in the kernel. | — | any |
 | `bsd/dev/board/awdl0.c`, `awdl_*.c`, `iokit/Kernel/BoardAWDL.cpp` | AirDrop's interface `awdl0` for iOS 27's wifip2pd, and the AWDL engine (election, timing, peers, frames), after OneiOS. The radio is asked for through `board/awdl_link.h`; `board/pk.c` answers with the WCN7880's second MAC: a silent access point that sends and a monitor that hears, on channel 44 only. | `awdl=1` | the engine: any; the radio: `board/pk.c` |
+| `bsd/dev/board/hotspot.c`, `hotspot_core.c`, `pk_hotspot.h` | Personal Hotspot's access point and its interface `ap1`: wifid starts it, misd bridges it, hands out addresses and does the NAT to cellular. `hotspot_core.c` answers the clients (802.11 management, the WPA2 handshake); the radio, a part of `board/pk.c`, serves either a network or the hotspot. In misd `components/cellular/inject_misd.m` answers for the carrier. | `hotspot=1` | `hotspot_core.c`: any; the radio: `board/pk.c` |
 | `bsd/dev/board/net.c` | `en0`, an Ethernet interface as far as Darwin can tell. | — | any |
 | `bsd/dev/board/mpss.c`, `board/ipa.c`, `board/nas.c`, `board/cell.c` | The modem: started through TrustZone, its file systems served from the flash, the SIM and the network's registration, the IPA's data path. | `modem-sm7325` / `modem=1` | part |
 | `bsd/dev/board/virtio_net.c` | QEMU's network device behind `en0`. | `virtio` / `virtio_net=1` | any (QEMU) |

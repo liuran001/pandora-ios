@@ -31,6 +31,8 @@ static struct {
 	bool was_sda, was_scl;
 	unsigned starts, stops, bytes_in, bytes_out, stretch;   /* stretch: hold the clock this many looks before each acknowledge */
 	unsigned stretch_left;
+	unsigned prepares;              /* ... and this many after a register's number, while it gets the register ready (TI's gauges) */
+	bool preparing;
 	bool absent;                    /* nobody at the address */
 	bool stuck;                     /* it holds the data line low for good (a transfer that was cut off) */
 	unsigned midbyte;               /* it holds the data line low until it has seen this many more clocks */
@@ -118,6 +120,7 @@ changed(void)
 				} else if (device.expect_register) {
 					device.at = device.wide ? (uint8_t)(device.shift * 2) : device.shift;
 					device.expect_register = false;
+					device.preparing = device.prepares != 0;
 					device.bytes_in++;
 				} else {
 					if (device.written != NULL) {
@@ -142,6 +145,11 @@ changed(void)
 			device.bit = 0;
 			device.shift = 0;
 			device.sda_low = false;
+			if (device.preparing) {
+				device.preparing = false;
+				device.scl_low = true;
+				device.stretch_left = device.prepares;
+			}
 			if (device.pending_read) {
 				device.reading = true;
 				device.pending_read = false;

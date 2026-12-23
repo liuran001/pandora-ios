@@ -3,7 +3,7 @@
 #define PEACH_HTT_H
 #include "PeachHtc.h"
 enum { PeachHttHwToSw, PeachHttSwToHw, PeachHttSwToSw };
-#define PEACH_HTT_PEERS 8u
+#define PEACH_HTT_PEERS 16u /* (Personal Hotspot) 8 -> 16: its clients */
 
 typedef struct {
     unsigned mapped, vdev, peer, ast, hash, ast_valid, hash_valid;

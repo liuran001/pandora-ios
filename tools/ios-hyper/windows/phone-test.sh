@@ -76,7 +76,9 @@ phone slot=; expect "menu: no slot said" 1 '' menu
 phone slot=_b; expect "switch, HyperOS in slot b" 0 'push ios-hyper-switch.sh tmp ;switch;reboot ;' switch
 phone; expect "system: a size that is not offered" 1 '' system 100
 phone; expect "system: iOS's storage is there already" 1 '' system 64
-phone device=pandora; expect "another phone" 1 '' menu
+phone device=pandora product=pandora; expect "state on pandora" 0 '' state
+grep -qx device=pandora "$T/said" || { echo "FAIL pandora device line"; cat "$T/said"; bad=1; }
+phone device=pudding; expect "another phone" 1 '' menu
 phone uid=2000; expect "no root" 1 '' menu
 phone state=recovery; expect "not in HyperOS" 1 '' switch
 phone; expect "try" 0 'reboot bootloader;fastboot boot test-boot.img;' try

@@ -14,7 +14,14 @@
  *    receivedViaRelay:). Messages stores it, threads it and notifies.
  *  - sending (imagent): -sendMessage:toChat:style: (and iOS 27's ...account: form) of the SMS session, for a one-to-one chat
  *    (style '-'): the message's text to the chat's number as SMS-SUBMIT part(s) through /dev/hakios-sms, then the session is
- *    told it went (-didSendMessage:forChat:style:). Group chats ('+') still go Apple's way (and fail without CommCenter).
+ *    told it went (-didSendMessage:forChat:style:). A group's ('+', 2026-12-22) goes to each of its numbers as a text of its
+ *    own, as an iPhone sends it with "Group Messaging" off: their answers come in their own chats.
+ *  - a picture message (MMS) cannot be fetched here: its announcement (mms_notice.h) is shown as a text from its sender that says so.
+ *  - two SIMs (2026-12-22, boot-arg dual_sim=1): the second one's texts come as "R2 ..."; which SIM a number's last text came in on
+ *    is kept (SIMS_PATH), and an answer to it is written as "S1 ..." / "S2 ..." to go over the same one. Any other text is "S ...":
+ *    the kernel sends it over the SIM chosen in Settings (kern.hakios.cellular_sms_line). Messages itself is told of both SIMs
+ *    (../cellular/sims.h, in imagent and MobileSMS), so its own parts for them are there: the line beside a chat in the list, the choice in
+ *    a new message and in a chat's details. What is chosen there (the chat's lastAddressedSIMID) comes before all of the above.
  *  - MessagesBlastDoorService (the parser of received messages) stops itself when not sandboxed ("BlastDoor cannot run
  *    unsandboxed"), and this port sandboxes nothing: its sandbox_check on itself is answered yes (ElleKit's MSHookFunction).
  *
@@ -30,6 +37,8 @@
 #include <string.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
+
+#include "mms_notice.h"
 
 @interface NSObject (HKSMSPrivate)
 + (id)sharedAccountController;
@@ -60,6 +69,10 @@ say(const char *format, ...)
 		close(fd);
 	}
 }
+
+/* (what a new message goes over until another is chosen: the line for texts) */
+#define SIMS_VOICE      "kern.hakios.cellular_sms_line"
+#include "../cellular/sims.h"
 
 /* an object-returning getter of a private class, nil if it has none */
 static id
@@ -158,7 +171,8 @@ bcd(uint8_t b)
 @property (copy) NSString *sender, *text;
 @property (strong) NSDate *date;
 @property BOOL alphanumeric;
-@property unsigned ref, part, parts;
+@property (strong) NSData *data;                /* a message that is data, not text */
+@property unsigned ref, part, parts, sim;       /* sim: 1 or 2 */
 @end
 @implementation HKSMS
 @end
@@ -222,9 +236,12 @@ decode(NSData *pdu_data)
 		    encoding:NSUTF16BigEndianStringEncoding] : @"";
 	} else {
 		m.text = @"(data message)";
+		m.data = [NSData dataWithBytes:ud + MIN((size_t)header, ud_size) length:ud_size - MIN((size_t)header, ud_size)];
 	}
 	return m;
 }
+
+static NSData *address_field(NSString *number);
 
 /* the parts of long messages, kept until all are there */
 static NSMutableDictionary<NSString *, NSMutableDictionary<NSNumber *, HKSMS *> *> *pending;
@@ -233,24 +250,67 @@ static HKSMS *
 assemble(HKSMS *m)
 {
 	if (m.parts <= 1) return m;
-	NSString *key = [NSString stringWithFormat:@"%@/%u/%u", m.sender, m.ref, m.parts];
+	NSString *key = [NSString stringWithFormat:@"%u/%@/%u/%u", m.sim, m.sender, m.ref, m.parts];
 	NSMutableDictionary *have = pending[key] ?: (pending[key] = [NSMutableDictionary dictionary]);
 	have[@(m.part)] = m;
 	if (have.count < m.parts) return nil;
 	NSMutableString *text = [NSMutableString string];
+	NSMutableData *data = [NSMutableData data];
 	for (unsigned i = 1; i <= m.parts; i++) {
-		[text appendString:((HKSMS *)have[@(i)]).text ?: @""];
+		HKSMS *part = have[@(i)];
+
+		if (part.data == nil) [text appendString:part.text ?: @""];
+		[data appendData:part.data ?: [NSData data]];
 	}
 	HKSMS *whole = have[@1] ?: m;
-	whole.text = text;
+	if (whole.data != nil) {
+		whole.data = data;
+	} else {
+		whole.text = text;
+	}
 	whole.parts = 1;
 	[pending removeObjectForKey:key];
 	return whole;
 }
 
+/*
+ * (2026-12-22) A message that is data: the announcement of a picture message becomes a text from who sent it, which says what
+ * it is; any other data (a setting of the operator's, a WAP push) is for no one to read, and not shown. NO: not to be shown.
+ */
+static BOOL
+readable(HKSMS *m)
+{
+	struct mms_notice notice;
+
+	if (m.data == nil) return YES;
+	if (!mms_notice_read(m.data.bytes, m.data.length, &notice)) {
+		say("a data message (%lu bytes) that is no picture message's: not shown", (unsigned long)m.data.length);
+		return NO;
+	}
+	BOOL chinese = [NSLocale.preferredLanguages.firstObject hasPrefix:@"zh"];
+	NSMutableString *text = [NSMutableString stringWithString:chinese ? @"[彩信]" : @"[MMS]"];
+	NSString *subject = notice.utf8 ? [NSString stringWithUTF8String:notice.subject] :
+	    [[NSString alloc] initWithBytes:notice.subject length:strlen(notice.subject)
+	                           encoding:CFStringConvertEncodingToNSStringEncoding(kCFStringEncodingGB_18030_2000)];
+
+	if (subject.length > 0) [text appendFormat:@" %@", subject];
+	if (notice.size > 0) [text appendFormat:chinese ? @"（%u KB）" : @" (%u KB)", (notice.size + 1023) / 1024];
+	[text appendString:chinese ? @"\n本系统暂时收不了彩信内容，请对方改用其他方式发送。" :
+	    @"\nThis system cannot fetch picture messages yet: ask for it another way."];
+	m.text = text;
+	if (notice.from[0] != '\0') {
+		m.sender = [NSString stringWithUTF8String:notice.from] ?: m.sender;
+		m.alphanumeric = address_field(m.sender) == nil;
+	}
+	say("a picture message announced (%u bytes): shown as a text that says so", notice.size);
+	return YES;
+}
+
 /* ---- receiving: to the SMS service ------------------------------------------------------------------------------- */
 
 static unsigned next_id = 900000;
+
+static void chat_on_sim(id session, NSString *sender, unsigned sim);
 
 static void
 deliver(HKSMS *m)
@@ -262,7 +322,7 @@ deliver(HKSMS *m)
 	SEL process16 = sel_registerName("_processReceivedDictionary:storageContext:withCompletionBlock:");
 	BOOL has27 = [session respondsToSelector:process27], has16 = [session respondsToSelector:process16];
 
-	say("received from %s (%lu characters)", m.sender.UTF8String, (unsigned long)m.text.length);
+	say("received over SIM %u from %s (%lu characters)", m.sim, m.sender.UTF8String, (unsigned long)m.text.length);
 	if (session == nil || ctmessage == Nil || ctnumber == Nil || !(has27 || has16) || ![session respondsToSelector:convert]) {
 		say("NOT DELIVERED: session %s (%s), CTMessage %s, CTPhoneNumber %s, receive %s", session ? "there" : "MISSING",
 		    session ? class_getName(object_getClass(session)) : "-", ctmessage ? "there" : "MISSING", ctnumber ? "there" : "MISSING",
@@ -286,7 +346,12 @@ deliver(HKSMS *m)
 			return;
 		}
 		unsigned handed = next_id - 1;
-		void (^done)(void) = ^{ say("the SMS service is done with message %u", handed); };
+		NSString *sender = m.sender;
+		unsigned sim = m.sim;
+		void (^done)(void) = ^{
+			say("the SMS service is done with message %u", handed);
+			dispatch_async(dispatch_get_main_queue(), ^{ chat_on_sim(session, sender, sim); });
+		};
 		if (has27) {
 			((void (*)(id, SEL, id, id, BOOL, id))objc_msgSend)(session, process27, dictionary, nil, NO, done);
 		} else {
@@ -295,6 +360,132 @@ deliver(HKSMS *m)
 		say("handed to %s as received", class_getName(object_getClass(session)));
 	} @catch (NSException *e) {
 		say("EXCEPTION %s: %s", e.name.UTF8String, e.reason.UTF8String);
+	}
+}
+
+/* ---- which SIM a number's texts come in on -------------------------------------------------------------------------- */
+
+#define SIMS_PATH @"/var/mobile/Library/Preferences/com.ioshyper.sms-sims.plist"
+#define SIMS_KEPT 300
+
+static NSString *number_tail(NSString *number);
+
+/* the number as the list has it: its last 8 digits, as for delivery reports; short ones whole; nil for a name */
+static NSString *
+sim_key(NSString *number)
+{
+	NSString *tail = number_tail(number);
+
+	return tail.length >= 3 ? tail : nil;
+}
+
+static NSMutableDictionary *
+sim_list(void)
+{
+	static NSMutableDictionary *list;       /* number -> 1 or 2; main queue only */
+
+	if (list == nil) {
+		list = [NSMutableDictionary dictionaryWithContentsOfFile:SIMS_PATH] ?: [NSMutableDictionary dictionary];
+	}
+	return list;
+}
+
+static void
+remember_sim(NSString *number, unsigned sim)
+{
+	NSString *key = sim_key(number);
+	NSMutableDictionary *list = sim_list();
+
+	if (key == nil || !two_sims() || [list[key] isEqual:@(sim)]) return;
+	if (list.count >= SIMS_KEPT) [list removeObjectForKey:list.allKeys.firstObject];
+	list[key] = @(sim);
+	if (![list writeToFile:SIMS_PATH atomically:YES]) say("the SIM of a number could not be kept for the next start");
+}
+
+/* 1 or 2; 0: none known, the SIM chosen in Settings */
+static unsigned
+sim_for(NSString *number)
+{
+	NSString *key = sim_key(number);
+	id sim = key != nil && two_sims() ? sim_list()[key] : nil;
+
+	return [sim isKindOfClass:[NSNumber class]] && [sim intValue] >= 1 && [sim intValue] <= 2 ? [sim unsignedIntValue] : 0;
+}
+
+/* ---- both SIMs, as Messages knows them (2026-12-22): ../cellular/sims.h ---- */
+
+/* the answer in place, and every 5 s: another SIM, name or choice makes Messages ask again */
+static void
+follow_sims(void)
+{
+	static dispatch_source_t timer;
+	static NSString *was;
+
+	if (!sims_answer()) return;
+	was = sims_now();
+	timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+	dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), 5 * NSEC_PER_SEC, NSEC_PER_SEC);
+	dispatch_source_set_event_handler(timer, ^{
+		NSString *now = sims_now();
+		Class cls = objc_getClass("IMCTSubscriptionUtilities");
+		SEL again = sel_registerName("resetCacheSubscriptionInfoAndPostNotification");
+
+		if ([now isEqualToString:was]) return;
+		was = now;
+		id utilities = get(cls, "sharedInstance");
+		if ([utilities respondsToSelector:again]) ((void (*)(id, SEL))objc_msgSend)(utilities, again);
+		say("two SIMs: something changed: Messages asks again");
+	});
+	dispatch_resume(timer);
+}
+
+/* the line chosen in Messages for this chat: 1 or 2, 0 for none (main queue) */
+static unsigned
+chosen_sim(id session, id chat, unsigned char style)
+{
+	id found = chat;
+
+	if (!two_sims()) return 0;
+	@try {
+		if (![chat respondsToSelector:sel_registerName("lastAddressedSIMID")]) {
+			id name = [chat isKindOfClass:[NSString class]] ? chat : (get(chat, "chatIdentifier") ?: get(chat, "identifier"));
+			SEL all = sel_registerName("allExistingSupportedServiceChatsWithIdentifier:style:");
+			id registry = get(objc_getClass("IMDChatRegistry"), "sharedInstance"), chats = nil;
+
+			if (![name isKindOfClass:[NSString class]]) return 0;
+			name = [name componentsSeparatedByString:@";"].lastObject;
+			for (id one in @[ session ?: [NSNull null], registry ?: [NSNull null] ]) {
+				if (chats == nil && [one respondsToSelector:all]) {
+					chats = ((id (*)(id, SEL, id, unsigned char))objc_msgSend)(one, all, name, style);
+				}
+			}
+			found = [chats isKindOfClass:[NSArray class]] ? [chats firstObject] : nil;
+		}
+		id kept = get(found, "lastAddressedSIMID");
+
+		return ![kept isKindOfClass:[NSString class]] ? 0 : [kept isEqualToString:sim_uuid(0).UUIDString] ? 1 : [kept isEqualToString:sim_uuid(1).UUIDString] ? 2 : 0;
+	} @catch (NSException *e) {
+		say("two SIMs: the chat's line: %s", e.reason.UTF8String);
+		return 0;
+	}
+}
+
+/* a text came in over this SIM: the chat has its line, as CommCenter's texts tell Messages */
+static void
+chat_on_sim(id session, NSString *sender, unsigned sim)
+{
+	SEL update = sel_registerName("_updateLastAddressedIDsIfNeededForChatWithIdentifier:style:lastAddressedHandle:lastAddressedSIMID:");
+
+	if (!two_sims() || sim < 1 || sim > 2 || sim_uuid((int)sim - 1) == nil) return;
+	if (![session respondsToSelector:update]) {
+		say("two SIMs: the session cannot be told a chat's line");
+		return;
+	}
+	@try {
+		((void (*)(id, SEL, id, unsigned char, id, id))objc_msgSend)(session, update, sender, '-', sim_number((int)sim - 1),
+		    sim_uuid((int)sim - 1).UUIDString);
+	} @catch (NSException *e) {
+		say("two SIMs: a chat's line: %s", e.reason.UTF8String);
 	}
 }
 
@@ -480,7 +671,7 @@ sms_count(const char *name)
  * or no answer in 4 minutes (the modem gives up after ~70 s, the kernel then tries once more), ends it.
  */
 static BOOL
-send_parts(NSArray<NSString *> *pdus)
+send_parts(NSArray<NSString *> *pdus, unsigned sim)
 {
 	int fd = open("/dev/hakios-sms", O_WRONLY);
 	NSUInteger went = 0;
@@ -492,7 +683,7 @@ send_parts(NSArray<NSString *> *pdus)
 	}
 	for (NSString *hex in pdus) {
 		uint32_t sent0 = sms_count("kern.hakios.sms_sent"), failed0 = sms_count("kern.hakios.sms_send_failed");
-		NSString *line = [NSString stringWithFormat:@"S %@\n", hex];
+		NSString *line = sim ? [NSString stringWithFormat:@"S%u %@\n", sim, hex] : [NSString stringWithFormat:@"S %@\n", hex];
 		BOOL taken = NO;
 
 		if (write(fd, line.UTF8String, strlen(line.UTF8String)) <= 0) {
@@ -649,6 +840,49 @@ tell_session(id self, id message, id chat, unsigned char style, BOOL went)
 	}
 }
 
+/*
+ * A group chat's numbers (2026-12-22): from the chat (IMDChat's participants, IMDHandle's ID), or from the daemon's list of chats
+ * if only its name was handed over. Nil if they are not all numbers a text can go to.
+ */
+static NSArray<NSString *> *
+group_numbers(id session, id chat)
+{
+	NSMutableArray *numbers = [NSMutableArray array];
+
+	@try {
+		if ([chat isKindOfClass:[NSString class]]) {
+			id registry = get(objc_getClass("IMDChatRegistry"), "sharedInstance"), account = get(session, "account"), found = nil;
+			NSString *name = [chat componentsSeparatedByString:@";"].lastObject;
+			SEL by_guid = sel_registerName("existingChatWithGUID:"), by_name = sel_registerName("existingChatWithIdentifier:account:");
+
+			if ([registry respondsToSelector:by_guid]) {
+				for (NSString *guid in @[ chat, [@"any;+;" stringByAppendingString:name], [@"SMS;+;" stringByAppendingString:name] ]) {
+					found = found ?: ((id (*)(id, SEL, id))objc_msgSend)(registry, by_guid, guid);
+				}
+			}
+			if (found == nil && account != nil && [registry respondsToSelector:by_name]) {
+				found = ((id (*)(id, SEL, id, id))objc_msgSend)(registry, by_name, name, account);
+			}
+			chat = found;
+		}
+		id participants = get(chat, "participants");
+
+		for (id handle in [participants isKindOfClass:[NSArray class]] ? participants : @[]) {
+			id number = [handle isKindOfClass:[NSString class]] ? handle : get(handle, "ID");
+
+			if (![number isKindOfClass:[NSString class]] || address_field(number) == nil) {
+				say("SEND: somebody in the group has no number a text can go to");
+				return nil;
+			}
+			if (![numbers containsObject:number]) [numbers addObject:number];
+		}
+	} @catch (NSException *e) {
+		say("SEND: the group's numbers: %s", e.reason.UTF8String);
+		return nil;
+	}
+	return numbers.count > 0 && numbers.count <= 50 ? numbers : nil;
+}
+
 /* YES if the message was taken care of here; NO to leave it to the service (whose own way is dead without CommCenter) */
 static BOOL
 our_send(id self, id message, id chat, unsigned char style)
@@ -670,11 +904,13 @@ our_send(id self, id message, id chat, unsigned char style)
 		return NO;
 	}
 	/*
-	 * (2026-11-25) A group's, a picture (MMS) or one to an e-mail address cannot go as a text: "Not Delivered" at once. The service's
+	 * (2026-11-25) A picture (MMS) or one to an e-mail address cannot go as a text: "Not Delivered" at once. The service's
 	 * own way leaves the bar running for ever; a picture went as a text with an empty box and looked sent.
 	 */
-	if (style != '-' || attachment || address == nil) {
-		say("SEND: not possible as a text (%s)", style != '-' ? "a group" : attachment ? "an attachment" : "no number");
+	NSArray<NSString *> *group = style != '-' && !attachment ? group_numbers(self, chat) : nil;
+	if (attachment || (style != '-' ? group == nil : address == nil)) {
+		say("SEND: not possible as a text (%s)", attachment ? "an attachment" : style != '-' ? "a group whose numbers are not known" :
+		    "no number");
 		dispatch_async(dispatch_get_main_queue(), ^{ tell_session(self, message, chat, style, NO); });
 		return YES;
 	}
@@ -683,8 +919,44 @@ our_send(id self, id message, id chat, unsigned char style)
 	static dispatch_once_t once;
 	dispatch_once(&once, ^{ queue = dispatch_queue_create("hakios-sms.send", DISPATCH_QUEUE_SERIAL); });
 
+	if (group != nil) {
+		unsigned over = chosen_sim(self, chat, style);
+
+		dispatch_async(queue, ^{
+			/* who a message has reached already: "Try Again" after one of them failed is not sent to the others twice */
+			static NSMutableDictionary<NSString *, NSMutableSet *> *reached;
+			NSString *guid = get(message, "guid");
+			NSMutableSet *have = [NSMutableSet set];
+			NSUInteger failed = 0;
+
+			if (reached == nil || reached.count > 100) reached = [NSMutableDictionary dictionary];
+			if ([guid isKindOfClass:[NSString class]]) have = reached[guid] ?: (reached[guid] = have);
+			for (NSString *number in group) {
+				if ([have containsObject:number]) continue;
+				if (send_parts(encode_submit(number, text), over)) {
+					[have addObject:number];
+				} else {
+					failed++;
+				}
+			}
+			say("SEND: a group of %lu: %lu have it, %lu failed", (unsigned long)group.count, (unsigned long)have.count,
+			    (unsigned long)failed);
+			dispatch_async(dispatch_get_main_queue(), ^{ tell_session(self, message, chat, style, failed == 0); });
+		});
+		return YES;
+	}
 	dispatch_async(queue, ^{
-		BOOL went = send_parts(encode_submit(to, text));
+		__block unsigned sim = 0;
+		__block BOOL chosen = NO;
+
+		dispatch_sync(dispatch_get_main_queue(), ^{             /* (the list and the chats are the main queue's) */
+			sim = chosen_sim(self, chat, style);
+			chosen = sim != 0;
+			if (!chosen) sim = sim_for(to);
+		});
+		say("SEND: over %s%s", sim == 0 ? "the SIM chosen in Settings" : sim == 1 ? "SIM 1" : "SIM 2",
+		    chosen ? " (the chat's line in Messages)" : sim ? " (their last text came in on it)" : "");
+		BOOL went = send_parts(encode_submit(to, text), sim);
 		uint32_t ref = sms_count("kern.hakios.sms_reference");
 
 		dispatch_async(dispatch_get_main_queue(), ^{
@@ -740,7 +1012,10 @@ my_send_item(id self, SEL cmd, id item, id forChat, id chat, unsigned char style
 {
 	say("way in: sendMessageFromIMMessageItem:forChat:chat:style: (%s, %s)", forChat ? object_getClassName(forChat) : "nil",
 	    chat ? object_getClassName(chat) : "nil");
-	if (!our_send(self, item, chat_number(forChat) ? forChat : chat, style)) {
+	/* (a group's numbers are the chat object's, whichever of the two that is) */
+	id with = style != '-' && [chat respondsToSelector:sel_registerName("participants")] ? chat : chat_number(forChat) ? forChat : chat;
+
+	if (!our_send(self, item, with, style)) {
 		((void (*)(id, SEL, id, id, id, unsigned char))orig_send_item)(self, cmd, item, forChat, chat, style);
 	}
 }
@@ -811,7 +1086,8 @@ poll_device(void)
 		NSString *line = [[NSString alloc] initWithBytes:bytes length:(NSUInteger)(nl - bytes) encoding:NSASCIIStringEncoding];
 		[carry replaceBytesInRange:NSMakeRange(0, (NSUInteger)(nl - bytes) + 1) withBytes:NULL length:0];
 		NSArray *f = [line componentsSeparatedByString:@" "];
-		if (f.count < 3 || ![f[0] isEqualToString:@"R"]) continue;
+		if (f.count < 3 || !([f[0] isEqualToString:@"R"] || [f[0] isEqualToString:@"R2"])) continue;
+		unsigned sim = [f[0] isEqualToString:@"R2"] ? 2 : 1;
 		NSString *hex = f[2];
 		NSMutableData *pdu = [NSMutableData data];
 		for (NSUInteger i = 0; i + 1 < hex.length; i += 2) {
@@ -826,7 +1102,9 @@ poll_device(void)
 			say("a message that is not an SMS-DELIVER, or broken (%lu bytes)", (unsigned long)pdu.length);
 			continue;
 		}
-		if ((m = assemble(m)) != nil) {
+		m.sim = sim;
+		if ((m = assemble(m)) != nil && readable(m)) {
+			if (!m.alphanumeric) remember_sim(m.sender, sim);
 			deliver(m);
 		}
 	}
@@ -910,6 +1188,7 @@ hakios_sms_init(void)
 
 	if (strcmp(getprogname(), "MobileSMS") == 0) {
 		messages_app();
+		if (modem_this_boot()) follow_sims();
 		return;
 	}
 	if (!modem_this_boot()) {
@@ -932,6 +1211,7 @@ hakios_sms_init(void)
 	if (strcmp(getprogname(), "imagent") != 0) {
 		return;
 	}
+	follow_sims();
 	pending = [NSMutableDictionary dictionary];
 	carry = [NSMutableData data];
 	timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());

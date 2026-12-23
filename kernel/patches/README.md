@@ -37,6 +37,11 @@ a comment beside it in the code. This page is the map.
 - The console: `/dev/console` is every daemon's standard error and is copied to the loader's log; the
   text console does not scroll by reading the framebuffer back.
 
+- Boot-arg defaults a board (`pe_bootargs.c`), and sets of them: `set=main` is everything ready for a day's use. What only
+  the kernel reads is not shown in the sysctl `kern.bootargs`: its readers have 1024 bytes.
+- Boot-arg `user-ssbs=1`: user code may let loads pass older stores (FEAT_SSBS); an `isb` before PAR_EL1 is read; no
+  hang where there is no panic region. From UniXNU.
+
 ## 0003-iokit: IOKit without Apple's platform drivers
 
 - The system never sleeps (`IOPMrootDomain`): there is nothing to sleep into or wake from.
@@ -93,3 +98,13 @@ a comment beside it in the code. This page is the map.
   "apfs" to fileproviderd, for "On My iPhone" (`var_apfs=`, fs/ramfs/ramfs.c).
 - Diagnostics: `trace_open=NAME,...` and `trace_attr=NAME` log the paths and attributes a process asks
   for.
+
+## 0008-bsd-net: networking (NECP)
+
+- `bsd/net/necp.c`: fixes the upstream bitmask typo where negated `NECP_POLICY_CONDITION_LOCAL_NETWORKS`
+  wrote the condition type (`0x18`) instead of `NECP_KERNEL_CONDITION_LOCAL_NETWORKS` (`0x400000`) into
+  `master_condition_negated_mask`.
+- Boot-arg `necp_signid=1` (off by default): Darwin 27 `NECP_POLICY_DROP_FLAG_CHECK_SIGNING_IDENTIFIER`
+  (`0x08`) drop-triggered session retry for signing-identifier-only policies (`bsd/net/necp.c`,
+  `bsd/net/necp.h`). Ported from `Thxsry/unixnu-elden` (`xnu-patches/elden-24b156-necp-signing-id-retry.patch`,
+  commit `dc8756a`).

@@ -18,7 +18,16 @@
 #
 #  KERNEL_BASE =    [ arm64 config_pmap_ppl xsmall msgb_small config_embedded config_enforce_signed_code config_code_signature_reconstitution config_requires_u32_munging config_darkboot nos_arm_pmap nos_arm_asm ARM_EXTRAS_BASE ]
 #  KERNEL_RELEASE = [ KERNEL_BASE release ]
+#  hakios: kernel/build.sh's KERNEL_LEAN=1 (HAKIOS_LEAN) is DEVELOPMENT without what only Apple's kernel developers read and
+#  every lock, allocation, reference and system call pays for: lock statistics, IOKit's tracking, the traces of importance
+#  and of I/O, a stack trace per some allocations, user and kernel time told apart at every entry. What DEVELOPMENT itself
+#  gives (assertions, boot-args, sysctls, printf, the code signing this port needs) stays, which RELEASE has not.
+#  After UniXNU (484b8a6: profiles/os/macos-27.3-26C5035r/patches/xnu-12377/macos-perf-strip-dev-overhead.patch).
+#if HAKIOS_LEAN
+#  KERNEL_DEV =     [ KERNEL_BASE development mach_assert config_xnupost config_proc_resource_limits config_ext_paniclog ]
+#else
 #  KERNEL_DEV =     [ KERNEL_BASE development mach_assert config_xnupost proc_ref_debug config_proc_resource_limits config_ext_paniclog ]
+#endif
 #  KERNEL_DEBUG =   [ KERNEL_BASE debug mach_assert config_xnupost config_waitq_stats config_workloop_debug config_proc_resource_limits config_ext_paniclog ]
 #  BSD_BASE =       [ mach_bsd psynch config_proc_uuid_policy config_personas config_imageboot config_imageboot_img4 ]
 #  BSD_RELEASE =    [ BSD_BASE no_printf_str no_kprintf_str secure_kernel ]
@@ -43,11 +52,19 @@
 #  MULTIPATH =      [ multipath mptcp ]
 #  IOKIT_BASE =     [ iokit iokitcpp no_kernel_hid config_sleep ]
 #  IOKIT_RELEASE =  [ IOKIT_BASE ]
+#if HAKIOS_LEAN
+#  IOKIT_DEV =      [ IOKIT_BASE ]
+#else
 #  IOKIT_DEV =      [ IOKIT_BASE iokitstats iotracking ]
+#endif
 #  IOKIT_DEBUG =    [ IOKIT_BASE iokitstats iotracking]
 #  LIBKERN_BASE =   [ libkerncpp config_blocks config_kec_fips zlib crypto_sha2 config_img4 ]
 #  LIBKERN_RELEASE =[ LIBKERN_BASE ]
+#if HAKIOS_LEAN
+#  LIBKERN_DEV =    [ LIBKERN_BASE ]
+#else
 #  LIBKERN_DEV =    [ LIBKERN_BASE iotracking ]
+#endif
 #  LIBKERN_DEBUG =  [ LIBKERN_BASE iotracking ]
 #if SOC_IS_VIRTUALIZED
 #  CPU_COUNTERS_BASE = [ ]
@@ -56,11 +73,19 @@
 #endif /*SOC_IS_VIRTUALIZED*/
 #  PERF_DBG_BASE =  [ mach_kdp config_serial_kdp CPU_COUNTERS_BASE kperf ]
 #  PERF_DBG_RELEASE=[ PERF_DBG_BASE ist_kdebug ]
+#if HAKIOS_LEAN
+#  PERF_DBG_DEV =   [ PERF_DBG_BASE config_dtrace zleaks kdp_interactive_debugging alternate_debugger config_debug_syscall_rejection ]
+#else
 #  PERF_DBG_DEV =   [ PERF_DBG_BASE config_dtrace lock_stats zleaks kdp_interactive_debugging alternate_debugger config_debug_syscall_rejection config_iotrace config_memory_microstackshot ]
+#endif
 #  PERF_DBG_DEBUG = [ PERF_DBG_BASE config_dtrace lock_stats zleaks kdp_interactive_debugging alternate_debugger config_debug_syscall_rejection config_iotrace config_memory_microstackshot ]
 #  MACH_BASE =      [ mach config_ecc_logging vc_progress_white importance_inheritance config_atm config_coalitions config_iosched config_library_validation config_sysdiagnose config_telemetry config_mach_bridge_recv_time config_quiesce_counter phys_write_acct config_io_compression_stats config_service_port_info ]
 #  MACH_RELEASE =   [ MACH_BASE config_skip_precise_user_kernel_time debugger_for_zone_info ]
+#if HAKIOS_LEAN
+#  MACH_DEV =       [ MACH_BASE config_skip_precise_user_kernel_time config_io_accounting config_task_suspend_stats ]
+#else
 #  MACH_DEV =       [ MACH_BASE config_io_accounting importance_trace config_task_suspend_stats ]
+#endif
 #  MACH_DEBUG =     [ MACH_BASE config_io_accounting importance_trace importance_debug config_task_suspend_stats ]
 #  SCHED_BASE =     [ config_sched_timeshare_core config_sched_deferred_ast config_clutch config_sched_sfi config_taskwatch config_preadopt_tg ]
 #  SCHED_RELEASE =  [ SCHED_BASE ]

@@ -1,8 +1,8 @@
 # Contributing
 
-Improvements are welcome: open an [issue](https://github.com/melvincarroz/ios-hyper/issues) for a problem or an idea, or a pull request with a change.
+Improvements are welcome: open an [issue](https://github.com/liuran001/pandora-ios/issues) for a problem or an idea, or a pull request with a change.
 
-- **Say what you tested, and on what.** This repository is the port to one phone, the Xiaomi 17 Pro Max
+- **Say what you tested, and on what.** This repository supports the Xiaomi 17 Pro (*pandora*) and Xiaomi 17 Pro Max
   (*popsicle*). In the pull request, say what you changed, why, and whether you saw it work on that phone (and what
   you could not check). "It compiles" and "it works on the phone" are different things.
 - **Never include** files of Apple's (anything from an IPSW), Xiaomi's or Qualcomm's (firmware, blobs, the phone's

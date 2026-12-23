@@ -1,0 +1,2776 @@
+/*
+ * apple_auth_hooks.m -- Linked into /hakios/lib/libhakios-applecompat.dylib alongside inject_applecompat.m.
+ *
+ * Implements the non-SEP Apple ID, iCloud, optional Mac NAC signer relay, and standalone APNs identity
+ * compatibility layer for ios-hyper (iOS 27.0 / 24A437), adapted from GIT-LINCC/nx789j-hakios-ios26
+ * (userland/inject_store26.m) and UniXNU/UniXNU (scripts/apple-auth-compat/ios_auth_compat.m):
+ *
+ *   1. Non-SEP Keychain protection-class mapping (akpu / SecAccessControl -> cku) via DYLD_INTERPOSE on
+ *      SecItemAdd / SecItemUpdate for binaries that bind Security.framework directly (apsd, com.apple.sbd,
+ *      akd, etc.; accountsd & AuthKit shared-cache calls are handled by inject_applecompat.m).
+ *   2. Loopback Anisette-v3 relay (hakios-anisetted on 127.0.0.1:6969), BAA exemption (AKDevice,
+ *      AKStrongDeviceIdentitySigner, AKNativeAnisetteService), GSA 4-tuple & AIASSession Request.cpd
+ *      alignment, and strict HTTPS *.icloud.com + cloudd C2RequestOptions header alignment.
+ *   3. Optional loopback Mac NAC signer bridge (AAAbsintheSigner -> 127.0.0.1:<port> via
+ *      /private/var/db/hakios-auth/nac_signer.conf, root-owned, matching tools/apple-auth/macos_nac_relay.m);
+ *      cleanly skips in-process Absinthe (omitting X-MMe-Nas-E: -42184) when no NAC bridge is active.
+ *   4. Standalone APNs PKCS#12 client identity loader in apsd (SecPKCS12Import from
+ *      /private/var/db/hakios-auth/apns_identity.p12 or /private/var/mobile/Library/ApplePushService/apns_identity.p12,
+ *      0600 mobile:mobile) + APSIdentityUtilities BAA opt-out + APSKeychainClientIdentityProvider hooks.
+ *
+ * Activation:
+ *   - Disabled unconditionally if /private/var/db/hakios-auth/disable_auth_compat exists.
+ *   - iCloud/Auth/NAC: boot-arg apple_auth=1 or apple_icloud=1, OR /private/var/db/hakios-auth/enable_auth_compat.
+ *   - Standalone APNs: boot-arg apple_auth=1 or apple_apns=1, OR /private/var/db/hakios-auth/enable_auth_compat,
+ *     OR presence of a valid 0600 apns_identity.p12 file in apsd.
+ *
+ * Zero PrivateFrameworks static links; zero PII/credential logging.
+ */
+#import <Foundation/Foundation.h>
+#import <Security/Security.h>
+#import <dispatch/dispatch.h>
+#import <objc/message.h>
+#import <objc/runtime.h>
+
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <mach-o/dyld.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <pthread.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/sysctl.h>
+#include <sys/time.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "hakios_anisette_util.h"
+
+#define HAKIOS_AUTH_RETRY_TTL_MS    5000LL
+#define HAKIOS_AUTH_ANISETTE_TTL_MS 2000LL
+
+#define HAKIOS_DYLD_INTERPOSE(_replacement, _replacee)                                    \
+	__attribute__((used)) static struct {                                                 \
+		const void *replacement;                                                          \
+		const void *replacee;                                                             \
+	} _hakios_interpose_##_replacee __attribute__((section("__DATA,__interpose"))) = {    \
+		(const void *)(uintptr_t)&_replacement,                                           \
+		(const void *)(uintptr_t)&_replacee,                                              \
+	}
+
+static char g_proc[64] = "";
+static bool g_disabled = false;
+static bool g_icloud_on = false;
+static bool g_apns_on = false;
+static bool g_is_akd = false;
+static bool g_is_apsd = false;
+static bool g_is_cloudd = false;
+static bool g_is_icloud_auth_client = false;
+static bool g_needs_kc_interpose = false;
+
+static int64_t
+hakios_monotonic_ms(void)
+{
+	struct timespec ts;
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+		return 0LL;
+	}
+	return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000LL);
+}
+
+static void
+hakios_say(const char *fmt, ...)
+{
+	char line[320];
+	va_list ap;
+	int n = snprintf(line, sizeof(line), "hakios: appleauth(%s): ", g_proc[0] ? g_proc : "?");
+	va_start(ap, fmt);
+	n += vsnprintf(line + n, sizeof(line) - (size_t)n, fmt, ap);
+	va_end(ap);
+	if (n > (int)sizeof(line) - 2) {
+		n = (int)sizeof(line) - 2;
+	}
+	line[n++] = '\n';
+	int fd = open("/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK);
+	if (fd >= 0) {
+		(void)write(fd, line, (size_t)n);
+		close(fd);
+	}
+}
+
+static int
+hakios_open_retry(const char *path, int flags)
+{
+	int fd;
+	do {
+		fd = open(path, flags, 0);
+	} while (fd < 0 && errno == EINTR);
+	return fd;
+}
+
+static bool
+hakios_file_exists_nofollow(const char *path)
+{
+	struct stat st;
+	return lstat(path, &st) == 0;
+}
+
+static bool
+hakios_boot_arg_one(const char *key)
+{
+	char args[1024] = { 0 };
+	size_t len = sizeof(args) - 1u, klen = strlen(key);
+	if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) != 0) {
+		return false;
+	}
+	for (const char *p = args; (p = strstr(p, key)) != NULL; p += klen) {
+		if ((p == args || p[-1] == ' ' || p[-1] == '\t') && p[klen] == '=' && p[klen + 1] == '1' &&
+		    (p[klen + 2] == '\0' || p[klen + 2] == ' ' || p[klen + 2] == '\t')) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool
+hakios_swizzle_method(const char *cls_name, const char *sel_name, bool is_class_method,
+                      IMP replacement, IMP *orig_out)
+{
+	if (orig_out != NULL && __atomic_load_n(orig_out, __ATOMIC_ACQUIRE) != NULL) {
+		return true;
+	}
+	Class cls = objc_getClass(cls_name);
+	if (cls == Nil) {
+		return false;
+	}
+	SEL sel = sel_registerName(sel_name);
+	Method m = is_class_method ? class_getClassMethod(cls, sel) : class_getInstanceMethod(cls, sel);
+	if (m == NULL) {
+		return false;
+	}
+	IMP cur = method_getImplementation(m);
+	if (cur == replacement) {
+		return true;
+	}
+	IMP prev = method_setImplementation(m, replacement);
+	if (orig_out != NULL) {
+		__atomic_store_n(orig_out, prev, __ATOMIC_RELEASE);
+	}
+	return prev != NULL;
+}
+
+static void
+hakios_dict_set_ci(NSMutableDictionary *dict, NSString *key, id value)
+{
+	if (dict == nil || key == nil || value == nil) {
+		return;
+	}
+	NSMutableArray *toRemove = nil;
+	for (id existing in dict) {
+		if ([existing isKindOfClass:[NSString class]] &&
+		    [(NSString *)existing caseInsensitiveCompare:key] == NSOrderedSame &&
+		    ![(NSString *)existing isEqualToString:key]) {
+			if (toRemove == nil) {
+				toRemove = [NSMutableArray arrayWithCapacity:2];
+			}
+			[toRemove addObject:existing];
+		}
+	}
+	if (toRemove != nil) {
+		[dict removeObjectsForKeys:toRemove];
+	}
+	dict[key] = value;
+}
+
+/* ============================================================================
+ * Module 1: Non-SEP Keychain Protection-Class Mapping (DYLD_INTERPOSE)
+ *   Catches direct Security.framework callers in apsd, com.apple.sbd, akd, etc.
+ *   Never modifies items with kSecAttrTokenID (Secure Enclave hardware keys).
+ * ============================================================================ */
+
+static _Thread_local int t_in_sec_item = 0;
+
+static CFDictionaryRef
+hakios_adjust_kc_dict(CFDictionaryRef dict)
+{
+	if (dict == NULL || CFGetTypeID(dict) != CFDictionaryGetTypeID()) {
+		return NULL;
+	}
+	if (CFDictionaryGetValue(dict, kSecAttrTokenID) != NULL) {
+		return NULL;
+	}
+	CFTypeRef ac = CFDictionaryGetValue(dict, kSecAttrAccessControl);
+	CFTypeRef acc = CFDictionaryGetValue(dict, kSecAttrAccessible);
+	bool is_akpu = (acc != NULL && CFGetTypeID(acc) == CFStringGetTypeID() &&
+	                CFEqual(acc, kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly));
+	if (ac == NULL && !is_akpu) {
+		return NULL;
+	}
+	CFMutableDictionaryRef copy = CFDictionaryCreateMutableCopy(NULL, 0, dict);
+	if (copy == NULL) {
+		return NULL;
+	}
+	if (ac != NULL) {
+		CFDictionaryRemoveValue(copy, kSecAttrAccessControl);
+	}
+	CFTypeRef syncVal = CFDictionaryGetValue(copy, kSecAttrSynchronizable);
+	bool is_sync = (syncVal != NULL && CFEqual(syncVal, kCFBooleanTrue));
+	CFDictionarySetValue(copy, kSecAttrAccessible,
+	    is_sync ? kSecAttrAccessibleAfterFirstUnlock : kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly);
+	return copy;
+}
+
+static OSStatus
+hakios_SecItemAdd(CFDictionaryRef attributes, CFTypeRef *result)
+{
+	if (g_disabled || !g_needs_kc_interpose || t_in_sec_item > 0) {
+		return SecItemAdd(attributes, result);
+	}
+	t_in_sec_item++;
+	CFDictionaryRef adj = hakios_adjust_kc_dict(attributes);
+	OSStatus st = SecItemAdd(adj != NULL ? adj : attributes, result);
+	if (adj != NULL) {
+		CFRelease(adj);
+	}
+	t_in_sec_item--;
+	return st;
+}
+
+static OSStatus
+hakios_SecItemUpdate(CFDictionaryRef query, CFDictionaryRef attributesToUpdate)
+{
+	if (g_disabled || !g_needs_kc_interpose || t_in_sec_item > 0) {
+		return SecItemUpdate(query, attributesToUpdate);
+	}
+	t_in_sec_item++;
+	CFDictionaryRef adj = hakios_adjust_kc_dict(attributesToUpdate);
+	OSStatus st = SecItemUpdate(query, adj != NULL ? adj : attributesToUpdate);
+	if (adj != NULL) {
+		CFRelease(adj);
+	}
+	t_in_sec_item--;
+	return st;
+}
+
+HAKIOS_DYLD_INTERPOSE(hakios_SecItemAdd, SecItemAdd);
+HAKIOS_DYLD_INTERPOSE(hakios_SecItemUpdate, SecItemUpdate);
+
+/* ============================================================================
+ * Module 2: Loopback Anisette-v3 Client, BAA Exemption & GSA/iCloud Alignment
+ * ============================================================================ */
+
+static pthread_mutex_t g_ani_mu = PTHREAD_MUTEX_INITIALIZER;
+static char g_ani_url_cached[256] = "";
+static int64_t g_ani_url_checked_ms = 0LL;
+static NSDictionary *g_ani_hdrs_cached = nil;
+static int64_t g_ani_hdrs_cached_ms = 0LL;
+
+static bool
+hakios_read_anisette_url(char *out, size_t cap)
+{
+	if (g_disabled || !g_icloud_on) {
+		return false;
+	}
+	int64_t now = hakios_monotonic_ms();
+	pthread_mutex_lock(&g_ani_mu);
+	if (g_ani_url_checked_ms != 0LL && (now - g_ani_url_checked_ms) < HAKIOS_AUTH_RETRY_TTL_MS) {
+		bool ok = (g_ani_url_cached[0] != '\0');
+		if (ok && out != NULL && cap > 0u) {
+			strlcpy(out, g_ani_url_cached, cap);
+		}
+		pthread_mutex_unlock(&g_ani_mu);
+		return ok;
+	}
+	pthread_mutex_unlock(&g_ani_mu);
+
+	char url_buf[256];
+	url_buf[0] = '\0';
+	if (!hakios_file_exists_nofollow(HAKIOS_AUTH_DISABLE_PATH)) {
+		int fd = hakios_open_retry(HAKIOS_AUTH_ANISETTE_URL_PATH,
+		    O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+		if (fd >= 0) {
+			struct stat st;
+			if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 && st.st_size < 512) {
+				char raw[512];
+				ssize_t n = read(fd, raw, sizeof(raw) - 1u);
+				if (n > 0) {
+					raw[n] = '\0';
+					(void)rw_anisette_sanitize_url(raw, url_buf, sizeof(url_buf));
+				}
+			}
+			close(fd);
+		} else if (errno == ENOENT) {
+			strlcpy(url_buf, HAKIOS_AUTH_DEFAULT_ANISETTE, sizeof(url_buf));
+		}
+	}
+
+	pthread_mutex_lock(&g_ani_mu);
+	strlcpy(g_ani_url_cached, url_buf, sizeof(g_ani_url_cached));
+	g_ani_url_checked_ms = now;
+	bool ok = (g_ani_url_cached[0] != '\0');
+	if (ok && out != NULL && cap > 0u) {
+		strlcpy(out, g_ani_url_cached, cap);
+	}
+	pthread_mutex_unlock(&g_ani_mu);
+	return ok;
+}
+
+static bool
+hakios_is_gsa_url(NSURL *url)
+{
+	if (url == nil) return false;
+	return hakios_is_gsa_host(url.scheme.UTF8String, url.host.UTF8String);
+}
+
+static bool
+hakios_is_icloud_https_url(NSURL *url)
+{
+	if (url == nil) return false;
+	return hakios_is_icloud_https_host(url.scheme.UTF8String, url.host.UTF8String);
+}
+
+static bool
+hakios_is_icloud_content_url(NSURL *url)
+{
+	if (url == nil) return false;
+	return hakios_is_icloud_content_host(url.host.UTF8String);
+}
+
+static NSDictionary *
+hakios_loopback_anisette_get(const char *override_path, bool bypass_cache)
+{
+	char url_str[256];
+	if (!hakios_read_anisette_url(url_str, sizeof(url_str))) {
+		return nil;
+	}
+	int64_t now = hakios_monotonic_ms();
+	if (!bypass_cache && override_path == NULL) {
+		pthread_mutex_lock(&g_ani_mu);
+		if (g_ani_hdrs_cached != nil && (now - g_ani_hdrs_cached_ms) < HAKIOS_AUTH_ANISETTE_TTL_MS) {
+			NSDictionary *copy = g_ani_hdrs_cached;
+			pthread_mutex_unlock(&g_ani_mu);
+			return copy;
+		}
+		pthread_mutex_unlock(&g_ani_mu);
+	}
+
+	char host[128], path[128];
+	uint16_t port = 0;
+	if (!rw_anisette_parse_http_endpoint(url_str, host, sizeof(host), &port, path, sizeof(path)) ||
+	    !rw_anisette_is_loopback_url(url_str)) {
+		return nil;
+	}
+	const char *req_path = (override_path != NULL && override_path[0] == '/') ? override_path : path;
+
+	int fd = socket(AF_INET, SOCK_STREAM, 0);
+	if (fd < 0) {
+		hakios_say("anisette socket() failed errno=%d", errno);
+		return nil;
+	}
+	int one = 1;
+	(void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+	struct timeval rcv_tv = { .tv_sec = 25, .tv_usec = 0 };
+	struct timeval snd_tv = { .tv_sec = 4, .tv_usec = 0 };
+	(void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rcv_tv, sizeof(rcv_tv));
+	(void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &snd_tv, sizeof(snd_tv));
+
+	struct sockaddr_in sa;
+	memset(&sa, 0, sizeof(sa));
+	sa.sin_len = sizeof(sa);
+	sa.sin_family = AF_INET;
+	sa.sin_port = htons(port);
+	sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+	int64_t t0 = hakios_monotonic_ms();
+	if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+		int e = errno;
+		close(fd);
+		hakios_say("anisette connect 127.0.0.1:%u failed errno=%d (%s)", (unsigned)port, e, strerror(e));
+		return nil;
+	}
+	char req[384];
+	int req_len = snprintf(req, sizeof(req),
+	    "GET %s HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nConnection: close\r\n\r\n",
+	    req_path, (unsigned)port);
+	if (req_len <= 0 || send(fd, req, (size_t)req_len, 0) != req_len) {
+		int e = errno;
+		close(fd);
+		hakios_say("anisette send failed errno=%d", e);
+		return nil;
+	}
+
+	char resp[8192];
+	size_t total = 0u;
+	int last_err = 0;
+	while (total + 1u < sizeof(resp)) {
+		ssize_t r = recv(fd, resp + total, sizeof(resp) - 1u - total, 0);
+		if (r < 0 && errno == EINTR) continue;
+		if (r < 0) { last_err = errno; break; }
+		if (r == 0) break;
+		total += (size_t)r;
+	}
+	close(fd);
+	resp[total] = '\0';
+	int64_t elapsed = hakios_monotonic_ms() - t0;
+
+	char *body = strstr(resp, "\r\n\r\n");
+	if (body == NULL) {
+		hakios_say("anisette GET %s bad/empty resp (bytes=%zu errno=%d %lldms)",
+		    req_path, total, last_err, (long long)elapsed);
+		return nil;
+	}
+	char status_line[64];
+	size_t slen = 0;
+	while (slen + 1u < sizeof(status_line) && resp[slen] != '\0' && resp[slen] != '\r' && resp[slen] != '\n') {
+		status_line[slen] = resp[slen];
+		slen++;
+	}
+	status_line[slen] = '\0';
+	body += 4;
+	size_t body_len = total - (size_t)(body - resp);
+	if (body_len < 2u) {
+		hakios_say("anisette GET %s short body (%s, %lldms)", req_path, status_line, (long long)elapsed);
+		return nil;
+	}
+
+	NSData *jsonData = [NSData dataWithBytes:body length:body_len];
+	id parsed = [NSJSONSerialization JSONObjectWithData:jsonData options:0 error:nil];
+	if (![parsed isKindOfClass:[NSDictionary class]]) {
+		hakios_say("anisette GET %s non-JSON (%s, %lldms)", req_path, status_line, (long long)elapsed);
+		return nil;
+	}
+	NSDictionary *dict = (NSDictionary *)parsed;
+	if (![dict[@"X-Apple-I-MD-M"] isKindOfClass:[NSString class]] ||
+	    ![dict[@"X-Apple-I-MD"] isKindOfClass:[NSString class]]) {
+		hakios_say("anisette GET %s missing MD keys (%s, %lldms)", req_path, status_line, (long long)elapsed);
+		return nil;
+	}
+
+	static int s_ok_logged = 0;
+	if (__atomic_add_fetch(&s_ok_logged, 1, __ATOMIC_RELAXED) <= 3) {
+		hakios_say("anisette GET %s OK (%lldms, gsaCi=%d gsaDevId=%d)",
+		    req_path, (long long)elapsed,
+		    dict[@"X-Hakios-GSA-Client-Info"] != nil ? 1 : 0,
+		    dict[@"X-Hakios-GSA-Device-Id"] != nil ? 1 : 0);
+	}
+
+	pthread_mutex_lock(&g_ani_mu);
+	g_ani_hdrs_cached = [dict copy];
+	g_ani_hdrs_cached_ms = hakios_monotonic_ms();
+	pthread_mutex_unlock(&g_ani_mu);
+	return g_ani_hdrs_cached;
+}
+
+static NSDictionary *
+hakios_fetch_anisette_headers(void)
+{
+	return hakios_loopback_anisette_get(NULL, false);
+}
+
+static bool
+hakios_reprovision_anisette(void)
+{
+	return hakios_loopback_anisette_get("/reprovision", true) != nil;
+}
+
+static NSString *
+hakios_gsa_client_info(NSDictionary *hdrs)
+{
+	id v = hdrs[@"X-Hakios-GSA-Client-Info"] ?: hdrs[@"X-UniXNU-GSA-Client-Info"] ?: hdrs[@"X-MMe-Client-Info"];
+	return ([v isKindOfClass:[NSString class]] && [(NSString *)v length] > 0) ? (NSString *)v : nil;
+}
+
+static NSString *
+hakios_gsa_device_id(NSDictionary *hdrs)
+{
+	id v = hdrs[@"X-Hakios-GSA-Device-Id"] ?: hdrs[@"X-UniXNU-GSA-Device-Id"] ?: hdrs[@"X-Mme-Device-Id"];
+	return ([v isKindOfClass:[NSString class]] && [(NSString *)v length] > 0) ? (NSString *)v : nil;
+}
+
+static id
+hakios_build_ak_anisette_data(NSDictionary *hdrs)
+{
+	if (hdrs == nil) return nil;
+	Class cls = objc_getClass("AKAnisetteData");
+	if (cls == Nil) return nil;
+	id obj = ((id (*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("alloc"));
+	obj = ((id (*)(id, SEL))objc_msgSend)(obj, sel_registerName("init"));
+	if (obj == nil) return nil;
+
+	NSString *mid = hdrs[@"X-Apple-I-MD-M"];
+	NSString *otp = hdrs[@"X-Apple-I-MD"];
+	NSString *rinfoStr = [hdrs[@"X-Apple-I-MD-RINFO"] description];
+	uint64_t rinfo = rw_anisette_parse_rinfo(rinfoStr.UTF8String);
+	if ([obj respondsToSelector:sel_registerName("setMachineID:")]) {
+		((void (*)(id, SEL, id))objc_msgSend)(obj, sel_registerName("setMachineID:"), mid);
+	}
+	if ([obj respondsToSelector:sel_registerName("setOneTimePassword:")]) {
+		((void (*)(id, SEL, id))objc_msgSend)(obj, sel_registerName("setOneTimePassword:"), otp);
+	}
+	if ([obj respondsToSelector:sel_registerName("setRoutingInfo:")]) {
+		((void (*)(id, SEL, uint64_t))objc_msgSend)(obj, sel_registerName("setRoutingInfo:"), rinfo);
+	}
+	return obj;
+}
+
+static bool
+hakios_hdr_is_internal(const char *k)
+{
+	if (k == NULL) return true;
+	return strncmp(k, "X-Hakios-", 9) == 0 ||
+	       strncmp(k, "X-UniXNU-", 9) == 0 ||
+	       strncmp(k, "X-Redwood-", 10) == 0;
+}
+
+static id
+hakios_build_ak_attestation_data(NSDictionary *hdrs)
+{
+	if (hdrs == nil) return nil;
+	Class cls = objc_getClass("AKAttestationData");
+	if (cls == Nil) return nil;
+	NSMutableDictionary *attDict = [NSMutableDictionary dictionaryWithCapacity:4];
+	static NSString *const kAttKeys[] = {
+		@"X-Apple-I-MD", @"X-Apple-I-MD-M", @"X-Apple-I-MD-RINFO", @"X-Apple-I-MD-LU"
+	};
+	for (size_t i = 0; i < sizeof(kAttKeys) / sizeof(kAttKeys[0]); i++) {
+		id v = hdrs[kAttKeys[i]];
+		if ([v isKindOfClass:[NSString class]] && [(NSString *)v length] > 0) {
+			attDict[kAttKeys[i]] = v;
+		}
+	}
+	if (attDict[@"X-Apple-I-MD"] == nil || attDict[@"X-Apple-I-MD-M"] == nil) return nil;
+	id allocObj = ((id (*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("alloc"));
+	return allocObj != nil
+	    ? ((id (*)(id, SEL, id))objc_msgSend)(allocObj, sel_registerName("initWithDictionary:"), attDict)
+	    : nil;
+}
+
+static bool
+hakios_baa_has_mid_otp(id obj)
+{
+	if (obj == nil) return false;
+	SEL midSel = sel_registerName("machineID");
+	SEL otpSel = sel_registerName("oneTimePassword");
+	if (![obj respondsToSelector:midSel] || ![obj respondsToSelector:otpSel]) return false;
+	id mid = ((id (*)(id, SEL))objc_msgSend)(obj, midSel);
+	id otp = ((id (*)(id, SEL))objc_msgSend)(obj, otpSel);
+	return [mid isKindOfClass:[NSString class]] && [(NSString *)mid length] > 0 &&
+	       [otp isKindOfClass:[NSString class]] && [(NSString *)otp length] > 0;
+}
+
+static void
+hakios_baa_fill_from_hdrs(id baa, NSDictionary *hdrs)
+{
+	if (baa == nil || hdrs == nil) return;
+	id midObj = hdrs[@"X-Apple-I-MD-M"];
+	id otpObj = hdrs[@"X-Apple-I-MD"];
+	if (![midObj isKindOfClass:[NSString class]] || [(NSString *)midObj length] == 0 ||
+	    ![otpObj isKindOfClass:[NSString class]] || [(NSString *)otpObj length] == 0) {
+		return;
+	}
+	NSString *rinfoStr = [hdrs[@"X-Apple-I-MD-RINFO"] description];
+	uint64_t rinfo = rw_anisette_parse_rinfo(rinfoStr != nil ? rinfoStr.UTF8String : NULL);
+	if ([baa respondsToSelector:sel_registerName("setMachineID:")]) {
+		((void (*)(id, SEL, id))objc_msgSend)(baa, sel_registerName("setMachineID:"), midObj);
+	}
+	if ([baa respondsToSelector:sel_registerName("setOneTimePassword:")]) {
+		((void (*)(id, SEL, id))objc_msgSend)(baa, sel_registerName("setOneTimePassword:"), otpObj);
+	}
+	if ([baa respondsToSelector:sel_registerName("setRoutingInfo:")]) {
+		((void (*)(id, SEL, uint64_t))objc_msgSend)(baa, sel_registerName("setRoutingInfo:"), rinfo);
+	}
+	if ([baa respondsToSelector:sel_registerName("setClientOrHostExcludesBAA:")]) {
+		((void (*)(id, SEL, BOOL))objc_msgSend)(baa, sel_registerName("setClientOrHostExcludesBAA:"), YES);
+	}
+}
+
+static id
+hakios_build_ak_baa_attestation_data(NSDictionary *hdrs)
+{
+	id akd = hakios_build_ak_anisette_data(hdrs);
+	if (akd == nil) return nil;
+	Class cls = objc_getClass("AKBAAAttestationData");
+	if (cls == Nil) return nil;
+	id allocObj = ((id (*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("alloc"));
+	id baa = allocObj != nil ? ((id (*)(id, SEL))objc_msgSend)(allocObj, sel_registerName("init")) : nil;
+	if (baa == nil) return nil;
+	SEL updSel = sel_registerName("updateFromAnisetteData:");
+	if ([baa respondsToSelector:updSel]) {
+		((void (*)(id, SEL, id))objc_msgSend)(baa, updSel, akd);
+	} else {
+		hakios_baa_fill_from_hdrs(baa, hdrs);
+	}
+	if ([baa respondsToSelector:sel_registerName("setClientOrHostExcludesBAA:")]) {
+		((void (*)(id, SEL, BOOL))objc_msgSend)(baa, sel_registerName("setClientOrHostExcludesBAA:"), YES);
+	}
+	return baa;
+}
+
+static _Thread_local int t_in_baa_hook = 0;
+
+static void (*orig_baa_update_from_anisette)(id, SEL, id);
+static void
+hook_baa_update_from_anisette(id self, SEL _cmd, id anisetteData)
+{
+	void (*fn)(id, SEL, id) = __atomic_load_n(&orig_baa_update_from_anisette, __ATOMIC_ACQUIRE);
+	char url[256];
+	if (t_in_baa_hook > 0 || !hakios_read_anisette_url(url, sizeof(url))) {
+		if (fn != NULL) fn(self, _cmd, anisetteData);
+		return;
+	}
+	t_in_baa_hook++;
+	NSDictionary *hdrs = nil;
+	id useData = anisetteData;
+	if (!hakios_baa_has_mid_otp(useData)) {
+		hdrs = hakios_fetch_anisette_headers();
+		id made = hakios_build_ak_anisette_data(hdrs);
+		if (made != nil) useData = made;
+	}
+	if (fn != NULL) fn(self, _cmd, useData);
+	if (!hakios_baa_has_mid_otp(self)) {
+		if (hdrs == nil) hdrs = hakios_fetch_anisette_headers();
+		hakios_baa_fill_from_hdrs(self, hdrs);
+	}
+	t_in_baa_hook--;
+}
+
+static void (*orig_baa_encode_with_coder)(id, SEL, id);
+static void
+hook_baa_encode_with_coder(id self, SEL _cmd, id coder)
+{
+	void (*fn)(id, SEL, id) = __atomic_load_n(&orig_baa_encode_with_coder, __ATOMIC_ACQUIRE);
+	char url[256];
+	if (t_in_baa_hook == 0 && hakios_read_anisette_url(url, sizeof(url))) {
+		t_in_baa_hook++;
+		if (!hakios_baa_has_mid_otp(self)) {
+			hakios_baa_fill_from_hdrs(self, hakios_fetch_anisette_headers());
+		}
+		t_in_baa_hook--;
+	}
+	if (fn != NULL) fn(self, _cmd, coder);
+}
+
+static NSDictionary *(*orig_baa_all_headers)(id, SEL);
+static NSDictionary *
+hook_baa_all_headers(id self, SEL _cmd)
+{
+	NSDictionary *(*fn)(id, SEL) = __atomic_load_n(&orig_baa_all_headers, __ATOMIC_ACQUIRE);
+	char url[256];
+	if (t_in_baa_hook > 0 || !hakios_read_anisette_url(url, sizeof(url))) {
+		return fn != NULL ? fn(self, _cmd) : nil;
+	}
+	t_in_baa_hook++;
+	NSDictionary *hdrs = nil;
+	if (!hakios_baa_has_mid_otp(self)) {
+		hdrs = hakios_fetch_anisette_headers();
+		hakios_baa_fill_from_hdrs(self, hdrs);
+	}
+	NSDictionary *origDict = fn != NULL ? fn(self, _cmd) : nil;
+	bool origIsDict = [origDict isKindOfClass:[NSDictionary class]];
+	bool hasMd = origIsDict && [origDict[@"X-Apple-I-MD"] isKindOfClass:[NSString class]] &&
+	             [(NSString *)origDict[@"X-Apple-I-MD"] length] > 0;
+	bool hasMdm = origIsDict && [origDict[@"X-Apple-I-MD-M"] isKindOfClass:[NSString class]] &&
+	              [(NSString *)origDict[@"X-Apple-I-MD-M"] length] > 0;
+	bool hasRinfo = origIsDict && origDict[@"X-Apple-I-MD-RINFO"] != nil;
+	NSDictionary *result = origDict;
+	if (!origIsDict || !hasMd || !hasMdm || !hasRinfo) {
+		if (hdrs == nil) hdrs = hakios_fetch_anisette_headers();
+		if (hdrs != nil) {
+			NSMutableDictionary *merged = origIsDict
+			    ? [NSMutableDictionary dictionaryWithDictionary:origDict]
+			    : [NSMutableDictionary dictionaryWithCapacity:hdrs.count];
+			for (NSString *k in hdrs) {
+				if (![k isKindOfClass:[NSString class]] || hakios_hdr_is_internal(k.UTF8String)) continue;
+				id v = hdrs[k];
+				if ([v isKindOfClass:[NSString class]] && [(NSString *)v length] > 0) {
+					merged[k] = v;
+				}
+			}
+			static int s_baa_hdr_logged = 0;
+			if (__atomic_add_fetch(&s_baa_hdr_logged, 1, __ATOMIC_RELAXED) <= 4) {
+				hakios_say("AKBAAAttestationData allHeaders merged (orig=%d)", origIsDict ? 1 : 0);
+			}
+			result = [merged copy];
+		}
+	}
+	t_in_baa_hook--;
+	return result;
+}
+
+static void
+hakios_apply_gsa_identity_to_request(NSMutableURLRequest *req, bool include_md)
+{
+	if (req == nil || ![req isKindOfClass:[NSMutableURLRequest class]]) return;
+	NSURL *url = req.URL;
+	bool is_gsa = hakios_is_gsa_url(url);
+	bool is_icloud = hakios_is_icloud_https_url(url);
+	if (!is_gsa && !is_icloud) return;
+
+	NSDictionary *hdrs = hakios_fetch_anisette_headers();
+	if (hdrs == nil) return;
+
+	NSString *mid = hdrs[@"X-Apple-I-MD-M"];
+	NSString *otp = hdrs[@"X-Apple-I-MD"];
+	NSString *lu = hdrs[@"X-Apple-I-MD-LU"];
+	NSString *rinfo = [hdrs[@"X-Apple-I-MD-RINFO"] description];
+	NSString *gsaClient = hakios_gsa_client_info(hdrs);
+	NSString *gsaDevId = hakios_gsa_device_id(hdrs);
+
+	if (include_md) {
+		if (mid.length > 0) [req setValue:mid forHTTPHeaderField:@"X-Apple-I-MD-M"];
+		if (otp.length > 0) [req setValue:otp forHTTPHeaderField:@"X-Apple-I-MD"];
+		if (rinfo.length > 0) [req setValue:rinfo forHTTPHeaderField:@"X-Apple-I-MD-RINFO"];
+	}
+	if (lu.length > 0) {
+		[req setValue:lu forHTTPHeaderField:@"X-Apple-I-MD-LU"];
+	}
+	if (gsaClient.length > 0) {
+		[req setValue:gsaClient forHTTPHeaderField:@"X-MMe-Client-Info"];
+	}
+	if (gsaDevId.length > 0) {
+		[req setValue:gsaDevId forHTTPHeaderField:@"X-Mme-Device-Id"];
+		[req setValue:gsaDevId forHTTPHeaderField:@"X-Apple-I-Provisioning-Device-Id"];
+		if (is_icloud) {
+			[req setValue:gsaDevId forHTTPHeaderField:@"Device-UDID"];
+			[req setValue:gsaDevId forHTTPHeaderField:@"X-Apple-Device-Id"];
+			if ([req valueForHTTPHeaderField:@"X-Client-UDID"] != nil) {
+				[req setValue:gsaDevId forHTTPHeaderField:@"X-Client-UDID"];
+			}
+		}
+	}
+}
+
+/* --- AKNativeAnisetteService --- */
+
+static void (*orig_nat_fetch_anisette)(id, SEL, BOOL, void (^)(id, NSError *));
+static void
+hook_nat_fetch_anisette(id self, SEL _cmd, BOOL shouldProvision, void (^completion)(id, NSError *))
+{
+	char url[256];
+	if (completion != nil && hakios_read_anisette_url(url, sizeof(url))) {
+		void (^cb)(id, NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			id data = hakios_build_ak_anisette_data(hakios_fetch_anisette_headers());
+			if (data != nil) { cb(data, nil); return; }
+			void (*fn)(id, SEL, BOOL, void (^)(id, NSError *)) =
+			    __atomic_load_n(&orig_nat_fetch_anisette, __ATOMIC_ACQUIRE);
+			if (fn != NULL) fn(self, _cmd, shouldProvision, cb);
+			else cb(nil, nil);
+		});
+		return;
+	}
+	void (*fn)(id, SEL, BOOL, void (^)(id, NSError *)) =
+	    __atomic_load_n(&orig_nat_fetch_anisette, __ATOMIC_ACQUIRE);
+	if (fn != NULL) fn(self, _cmd, shouldProvision, completion);
+}
+
+static void (*orig_nat_prov)(id, SEL, void (^)(BOOL, NSError *));
+static void
+hook_nat_prov(id self, SEL _cmd, void (^completion)(BOOL, NSError *))
+{
+	char url[256];
+	if (completion != nil && hakios_read_anisette_url(url, sizeof(url))) {
+		void (^cb)(BOOL, NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			cb(hakios_fetch_anisette_headers() != nil ? YES : NO, nil);
+		});
+		return;
+	}
+	void (*fn)(id, SEL, void (^)(BOOL, NSError *)) = __atomic_load_n(&orig_nat_prov, __ATOMIC_ACQUIRE);
+	if (fn != NULL) fn(self, _cmd, completion);
+}
+
+static void (*orig_nat_sync)(id, SEL, id, void (^)(BOOL, NSError *));
+static void
+hook_nat_sync(id self, SEL _cmd, id simData, void (^completion)(BOOL, NSError *))
+{
+	char url[256];
+	if (completion != nil && hakios_read_anisette_url(url, sizeof(url))) {
+		/* Never call /reprovision during sync: rotating MID mid-login breaks SRP/PET. */
+		void (^cb)(BOOL, NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			cb(YES, nil);
+		});
+		return;
+	}
+	void (*fn)(id, SEL, id, void (^)(BOOL, NSError *)) = __atomic_load_n(&orig_nat_sync, __ATOMIC_ACQUIRE);
+	if (fn != NULL) fn(self, _cmd, simData, completion);
+}
+
+static void (*orig_nat_erase)(id, SEL, void (^)(BOOL, NSError *));
+static void
+hook_nat_erase(id self, SEL _cmd, void (^completion)(BOOL, NSError *))
+{
+	char url[256];
+	if (completion != nil && hakios_read_anisette_url(url, sizeof(url))) {
+		void (^cb)(BOOL, NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			(void)hakios_reprovision_anisette();
+			cb(YES, nil);
+		});
+		return;
+	}
+	void (*fn)(id, SEL, void (^)(BOOL, NSError *)) = __atomic_load_n(&orig_nat_erase, __ATOMIC_ACQUIRE);
+	if (fn != NULL) fn(self, _cmd, completion);
+}
+
+static BOOL (*orig_nat_vm_baa_exempt)(id, SEL);
+static BOOL
+hook_nat_vm_baa_exempt(id self, SEL _cmd)
+{
+	char url[256];
+	if (hakios_read_anisette_url(url, sizeof(url))) return YES;
+	BOOL (*fn)(id, SEL) = __atomic_load_n(&orig_nat_vm_baa_exempt, __ATOMIC_ACQUIRE);
+	return fn != NULL ? fn(self, _cmd) : NO;
+}
+
+static void (*orig_nat_legacy)(id, SEL, id, void (^)(id, NSError *));
+static void
+hook_nat_legacy(id self, SEL _cmd, id dsid, void (^completion)(id, NSError *))
+{
+	char url[256];
+	if (completion != nil && hakios_read_anisette_url(url, sizeof(url))) {
+		void (^cb)(id, NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			id data = hakios_build_ak_anisette_data(hakios_fetch_anisette_headers());
+			if (data != nil) { cb(data, nil); return; }
+			void (*fn)(id, SEL, id, void (^)(id, NSError *)) = __atomic_load_n(&orig_nat_legacy, __ATOMIC_ACQUIRE);
+			if (fn != NULL) fn(self, _cmd, dsid, cb);
+			else cb(nil, nil);
+		});
+		return;
+	}
+	void (*fn)(id, SEL, id, void (^)(id, NSError *)) = __atomic_load_n(&orig_nat_legacy, __ATOMIC_ACQUIRE);
+	if (fn != NULL) fn(self, _cmd, dsid, completion);
+}
+
+static void (*orig_nat_att_req)(id, SEL, id, void (^)(id, NSError *));
+static void
+hook_nat_att_req(id self, SEL _cmd, id reqData, void (^completion)(id, NSError *))
+{
+	char url[256];
+	if (completion != nil && hakios_read_anisette_url(url, sizeof(url))) {
+		void (^cb)(id, NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			id baa = hakios_build_ak_baa_attestation_data(hakios_fetch_anisette_headers());
+			static int s_nat_att = 0;
+			if (__atomic_add_fetch(&s_nat_att, 1, __ATOMIC_RELAXED) <= 6) {
+				hakios_say("AKNativeAnisetteService fetchAttestationData -> baa=%d", baa != nil ? 1 : 0);
+			}
+			if (baa != nil) { cb(baa, nil); return; }
+			void (*fn)(id, SEL, id, void (^)(id, NSError *)) = __atomic_load_n(&orig_nat_att_req, __ATOMIC_ACQUIRE);
+			if (fn != NULL) fn(self, _cmd, reqData, cb);
+			else cb(nil, nil);
+		});
+		return;
+	}
+	void (*fn)(id, SEL, id, void (^)(id, NSError *)) = __atomic_load_n(&orig_nat_att_req, __ATOMIC_ACQUIRE);
+	if (fn != NULL) fn(self, _cmd, reqData, completion);
+}
+
+/* --- BAA Exemption (AKDevice + AKStrongDeviceIdentitySigner) --- */
+
+static BOOL (*orig_ak_device_strong_id)(id, SEL);
+static BOOL
+hook_ak_device_strong_id(id self, SEL _cmd)
+{
+	char url[256];
+	if (hakios_read_anisette_url(url, sizeof(url))) return NO;
+	BOOL (*fn)(id, SEL) = __atomic_load_n(&orig_ak_device_strong_id, __ATOMIC_ACQUIRE);
+	return fn != NULL ? fn(self, _cmd) : NO;
+}
+
+static void (*orig_ak_should_exclude_baa)(id, SEL, id, id, void (^)(BOOL, NSError *));
+static void
+hook_ak_should_exclude_baa(id self, SEL _cmd, id procName, id hostName, void (^completion)(BOOL, NSError *))
+{
+	char url[256];
+	if (hakios_read_anisette_url(url, sizeof(url))) {
+		if (completion != nil) {
+			void (^cb)(BOOL, NSError *) = [completion copy];
+			dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+				cb(YES, nil);
+			});
+		}
+		return;
+	}
+	void (*fn)(id, SEL, id, id, void (^)(BOOL, NSError *)) =
+	    __atomic_load_n(&orig_ak_should_exclude_baa, __ATOMIC_ACQUIRE);
+	if (fn != NULL) fn(self, _cmd, procName, hostName, completion);
+}
+
+/* --- AKAnisetteProvisioningService (akd XPC delegate) --- */
+
+static void (*orig_svc_fetch)(id, SEL, id, BOOL, void (^)(id, NSError *));
+static void
+hook_svc_fetch(id self, SEL _cmd, id ctx, BOOL prov, void (^completion)(id, NSError *))
+{
+	char url[256];
+	if (completion != nil && hakios_read_anisette_url(url, sizeof(url))) {
+		void (^cb)(id, NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			id data = hakios_build_ak_anisette_data(hakios_fetch_anisette_headers());
+			if (data != nil) { cb(data, nil); return; }
+			void (*fn)(id, SEL, id, BOOL, void (^)(id, NSError *)) =
+			    __atomic_load_n(&orig_svc_fetch, __ATOMIC_ACQUIRE);
+			if (fn != NULL) fn(self, _cmd, ctx, prov, cb);
+			else cb(nil, nil);
+		});
+		return;
+	}
+	void (*fn)(id, SEL, id, BOOL, void (^)(id, NSError *)) = __atomic_load_n(&orig_svc_fetch, __ATOMIC_ACQUIRE);
+	if (fn != NULL) fn(self, _cmd, ctx, prov, completion);
+}
+
+static void (*orig_svc_fetch_dev)(id, SEL, BOOL, id, void (^)(id, NSError *));
+static void
+hook_svc_fetch_dev(id self, SEL _cmd, BOOL prov, id device, void (^completion)(id, NSError *))
+{
+	char url[256];
+	if (completion != nil && hakios_read_anisette_url(url, sizeof(url))) {
+		void (^cb)(id, NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			id data = hakios_build_ak_anisette_data(hakios_fetch_anisette_headers());
+			if (data != nil) { cb(data, nil); return; }
+			void (*fn)(id, SEL, BOOL, id, void (^)(id, NSError *)) =
+			    __atomic_load_n(&orig_svc_fetch_dev, __ATOMIC_ACQUIRE);
+			if (fn != NULL) fn(self, _cmd, prov, device, cb);
+			else cb(nil, nil);
+		});
+		return;
+	}
+	void (*fn)(id, SEL, BOOL, id, void (^)(id, NSError *)) =
+	    __atomic_load_n(&orig_svc_fetch_dev, __ATOMIC_ACQUIRE);
+	if (fn != NULL) fn(self, _cmd, prov, device, completion);
+}
+
+static void (*orig_svc_prov_ctx)(id, SEL, id, void (^)(BOOL, NSError *));
+static void
+hook_svc_prov_ctx(id self, SEL _cmd, id ctx, void (^completion)(BOOL, NSError *))
+{
+	char url[256];
+	if (completion != nil && hakios_read_anisette_url(url, sizeof(url))) {
+		void (^cb)(BOOL, NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			cb(hakios_fetch_anisette_headers() != nil ? YES : NO, nil);
+		});
+		return;
+	}
+	void (*fn)(id, SEL, id, void (^)(BOOL, NSError *)) = __atomic_load_n(&orig_svc_prov_ctx, __ATOMIC_ACQUIRE);
+	if (fn != NULL) fn(self, _cmd, ctx, completion);
+}
+
+static void (*orig_svc_prov_dev)(id, SEL, id, void (^)(BOOL, NSError *));
+static void
+hook_svc_prov_dev(id self, SEL _cmd, id dev, void (^completion)(BOOL, NSError *))
+{
+	char url[256];
+	if (completion != nil && hakios_read_anisette_url(url, sizeof(url))) {
+		void (^cb)(BOOL, NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			cb(hakios_fetch_anisette_headers() != nil ? YES : NO, nil);
+		});
+		return;
+	}
+	void (*fn)(id, SEL, id, void (^)(BOOL, NSError *)) = __atomic_load_n(&orig_svc_prov_dev, __ATOMIC_ACQUIRE);
+	if (fn != NULL) fn(self, _cmd, dev, completion);
+}
+
+static void (*orig_svc_sync_ctx)(id, SEL, id, id, void (^)(BOOL, NSError *));
+static void
+hook_svc_sync_ctx(id self, SEL _cmd, id ctx, id simData, void (^completion)(BOOL, NSError *))
+{
+	char url[256];
+	if (completion != nil && hakios_read_anisette_url(url, sizeof(url))) {
+		void (^cb)(BOOL, NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			cb(YES, nil);
+		});
+		return;
+	}
+	void (*fn)(id, SEL, id, id, void (^)(BOOL, NSError *)) = __atomic_load_n(&orig_svc_sync_ctx, __ATOMIC_ACQUIRE);
+	if (fn != NULL) fn(self, _cmd, ctx, simData, completion);
+}
+
+static void (*orig_svc_sync_dev)(id, SEL, id, id, void (^)(BOOL, NSError *));
+static void
+hook_svc_sync_dev(id self, SEL _cmd, id simData, id dev, void (^completion)(BOOL, NSError *))
+{
+	char url[256];
+	if (completion != nil && hakios_read_anisette_url(url, sizeof(url))) {
+		void (^cb)(BOOL, NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			cb(YES, nil);
+		});
+		return;
+	}
+	void (*fn)(id, SEL, id, id, void (^)(BOOL, NSError *)) = __atomic_load_n(&orig_svc_sync_dev, __ATOMIC_ACQUIRE);
+	if (fn != NULL) fn(self, _cmd, simData, dev, completion);
+}
+
+static void (*orig_svc_erase_dev)(id, SEL, id, void (^)(BOOL, NSError *));
+static void
+hook_svc_erase_dev(id self, SEL _cmd, id dev, void (^completion)(BOOL, NSError *))
+{
+	char url[256];
+	if (completion != nil && hakios_read_anisette_url(url, sizeof(url))) {
+		void (^cb)(BOOL, NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			(void)hakios_reprovision_anisette();
+			cb(YES, nil);
+		});
+		return;
+	}
+	void (*fn)(id, SEL, id, void (^)(BOOL, NSError *)) = __atomic_load_n(&orig_svc_erase_dev, __ATOMIC_ACQUIRE);
+	if (fn != NULL) fn(self, _cmd, dev, completion);
+}
+
+static void (*orig_svc_reset_id)(id, SEL, void (^)(NSError *));
+static void
+hook_svc_reset_id(id self, SEL _cmd, void (^completion)(NSError *))
+{
+	char url[256];
+	if (completion != nil && hakios_read_anisette_url(url, sizeof(url))) {
+		void (^cb)(NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			(void)hakios_reprovision_anisette();
+			cb(nil);
+		});
+		return;
+	}
+	void (*fn)(id, SEL, void (^)(NSError *)) = __atomic_load_n(&orig_svc_reset_id, __ATOMIC_ACQUIRE);
+	if (fn != NULL) fn(self, _cmd, completion);
+}
+
+static void (*orig_svc_set_time_adj)(id, SEL, id, void (^)(uint64_t, NSError *));
+static void
+hook_svc_set_time_adj(id self, SEL _cmd, id serverTime, void (^completion)(uint64_t, NSError *))
+{
+	char url[256];
+	if (completion != nil && hakios_read_anisette_url(url, sizeof(url))) {
+		void (^cb)(uint64_t, NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			cb(1ULL, nil);
+		});
+		return;
+	}
+	void (*fn)(id, SEL, id, void (^)(uint64_t, NSError *)) =
+	    __atomic_load_n(&orig_svc_set_time_adj, __ATOMIC_ACQUIRE);
+	if (fn != NULL) fn(self, _cmd, serverTime, completion);
+}
+
+static void (*orig_svc_refresh_baa)(id, SEL, void (^)(NSError *));
+static void
+hook_svc_refresh_baa(id self, SEL _cmd, void (^completion)(NSError *))
+{
+	char url[256];
+	if (completion != nil && hakios_read_anisette_url(url, sizeof(url))) {
+		void (^cb)(NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			cb(nil);
+		});
+		return;
+	}
+	void (*fn)(id, SEL, void (^)(NSError *)) = __atomic_load_n(&orig_svc_refresh_baa, __ATOMIC_ACQUIRE);
+	if (fn != NULL) fn(self, _cmd, completion);
+}
+
+static void (*orig_svc_legacy_dev)(id, SEL, id, id, void (^)(id, NSError *));
+static void
+hook_svc_legacy_dev(id self, SEL _cmd, id dsid, id device, void (^completion)(id, NSError *))
+{
+	char url[256];
+	if (completion != nil && hakios_read_anisette_url(url, sizeof(url))) {
+		void (^cb)(id, NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			id data = hakios_build_ak_anisette_data(hakios_fetch_anisette_headers());
+			if (data != nil) { cb(data, nil); return; }
+			void (*fn)(id, SEL, id, id, void (^)(id, NSError *)) = __atomic_load_n(&orig_svc_legacy_dev, __ATOMIC_ACQUIRE);
+			if (fn != NULL) fn(self, _cmd, dsid, device, cb);
+			else cb(nil, nil);
+		});
+		return;
+	}
+	void (*fn)(id, SEL, id, id, void (^)(id, NSError *)) = __atomic_load_n(&orig_svc_legacy_dev, __ATOMIC_ACQUIRE);
+	if (fn != NULL) fn(self, _cmd, dsid, device, completion);
+}
+
+static void (*orig_svc_legacy_ctx)(id, SEL, id, id, void (^)(id, NSError *));
+static void
+hook_svc_legacy_ctx(id self, SEL _cmd, id ctx, id dsid, void (^completion)(id, NSError *))
+{
+	char url[256];
+	if (completion != nil && hakios_read_anisette_url(url, sizeof(url))) {
+		void (^cb)(id, NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			id data = hakios_build_ak_anisette_data(hakios_fetch_anisette_headers());
+			if (data != nil) { cb(data, nil); return; }
+			void (*fn)(id, SEL, id, id, void (^)(id, NSError *)) = __atomic_load_n(&orig_svc_legacy_ctx, __ATOMIC_ACQUIRE);
+			if (fn != NULL) fn(self, _cmd, ctx, dsid, cb);
+			else cb(nil, nil);
+		});
+		return;
+	}
+	void (*fn)(id, SEL, id, id, void (^)(id, NSError *)) = __atomic_load_n(&orig_svc_legacy_ctx, __ATOMIC_ACQUIRE);
+	if (fn != NULL) fn(self, _cmd, ctx, dsid, completion);
+}
+
+static void (*orig_svc_att_req)(id, SEL, id, void (^)(id, NSError *));
+static void
+hook_svc_att_req(id self, SEL _cmd, id reqData, void (^completion)(id, NSError *))
+{
+	char url[256];
+	if (completion != nil && hakios_read_anisette_url(url, sizeof(url))) {
+		void (^cb)(id, NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			id baa = hakios_build_ak_baa_attestation_data(hakios_fetch_anisette_headers());
+			static int s_svc_att = 0;
+			if (__atomic_add_fetch(&s_svc_att, 1, __ATOMIC_RELAXED) <= 6) {
+				hakios_say("AKAnisetteProvisioningService attestationDataForRequestData -> baa=%d", baa != nil ? 1 : 0);
+			}
+			if (baa != nil) { cb(baa, nil); return; }
+			void (*fn)(id, SEL, id, void (^)(id, NSError *)) = __atomic_load_n(&orig_svc_att_req, __ATOMIC_ACQUIRE);
+			if (fn != NULL) fn(self, _cmd, reqData, cb);
+			else cb(nil, nil);
+		});
+		return;
+	}
+	void (*fn)(id, SEL, id, void (^)(id, NSError *)) = __atomic_load_n(&orig_svc_att_req, __ATOMIC_ACQUIRE);
+	if (fn != NULL) fn(self, _cmd, reqData, completion);
+}
+
+static void (*orig_svc_att_dev)(id, SEL, id, id, void (^)(id, NSError *));
+static void
+hook_svc_att_dev(id self, SEL _cmd, id device, id req, void (^completion)(id, NSError *))
+{
+	char url[256];
+	if (completion != nil && hakios_read_anisette_url(url, sizeof(url))) {
+		void (^cb)(id, NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			id att = hakios_build_ak_attestation_data(hakios_fetch_anisette_headers());
+			static int s_svc_attd = 0;
+			if (__atomic_add_fetch(&s_svc_attd, 1, __ATOMIC_RELAXED) <= 6) {
+				hakios_say("AKAnisetteProvisioningService attestationDataForDevice -> att=%d", att != nil ? 1 : 0);
+			}
+			if (att != nil) { cb(att, nil); return; }
+			void (*fn)(id, SEL, id, id, void (^)(id, NSError *)) = __atomic_load_n(&orig_svc_att_dev, __ATOMIC_ACQUIRE);
+			if (fn != NULL) fn(self, _cmd, device, req, cb);
+			else cb(nil, nil);
+		});
+		return;
+	}
+	void (*fn)(id, SEL, id, id, void (^)(id, NSError *)) = __atomic_load_n(&orig_svc_att_dev, __ATOMIC_ACQUIRE);
+	if (fn != NULL) fn(self, _cmd, device, req, completion);
+}
+
+/* --- AKAnisetteProvisioningController --- */
+
+static id (*orig_apc_data_err)(id, SEL, NSError *__autoreleasing *);
+static id
+hook_apc_data_err(id self, SEL _cmd, NSError *__autoreleasing *error)
+{
+	char url[256];
+	if (hakios_read_anisette_url(url, sizeof(url))) {
+		id data = hakios_build_ak_anisette_data(hakios_fetch_anisette_headers());
+		if (data != nil) {
+			if (error != NULL) *error = nil;
+			return data;
+		}
+	}
+	id (*fn)(id, SEL, NSError *__autoreleasing *) = __atomic_load_n(&orig_apc_data_err, __ATOMIC_ACQUIRE);
+	return fn != NULL ? fn(self, _cmd, error) : nil;
+}
+
+static void (*orig_apc_data_comp)(id, SEL, void (^)(id, NSError *));
+static void
+hook_apc_data_comp(id self, SEL _cmd, void (^completion)(id, NSError *))
+{
+	char url[256];
+	if (completion != nil && hakios_read_anisette_url(url, sizeof(url))) {
+		void (^cb)(id, NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			id data = hakios_build_ak_anisette_data(hakios_fetch_anisette_headers());
+			if (data != nil) { cb(data, nil); return; }
+			void (*fn)(id, SEL, void (^)(id, NSError *)) = __atomic_load_n(&orig_apc_data_comp, __ATOMIC_ACQUIRE);
+			if (fn != NULL) fn(self, _cmd, cb);
+			else cb(nil, nil);
+		});
+		return;
+	}
+	void (*fn)(id, SEL, void (^)(id, NSError *)) = __atomic_load_n(&orig_apc_data_comp, __ATOMIC_ACQUIRE);
+	if (fn != NULL) fn(self, _cmd, completion);
+}
+
+static id (*orig_apc_req_err)(id, SEL, id, NSError *__autoreleasing *);
+static id
+hook_apc_req_err(id self, SEL _cmd, id req, NSError *__autoreleasing *error)
+{
+	char url[256];
+	if (hakios_read_anisette_url(url, sizeof(url))) {
+		id data = hakios_build_ak_anisette_data(hakios_fetch_anisette_headers());
+		if (data != nil) {
+			if (error != NULL) *error = nil;
+			return data;
+		}
+	}
+	id (*fn)(id, SEL, id, NSError *__autoreleasing *) = __atomic_load_n(&orig_apc_req_err, __ATOMIC_ACQUIRE);
+	return fn != NULL ? fn(self, _cmd, req, error) : nil;
+}
+
+static void (*orig_apc_req_comp)(id, SEL, id, void (^)(id, NSError *));
+static void
+hook_apc_req_comp(id self, SEL _cmd, id req, void (^completion)(id, NSError *))
+{
+	char url[256];
+	if (completion != nil && hakios_read_anisette_url(url, sizeof(url))) {
+		void (^cb)(id, NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			id data = hakios_build_ak_anisette_data(hakios_fetch_anisette_headers());
+			if (data != nil) { cb(data, nil); return; }
+			void (*fn)(id, SEL, id, void (^)(id, NSError *)) = __atomic_load_n(&orig_apc_req_comp, __ATOMIC_ACQUIRE);
+			if (fn != NULL) fn(self, _cmd, req, cb);
+			else cb(nil, nil);
+		});
+		return;
+	}
+	void (*fn)(id, SEL, id, void (^)(id, NSError *)) = __atomic_load_n(&orig_apc_req_comp, __ATOMIC_ACQUIRE);
+	if (fn != NULL) fn(self, _cmd, req, completion);
+}
+
+static id (*orig_apc_fetch_err)(id, SEL, BOOL, NSError *__autoreleasing *);
+static id
+hook_apc_fetch_err(id self, SEL _cmd, BOOL prov, NSError *__autoreleasing *error)
+{
+	char url[256];
+	if (hakios_read_anisette_url(url, sizeof(url))) {
+		id data = hakios_build_ak_anisette_data(hakios_fetch_anisette_headers());
+		if (data != nil) {
+			if (error != NULL) *error = nil;
+			return data;
+		}
+	}
+	id (*fn)(id, SEL, BOOL, NSError *__autoreleasing *) = __atomic_load_n(&orig_apc_fetch_err, __ATOMIC_ACQUIRE);
+	return fn != NULL ? fn(self, _cmd, prov, error) : nil;
+}
+
+static void (*orig_apc_fetch_comp)(id, SEL, BOOL, void (^)(id, NSError *));
+static void
+hook_apc_fetch_comp(id self, SEL _cmd, BOOL prov, void (^completion)(id, NSError *))
+{
+	char url[256];
+	if (completion != nil && hakios_read_anisette_url(url, sizeof(url))) {
+		void (^cb)(id, NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			id data = hakios_build_ak_anisette_data(hakios_fetch_anisette_headers());
+			if (data != nil) { cb(data, nil); return; }
+			void (*fn)(id, SEL, BOOL, void (^)(id, NSError *)) =
+			    __atomic_load_n(&orig_apc_fetch_comp, __ATOMIC_ACQUIRE);
+			if (fn != NULL) fn(self, _cmd, prov, cb);
+			else cb(nil, nil);
+		});
+		return;
+	}
+	void (*fn)(id, SEL, BOOL, void (^)(id, NSError *)) = __atomic_load_n(&orig_apc_fetch_comp, __ATOMIC_ACQUIRE);
+	if (fn != NULL) fn(self, _cmd, prov, completion);
+}
+
+static void (*orig_apc_set_time_adj)(id, SEL, id, void (^)(NSError *));
+static void
+hook_apc_set_time_adj(id self, SEL _cmd, id serverTime, void (^completion)(NSError *))
+{
+	char url[256];
+	if (completion != nil && hakios_read_anisette_url(url, sizeof(url))) {
+		void (^cb)(NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			cb(nil);
+		});
+		return;
+	}
+	void (*fn)(id, SEL, id, void (^)(NSError *)) = __atomic_load_n(&orig_apc_set_time_adj, __ATOMIC_ACQUIRE);
+	if (fn != NULL) fn(self, _cmd, serverTime, completion);
+}
+
+static id (*orig_apc_ifetch_err)(id, SEL, BOOL, NSError *__autoreleasing *);
+static id
+hook_apc_ifetch_err(id self, SEL _cmd, BOOL prov, NSError *__autoreleasing *error)
+{
+	char url[256];
+	if (hakios_read_anisette_url(url, sizeof(url))) {
+		id data = hakios_build_ak_anisette_data(hakios_fetch_anisette_headers());
+		if (data != nil) {
+			if (error != NULL) *error = nil;
+			return data;
+		}
+	}
+	id (*fn)(id, SEL, BOOL, NSError *__autoreleasing *) = __atomic_load_n(&orig_apc_ifetch_err, __ATOMIC_ACQUIRE);
+	return fn != NULL ? fn(self, _cmd, prov, error) : nil;
+}
+
+static void (*orig_apc_ifetch_comp)(id, SEL, BOOL, void (^)(id, NSError *));
+static void
+hook_apc_ifetch_comp(id self, SEL _cmd, BOOL prov, void (^completion)(id, NSError *))
+{
+	char url[256];
+	if (completion != nil && hakios_read_anisette_url(url, sizeof(url))) {
+		void (^cb)(id, NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			id data = hakios_build_ak_anisette_data(hakios_fetch_anisette_headers());
+			if (data != nil) { cb(data, nil); return; }
+			void (*fn)(id, SEL, BOOL, void (^)(id, NSError *)) =
+			    __atomic_load_n(&orig_apc_ifetch_comp, __ATOMIC_ACQUIRE);
+			if (fn != NULL) fn(self, _cmd, prov, cb);
+			else cb(nil, nil);
+		});
+		return;
+	}
+	void (*fn)(id, SEL, BOOL, void (^)(id, NSError *)) = __atomic_load_n(&orig_apc_ifetch_comp, __ATOMIC_ACQUIRE);
+	if (fn != NULL) fn(self, _cmd, prov, completion);
+}
+
+static void (*orig_apc_legacy_comp)(id, SEL, id, void (^)(id, NSError *));
+static void
+hook_apc_legacy_comp(id self, SEL _cmd, id dsid, void (^completion)(id, NSError *))
+{
+	char url[256];
+	if (completion != nil && hakios_read_anisette_url(url, sizeof(url))) {
+		void (^cb)(id, NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			id data = hakios_build_ak_anisette_data(hakios_fetch_anisette_headers());
+			if (data != nil) { cb(data, nil); return; }
+			void (*fn)(id, SEL, id, void (^)(id, NSError *)) = __atomic_load_n(&orig_apc_legacy_comp, __ATOMIC_ACQUIRE);
+			if (fn != NULL) fn(self, _cmd, dsid, cb);
+			else cb(nil, nil);
+		});
+		return;
+	}
+	void (*fn)(id, SEL, id, void (^)(id, NSError *)) = __atomic_load_n(&orig_apc_legacy_comp, __ATOMIC_ACQUIRE);
+	if (fn != NULL) fn(self, _cmd, dsid, completion);
+}
+
+static void (*orig_apc_sync_comp)(id, SEL, id, void (^)(BOOL, NSError *));
+static void
+hook_apc_sync_comp(id self, SEL _cmd, id simData, void (^completion)(BOOL, NSError *))
+{
+	char url[256];
+	if (completion != nil && hakios_read_anisette_url(url, sizeof(url))) {
+		void (^cb)(BOOL, NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			cb(YES, nil);
+		});
+		return;
+	}
+	void (*fn)(id, SEL, id, void (^)(BOOL, NSError *)) = __atomic_load_n(&orig_apc_sync_comp, __ATOMIC_ACQUIRE);
+	if (fn != NULL) fn(self, _cmd, simData, completion);
+}
+
+static void (*orig_apc_erase_comp)(id, SEL, void (^)(BOOL, NSError *));
+static void
+hook_apc_erase_comp(id self, SEL _cmd, void (^completion)(BOOL, NSError *))
+{
+	char url[256];
+	if (completion != nil && hakios_read_anisette_url(url, sizeof(url))) {
+		void (^cb)(BOOL, NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			(void)hakios_reprovision_anisette();
+			cb(YES, nil);
+		});
+		return;
+	}
+	void (*fn)(id, SEL, void (^)(BOOL, NSError *)) = __atomic_load_n(&orig_apc_erase_comp, __ATOMIC_ACQUIRE);
+	if (fn != NULL) fn(self, _cmd, completion);
+}
+
+static void (*orig_apc_reset_id)(id, SEL, void (^)(NSError *));
+static void
+hook_apc_reset_id(id self, SEL _cmd, void (^completion)(NSError *))
+{
+	char url[256];
+	if (completion != nil && hakios_read_anisette_url(url, sizeof(url))) {
+		void (^cb)(NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			(void)hakios_reprovision_anisette();
+			cb(nil);
+		});
+		return;
+	}
+	void (*fn)(id, SEL, void (^)(NSError *)) = __atomic_load_n(&orig_apc_reset_id, __ATOMIC_ACQUIRE);
+	if (fn != NULL) fn(self, _cmd, completion);
+}
+
+static void (*orig_apc_refresh_baa)(id, SEL, void (^)(NSError *));
+static void
+hook_apc_refresh_baa(id self, SEL _cmd, void (^completion)(NSError *))
+{
+	char url[256];
+	if (completion != nil && hakios_read_anisette_url(url, sizeof(url))) {
+		void (^cb)(NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			cb(nil);
+		});
+		return;
+	}
+	void (*fn)(id, SEL, void (^)(NSError *)) = __atomic_load_n(&orig_apc_refresh_baa, __ATOMIC_ACQUIRE);
+	if (fn != NULL) fn(self, _cmd, completion);
+}
+
+static void (*orig_apc_prov_comp)(id, SEL, void (^)(BOOL, NSError *));
+static void
+hook_apc_prov_comp(id self, SEL _cmd, void (^completion)(BOOL, NSError *))
+{
+	char url[256];
+	if (completion != nil && hakios_read_anisette_url(url, sizeof(url))) {
+		void (^cb)(BOOL, NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			cb(hakios_fetch_anisette_headers() != nil ? YES : NO, nil);
+		});
+		return;
+	}
+	void (*fn)(id, SEL, void (^)(BOOL, NSError *)) = __atomic_load_n(&orig_apc_prov_comp, __ATOMIC_ACQUIRE);
+	if (fn != NULL) fn(self, _cmd, completion);
+}
+
+/* --- AKAppleIDPushHelperService (akd APNs fast-nil, cmd=100 guard, optional token file) --- */
+
+static NSData *(*orig_ak_public_aps_token)(id, SEL);
+static _Thread_local int t_in_ak_aps_probe = 0;
+
+static NSData *
+hook_ak_public_aps_token(id self, SEL _cmd)
+{
+	NSData *(*fn)(id, SEL) = __atomic_load_n(&orig_ak_public_aps_token, __ATOMIC_ACQUIRE);
+	if (g_disabled || !g_icloud_on || t_in_ak_aps_probe > 0 || self == nil) {
+		return fn != NULL ? fn(self, _cmd) : nil;
+	}
+	Class cls = object_getClass(self);
+	Ivar q_ivar = cls != Nil ? class_getInstanceVariable(cls, "_pushServiceQueue") : NULL;
+	Ivar conn_ivar = cls != Nil ? class_getInstanceVariable(cls, "_apsConnection") : NULL;
+	if (q_ivar == NULL || conn_ivar == NULL || ivar_getOffset(q_ivar) <= 0 || ivar_getOffset(conn_ivar) <= 0) {
+		return fn != NULL ? fn(self, _cmd) : nil;
+	}
+	id q_obj = object_getIvar(self, q_ivar);
+	if (q_obj == nil) return fn != NULL ? fn(self, _cmd) : nil;
+
+	dispatch_queue_t q = (dispatch_queue_t)q_obj;
+	__block bool has_conn = false;
+	__block bool has_tok = false;
+	SEL pub_sel = sel_registerName("publicToken");
+
+	t_in_ak_aps_probe++;
+	const char *cur_lbl = dispatch_queue_get_label(DISPATCH_CURRENT_QUEUE_LABEL);
+	const char *q_lbl = dispatch_queue_get_label(q);
+	if (cur_lbl != NULL && q_lbl != NULL && q_lbl[0] != '\0' && strcmp(cur_lbl, q_lbl) == 0) {
+		id conn = object_getIvar(self, conn_ivar);
+		has_conn = (conn != nil);
+		if (conn != nil && [conn respondsToSelector:pub_sel]) {
+			has_tok = (((NSData *(*)(id, SEL))objc_msgSend)(conn, pub_sel) != nil);
+		}
+	} else {
+		dispatch_sync(q, ^{
+			id conn = object_getIvar(self, conn_ivar);
+			has_conn = (conn != nil);
+			if (conn != nil && [conn respondsToSelector:pub_sel]) {
+				has_tok = (((NSData *(*)(id, SEL))objc_msgSend)(conn, pub_sel) != nil);
+			}
+		});
+	}
+	t_in_ak_aps_probe--;
+
+	if (has_conn && !has_tok) {
+		return nil;
+	}
+	return fn != NULL ? fn(self, _cmd) : nil;
+}
+
+static BOOL (*orig_ak_should_process_push)(id, SEL, id, id);
+static BOOL
+hook_ak_should_process_push(id self, SEL _cmd, id message, id account)
+{
+	if (g_is_akd && g_icloud_on && !g_disabled && message != nil) {
+		SEL cmd_sel = sel_registerName("command");
+		if ([message respondsToSelector:cmd_sel]) {
+			NSUInteger cmd = ((NSUInteger (*)(id, SEL))objc_msgSend)(message, cmd_sel);
+			/* Suppress ONLY cmd=100 (AKPushMessageCommandShowLoginCode) which calls non-SEP adid. */
+			if (cmd == 100u) {
+				hakios_say("suppressed 2FA login-code push cmd=100");
+				return NO;
+			}
+		}
+	}
+	BOOL (*fn)(id, SEL, id, id) = __atomic_load_n(&orig_ak_should_process_push, __ATOMIC_ACQUIRE);
+	return fn != NULL ? fn(self, _cmd, message, account) : NO;
+}
+
+static pthread_mutex_t g_apns_tok_mu = PTHREAD_MUTEX_INITIALIZER;
+static int64_t g_apns_tok_checked_ms = 0LL;
+static char g_apns_tok_cached[HAKIOS_APNS_TOKEN_MAX_HEX + 1u] = "";
+
+static bool
+hakios_read_apns_token_file(char *out, size_t cap)
+{
+	int64_t now = hakios_monotonic_ms();
+	pthread_mutex_lock(&g_apns_tok_mu);
+	if (g_apns_tok_checked_ms != 0LL && (now - g_apns_tok_checked_ms) < HAKIOS_AUTH_RETRY_TTL_MS) {
+		bool ok = (g_apns_tok_cached[0] != '\0');
+		if (ok && out != NULL && cap > 0u) strlcpy(out, g_apns_tok_cached, cap);
+		pthread_mutex_unlock(&g_apns_tok_mu);
+		return ok;
+	}
+	pthread_mutex_unlock(&g_apns_tok_mu);
+
+	char tok[HAKIOS_APNS_TOKEN_MAX_HEX + 1u];
+	tok[0] = '\0';
+	int fd = hakios_open_retry(HAKIOS_AUTH_APNS_TOKEN_PATH, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+	if (fd >= 0) {
+		struct stat st;
+		if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+		    (st.st_mode & (S_IWGRP | S_IWOTH)) == 0 &&
+		    st.st_size >= (off_t)HAKIOS_APNS_TOKEN_MIN_HEX && st.st_size <= HAKIOS_APNS_TOKEN_MAX_BYTES) {
+			char raw[257];
+			ssize_t n = read(fd, raw, 256);
+			if (n > 0) {
+				raw[n] = '\0';
+				(void)hakios_apns_parse_token_hex(raw, tok, sizeof(tok));
+			}
+		}
+		close(fd);
+	}
+
+	pthread_mutex_lock(&g_apns_tok_mu);
+	strlcpy(g_apns_tok_cached, tok, sizeof(g_apns_tok_cached));
+	g_apns_tok_checked_ms = now;
+	bool ok = (g_apns_tok_cached[0] != '\0');
+	if (ok && out != NULL && cap > 0u) strlcpy(out, g_apns_tok_cached, cap);
+	pthread_mutex_unlock(&g_apns_tok_mu);
+	return ok;
+}
+
+static NSString *(*orig_ak_public_aps_token_string)(id, SEL);
+static NSString *
+hook_ak_public_aps_token_string(id self, SEL _cmd)
+{
+	if (!g_disabled && g_icloud_on) {
+		char tok[HAKIOS_APNS_TOKEN_MAX_HEX + 1u];
+		if (hakios_read_apns_token_file(tok, sizeof(tok))) {
+			NSString *nsTok = [NSString stringWithUTF8String:tok];
+			if (nsTok.length >= HAKIOS_APNS_TOKEN_MIN_HEX) {
+				return nsTok;
+			}
+		}
+	}
+	NSString *(*fn)(id, SEL) = __atomic_load_n(&orig_ak_public_aps_token_string, __ATOMIC_ACQUIRE);
+	return fn != NULL ? fn(self, _cmd) : nil;
+}
+
+/* --- AIASSession GSA 4-tuple & Request.cpd alignment (akd only) --- */
+
+static id (*orig_aias_req_with_url)(id, SEL, id, id, id, id, id, id, id, id);
+static _Thread_local int t_in_aias_hook = 0;
+
+static id
+hook_aias_request_with_url(id self, SEL _cmd, id url, id data, id clientInfo,
+                           id proxiedClientInfo, id companionClientInfo,
+                           id teamId, id clientId, id additionalHeaders)
+{
+	id (*fn)(id, SEL, id, id, id, id, id, id, id, id) =
+	    __atomic_load_n(&orig_aias_req_with_url, __ATOMIC_ACQUIRE);
+	id effData = data;
+	id effClientInfo = clientInfo;
+	id effAddHdrs = additionalHeaders;
+
+	if (t_in_aias_hook == 0 && g_is_akd && g_icloud_on && !g_disabled &&
+	    [url isKindOfClass:[NSURL class]]) {
+		NSURL *u = (NSURL *)url;
+		bool is_gsa = hakios_is_gsa_url(u);
+		const char *opCstr = "none";
+		if ([data isKindOfClass:[NSDictionary class]]) {
+			id oObj = [(NSDictionary *)data objectForKey:@"o"];
+			if ([oObj isKindOfClass:[NSString class]] && [(NSString *)oObj UTF8String] != NULL) {
+				opCstr = [(NSString *)oObj UTF8String];
+			}
+		}
+		static int s_gsa_seen = 0;
+		if (__atomic_add_fetch(&s_gsa_seen, 1, __ATOMIC_RELAXED) <= 12) {
+			hakios_say("AIASSession %s%s (gsa=%d op=%.24s)",
+			    u.host.UTF8String ?: "?", u.path.UTF8String ?: "", is_gsa ? 1 : 0, opCstr);
+		}
+		if (is_gsa) {
+			t_in_aias_hook++;
+		NSDictionary *hdrs = hakios_fetch_anisette_headers();
+		NSString *gsaCi = hakios_gsa_client_info(hdrs);
+		NSString *gsaDevId = hakios_gsa_device_id(hdrs);
+		if (gsaCi != nil && gsaDevId != nil) {
+			effClientInfo = gsaCi;
+			NSMutableDictionary *mHdrs = [additionalHeaders isKindOfClass:[NSDictionary class]]
+			    ? [(NSDictionary *)additionalHeaders mutableCopy]
+			    : [NSMutableDictionary dictionaryWithCapacity:8];
+			hakios_dict_set_ci(mHdrs, @"X-MMe-Client-Info", gsaCi);
+			hakios_dict_set_ci(mHdrs, @"X-Mme-Device-Id", gsaDevId);
+			if (mHdrs[@"X-Apple-I-Provisioning-Device-Id"] != nil) {
+				hakios_dict_set_ci(mHdrs, @"X-Apple-I-Provisioning-Device-Id", gsaDevId);
+			}
+			static NSString *const kAniKeys[] = {
+				@"X-Apple-I-MD", @"X-Apple-I-MD-M", @"X-Apple-I-MD-RINFO", @"X-Apple-I-MD-LU",
+			};
+			for (size_t i = 0; i < sizeof(kAniKeys) / sizeof(kAniKeys[0]); i++) {
+				id v = hdrs[kAniKeys[i]];
+				if ([v isKindOfClass:[NSString class]] && [(NSString *)v length] > 0) {
+					hakios_dict_set_ci(mHdrs, kAniKeys[i], v);
+				}
+			}
+			effAddHdrs = [mHdrs copy];
+
+			if ([data isKindOfClass:[NSDictionary class]]) {
+				NSDictionary *dataDict = (NSDictionary *)data;
+				id cpdObj = dataDict[@"cpd"];
+				if ([cpdObj isKindOfClass:[NSDictionary class]]) {
+					NSMutableDictionary *mData = [dataDict mutableCopy];
+					NSMutableDictionary *mCpd = [(NSDictionary *)cpdObj mutableCopy];
+					hakios_dict_set_ci(mCpd, @"X-Mme-Device-Id", gsaDevId);
+					if (mCpd[@"X-MMe-Client-Info"] != nil) {
+						hakios_dict_set_ci(mCpd, @"X-MMe-Client-Info", gsaCi);
+					}
+					if (mCpd[@"X-Apple-I-Provisioning-Device-Id"] != nil) {
+						hakios_dict_set_ci(mCpd, @"X-Apple-I-Provisioning-Device-Id", gsaDevId);
+					}
+					for (size_t i = 0; i < sizeof(kAniKeys) / sizeof(kAniKeys[0]); i++) {
+						NSString *k = kAniKeys[i];
+						id v = hdrs[k];
+						if (![v isKindOfClass:[NSString class]] || [(NSString *)v length] == 0) continue;
+						if ([k isEqualToString:@"X-Apple-I-MD-RINFO"] && [mCpd[k] isKindOfClass:[NSNumber class]]) {
+							uint64_t rv = rw_anisette_parse_rinfo([(NSString *)v UTF8String]);
+							hakios_dict_set_ci(mCpd, k, @(rv));
+						} else {
+							hakios_dict_set_ci(mCpd, k, v);
+						}
+					}
+					mData[@"cpd"] = [mCpd copy];
+					effData = [mData copy];
+				}
+			}
+		}
+			t_in_aias_hook--;
+		}
+	}
+
+	return fn != NULL
+	    ? fn(self, _cmd, url, effData, effClientInfo, proxiedClientInfo,
+	         companionClientInfo, teamId, clientId, effAddHdrs)
+	    : nil;
+}
+
+/* ============================================================================
+ * Module 3: Optional Loopback Mac NAC Signer Bridge (AAAbsintheSigner)
+ *   Default OFF unless root-owned /private/var/db/hakios-auth/nac_signer.conf
+ *   configures 127.0.0.1:<port> + nonce (matching tools/apple-auth/macos_nac_relay.m).
+ * ============================================================================ */
+
+static pthread_mutex_t g_nac_conf_mu = PTHREAD_MUTEX_INITIALIZER;
+static int64_t g_nac_conf_cached_ms = 0LL;
+static hakios_nac_signer_conf_t g_nac_conf_cache;
+static pthread_mutex_t g_nac_cb_mu = PTHREAD_MUTEX_INITIALIZER;
+static int64_t g_nac_cb_open_until_ms = 0LL;
+static uint32_t g_nac_cb_fails = 0u;
+static uint64_t g_nac_req_seq = 0ULL;
+
+static void
+hakios_read_cached_nac_conf(hakios_nac_signer_conf_t *out)
+{
+	if (out == NULL) return;
+	memset(out, 0, sizeof(*out));
+	int64_t now = hakios_monotonic_ms();
+	pthread_mutex_lock(&g_nac_conf_mu);
+	if (g_nac_conf_cached_ms != 0LL && (now - g_nac_conf_cached_ms) < HAKIOS_NAC_CONF_CACHE_MS) {
+		*out = g_nac_conf_cache;
+		pthread_mutex_unlock(&g_nac_conf_mu);
+		return;
+	}
+	pthread_mutex_unlock(&g_nac_conf_mu);
+
+	hakios_nac_signer_conf_t parsed;
+	memset(&parsed, 0, sizeof(parsed));
+	int fd = hakios_open_retry(HAKIOS_AUTH_NAC_CONF_PATH, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+	if (fd >= 0) {
+		struct stat st;
+		if (fstat(fd, &st) == 0 &&
+		    hakios_nac_conf_validate_stat((uint32_t)st.st_mode, (uint32_t)st.st_uid, (int64_t)st.st_size)) {
+			char raw[HAKIOS_NAC_CONF_MAX_BYTES + 1];
+			ssize_t n;
+			do {
+				n = read(fd, raw, (size_t)HAKIOS_NAC_CONF_MAX_BYTES);
+			} while (n < 0 && errno == EINTR);
+			if (n > 0) {
+				raw[n] = '\0';
+				(void)hakios_nac_signer_parse_conf(raw, (size_t)n, &parsed);
+			}
+		}
+		close(fd);
+	}
+
+	pthread_mutex_lock(&g_nac_conf_mu);
+	g_nac_conf_cached_ms = now;
+	g_nac_conf_cache = parsed;
+	*out = parsed;
+	pthread_mutex_unlock(&g_nac_conf_mu);
+}
+
+static bool
+hakios_nac_cb_is_open(void)
+{
+	int64_t now = hakios_monotonic_ms();
+	pthread_mutex_lock(&g_nac_cb_mu);
+	bool open = (g_nac_cb_open_until_ms > now);
+	pthread_mutex_unlock(&g_nac_cb_mu);
+	return open;
+}
+
+static void
+hakios_nac_cb_ok(void)
+{
+	pthread_mutex_lock(&g_nac_cb_mu);
+	g_nac_cb_fails = 0u;
+	g_nac_cb_open_until_ms = 0LL;
+	pthread_mutex_unlock(&g_nac_cb_mu);
+}
+
+static void
+hakios_nac_cb_fail(void)
+{
+	int64_t now = hakios_monotonic_ms();
+	pthread_mutex_lock(&g_nac_cb_mu);
+	g_nac_cb_fails++;
+	int64_t backoff = (g_nac_cb_fails >= 3u) ? 15000LL : 2000LL;
+	g_nac_cb_open_until_ms = now + backoff;
+	pthread_mutex_unlock(&g_nac_cb_mu);
+}
+
+static bool
+hakios_nac_read_all(int fd, void *buf, size_t len)
+{
+	uint8_t *p = (uint8_t *)buf;
+	size_t off = 0u;
+	while (off < len) {
+		ssize_t nr = read(fd, p + off, len - off);
+		if (nr < 0 && errno == EINTR) continue;
+		if (nr <= 0) return false;
+		off += (size_t)nr;
+	}
+	return true;
+}
+
+static bool
+hakios_nac_write_all(int fd, const void *buf, size_t len)
+{
+	const uint8_t *p = (const uint8_t *)buf;
+	size_t off = 0u;
+	while (off < len) {
+		ssize_t nw = write(fd, p + off, len - off);
+		if (nw < 0 && errno == EINTR) continue;
+		if (nw <= 0) return false;
+		off += (size_t)nw;
+	}
+	return true;
+}
+
+static NSData *
+hakios_nac_bridge_sign(const hakios_nac_signer_conf_t *conf, NSData *body)
+{
+	if (conf == NULL || !conf->bridge_enabled || conf->port == 0u || conf->nonce[0] == '\0' ||
+	    body == nil || body.length == 0u || body.length > HAKIOS_NAC_MAX_BODY_BYTES) {
+		return nil;
+	}
+	int fd = socket(AF_INET, SOCK_STREAM, 0);
+	if (fd < 0) return nil;
+	int one = 1;
+	(void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+	int flags = fcntl(fd, F_GETFL, 0);
+	if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) {
+		close(fd);
+		return nil;
+	}
+
+	struct sockaddr_in addr;
+	memset(&addr, 0, sizeof(addr));
+	addr.sin_len = sizeof(addr);
+	addr.sin_family = AF_INET;
+	addr.sin_port = htons(conf->port);
+	addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+	int rc = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
+	if (rc != 0) {
+		if (errno != EINPROGRESS) { close(fd); return nil; }
+		struct pollfd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
+		int pr;
+		do { pr = poll(&pfd, 1, 2000); } while (pr < 0 && errno == EINTR);
+		int so_err = 0;
+		socklen_t so_len = sizeof(so_err);
+		if (pr <= 0 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &so_len) != 0 || so_err != 0) {
+			close(fd);
+			return nil;
+		}
+	}
+	if (fcntl(fd, F_SETFL, flags) != 0) { close(fd); return nil; }
+
+	struct timeval snd_tv = { 4, 0 }, rcv_tv = { 8, 0 };
+	(void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &snd_tv, sizeof(snd_tv));
+	(void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rcv_tv, sizeof(rcv_tv));
+
+	uint64_t req_id = __atomic_add_fetch(&g_nac_req_seq, 1ULL, __ATOMIC_RELAXED);
+	NSString *nonceStr = [NSString stringWithUTF8String:conf->nonce];
+	NSString *bodyEnc = [body base64EncodedStringWithOptions:0];
+	if (nonceStr == nil || bodyEnc == nil) { close(fd); return nil; }
+
+	NSDictionary *reqObj = @{
+		@"op": @"nac-sign",
+		@"nonce": nonceStr,
+		@"request": @(req_id),
+		@"body": bodyEnc,
+	};
+	NSData *wireReq = [NSJSONSerialization dataWithJSONObject:reqObj options:0 error:nil];
+	if (wireReq == nil || wireReq.length == 0u || wireReq.length > 1500000u) {
+		close(fd);
+		return nil;
+	}
+	uint32_t reqLenNet = htonl((uint32_t)wireReq.length);
+	if (!hakios_nac_write_all(fd, &reqLenNet, sizeof(reqLenNet)) ||
+	    !hakios_nac_write_all(fd, wireReq.bytes, wireReq.length)) {
+		close(fd);
+		return nil;
+	}
+
+	uint32_t repLenNet = 0u;
+	if (!hakios_nac_read_all(fd, &repLenNet, sizeof(repLenNet))) { close(fd); return nil; }
+	uint32_t repLen = ntohl(repLenNet);
+	if (repLen == 0u || repLen > HAKIOS_NAC_MAX_REPLY_BYTES) { close(fd); return nil; }
+
+	NSMutableData *wireRep = [NSMutableData dataWithLength:repLen];
+	if (wireRep == nil || !hakios_nac_read_all(fd, wireRep.mutableBytes, repLen)) {
+		close(fd);
+		return nil;
+	}
+	close(fd);
+
+	id parsed = [NSJSONSerialization JSONObjectWithData:wireRep options:0 error:nil];
+	if (![parsed isKindOfClass:[NSDictionary class]]) return nil;
+	NSDictionary *rep = (NSDictionary *)parsed;
+	if (![rep[@"nonce"] isKindOfClass:[NSString class]] || ![(NSString *)rep[@"nonce"] isEqualToString:nonceStr] ||
+	    ![rep[@"request"] isKindOfClass:[NSNumber class]] || [(NSNumber *)rep[@"request"] unsignedLongLongValue] != req_id ||
+	    ![rep[@"signature"] isKindOfClass:[NSString class]] || [(NSString *)rep[@"signature"] length] == 0u) {
+		return nil;
+	}
+	NSData *outSig = [[NSData alloc] initWithBase64EncodedString:(NSString *)rep[@"signature"] options:0];
+	if (outSig == nil || outSig.length == 0u || outSig.length > 16384u) return nil;
+	return outSig;
+}
+
+static void (*orig_aa_absinthe_signer_sig)(id, SEL, NSData *, void (^)(NSData *, NSError *));
+static void
+hook_aa_absinthe_signer_sig(id self, SEL _cmd, NSData *data, void (^completion)(NSData *, NSError *))
+{
+	void (*orig_fn)(id, SEL, NSData *, void (^)(NSData *, NSError *)) =
+	    __atomic_load_n(&orig_aa_absinthe_signer_sig, __ATOMIC_ACQUIRE);
+	hakios_nac_signer_conf_t conf;
+	hakios_read_cached_nac_conf(&conf);
+	size_t in_len = [data isKindOfClass:[NSData class]] ? (size_t)data.length : 0u;
+	static int s_nac_seen = 0;
+	if (__atomic_add_fetch(&s_nac_seen, 1, __ATOMIC_RELAXED) <= 5) {
+		hakios_say("AAAbsintheSigner requested (%zu B, bridge=%d)", in_len, conf.bridge_enabled ? 1 : 0);
+	}
+
+	if (conf.bridge_enabled && completion != nil &&
+	    [data isKindOfClass:[NSData class]] && in_len > 0u && in_len <= HAKIOS_NAC_MAX_BODY_BYTES &&
+	    !hakios_nac_cb_is_open()) {
+		void (^cb)(NSData *, NSError *) = [completion copy];
+		NSData *bodyCopy = [data copy];
+		hakios_nac_signer_conf_t confCopy = conf;
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			@autoreleasepool {
+				NSData *outSig = hakios_nac_bridge_sign(&confCopy, bodyCopy);
+				if (outSig != nil) {
+					hakios_nac_cb_ok();
+					if (confCopy.diag_enabled) {
+						hakios_say("NAC relay sign OK (in=%zuB sig=%luB)", in_len, (unsigned long)outSig.length);
+					}
+					cb(outSig, nil);
+					return;
+				}
+				hakios_nac_cb_fail();
+				if (confCopy.diag_enabled) {
+					hakios_say("NAC relay unavailable -> skipping local Absinthe");
+				}
+				cb(nil, nil);
+			}
+		});
+		return;
+	}
+
+	/* In ind (and other NAC-scoped daemons without a bridge), avoid -42184 local NAC failures. */
+	char ani_url[256];
+	if (completion != nil && strcmp(g_proc, "ind") == 0 && hakios_read_anisette_url(ani_url, sizeof(ani_url))) {
+		void (^cb)(NSData *, NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			cb(nil, nil);
+		});
+		return;
+	}
+
+	if (orig_fn != NULL && completion != nil) {
+		void (^orig_cb)(NSData *, NSError *) = [completion copy];
+		orig_fn(self, _cmd, data, ^(NSData *sigOut, NSError *errOut) {
+			static int s_nac_done = 0;
+			if (__atomic_add_fetch(&s_nac_done, 1, __ATOMIC_RELAXED) <= 6) {
+				const char *edom = (errOut != nil && errOut.domain != nil && errOut.domain.UTF8String != NULL)
+				    ? errOut.domain.UTF8String : "none";
+				hakios_say("AAAbsintheSigner orig done (in=%zuB sig=%luB err=%s:%ld)",
+				    in_len,
+				    [sigOut isKindOfClass:[NSData class]] ? (unsigned long)sigOut.length : 0UL,
+				    edom, errOut != nil ? (long)errOut.code : 0L);
+			}
+			orig_cb(sigOut, errOut);
+		});
+		return;
+	}
+
+	if (orig_fn != NULL) {
+		orig_fn(self, _cmd, data, completion);
+	}
+}
+
+static void (*orig_aa_login_acct_parse)(id, SEL, NSInteger, id);
+static void
+hook_aa_login_acct_parse(id self, SEL _cmd, NSInteger httpStatus, id responseBody)
+{
+	void (*fn)(id, SEL, NSInteger, id) = __atomic_load_n(&orig_aa_login_acct_parse, __ATOMIC_ACQUIRE);
+	if (fn != NULL) fn(self, _cmd, httpStatus, responseBody);
+	long plistSt = -9999L;
+	if ([responseBody isKindOfClass:[NSDictionary class]]) {
+		NSDictionary *rb = (NSDictionary *)responseBody;
+		id st = rb[@"status"] ?: rb[@"errorCode"] ?: rb[@"error"];
+		if ([st respondsToSelector:@selector(integerValue)]) {
+			plistSt = (long)[st integerValue];
+		}
+	}
+	static int s_aa_parse = 0;
+	if (__atomic_add_fetch(&s_aa_parse, 1, __ATOMIC_RELAXED) <= 8) {
+		hakios_say("AALoginAccountResponse http=%ld status=%ld", (long)httpStatus, plistSt);
+	}
+}
+
+/* --- AuthKit & AppleAccount Request Alignment (strictly GSA & HTTPS *.icloud.com) --- */
+
+static void (*orig_ak_sign_request)(id, SEL, NSMutableURLRequest *);
+static void
+hook_ak_sign_request(id self, SEL _cmd, NSMutableURLRequest *req)
+{
+	void (*fn)(id, SEL, NSMutableURLRequest *) = __atomic_load_n(&orig_ak_sign_request, __ATOMIC_ACQUIRE);
+	if (fn != NULL) fn(self, _cmd, req);
+	hakios_apply_gsa_identity_to_request(req, true);
+}
+
+static void (*orig_ak_add_ani_hdrs)(id, SEL);
+static void
+hook_ak_add_ani_hdrs(id self, SEL _cmd)
+{
+	void (*fn)(id, SEL) = __atomic_load_n(&orig_ak_add_ani_hdrs, __ATOMIC_ACQUIRE);
+	if (fn != NULL) fn(self, _cmd);
+	if ([self isKindOfClass:[NSMutableURLRequest class]]) {
+		hakios_apply_gsa_identity_to_request((NSMutableURLRequest *)self, true);
+	}
+}
+
+static void (*orig_ak_add_att_hdrs)(id, SEL);
+static void
+hook_ak_add_att_hdrs(id self, SEL _cmd)
+{
+	void (*fn)(id, SEL) = __atomic_load_n(&orig_ak_add_att_hdrs, __ATOMIC_ACQUIRE);
+	if (fn != NULL) fn(self, _cmd);
+	if ([self isKindOfClass:[NSMutableURLRequest class]]) {
+		hakios_apply_gsa_identity_to_request((NSMutableURLRequest *)self, true);
+	}
+}
+
+static void (*orig_ak_add_client_info_hdr)(id, SEL);
+static void
+hook_ak_add_client_info_hdr(id self, SEL _cmd)
+{
+	void (*fn)(id, SEL) = __atomic_load_n(&orig_ak_add_client_info_hdr, __ATOMIC_ACQUIRE);
+	if (fn != NULL) fn(self, _cmd);
+	if ([self isKindOfClass:[NSMutableURLRequest class]]) {
+		hakios_apply_gsa_identity_to_request((NSMutableURLRequest *)self, false);
+	}
+}
+
+static void (*orig_ak_add_dev_udid_hdr)(id, SEL);
+static void
+hook_ak_add_dev_udid_hdr(id self, SEL _cmd)
+{
+	void (*fn)(id, SEL) = __atomic_load_n(&orig_ak_add_dev_udid_hdr, __ATOMIC_ACQUIRE);
+	if (fn != NULL) fn(self, _cmd);
+	if ([self isKindOfClass:[NSMutableURLRequest class]]) {
+		hakios_apply_gsa_identity_to_request((NSMutableURLRequest *)self, false);
+	}
+}
+
+static void (*orig_ak_add_prov_udid_hdr)(id, SEL);
+static void
+hook_ak_add_prov_udid_hdr(id self, SEL _cmd)
+{
+	void (*fn)(id, SEL) = __atomic_load_n(&orig_ak_add_prov_udid_hdr, __ATOMIC_ACQUIRE);
+	if (fn != NULL) fn(self, _cmd);
+	if ([self isKindOfClass:[NSMutableURLRequest class]]) {
+		hakios_apply_gsa_identity_to_request((NSMutableURLRequest *)self, false);
+	}
+}
+
+static void (*orig_aa_add_devid_hdr)(id, SEL);
+static void
+hook_aa_add_devid_hdr(id self, SEL _cmd)
+{
+	void (*fn)(id, SEL) = __atomic_load_n(&orig_aa_add_devid_hdr, __ATOMIC_ACQUIRE);
+	if (fn != NULL) fn(self, _cmd);
+	if ([self isKindOfClass:[NSMutableURLRequest class]]) {
+		hakios_apply_gsa_identity_to_request((NSMutableURLRequest *)self, false);
+	}
+}
+
+static NSDictionary *(*orig_aa_dev_prov_info)(id, SEL);
+static NSDictionary *
+hook_aa_dev_prov_info(id self, SEL _cmd)
+{
+	char url[256];
+	if (hakios_read_anisette_url(url, sizeof(url))) {
+		NSDictionary *hdrs = hakios_fetch_anisette_headers();
+		NSString *mid = [hdrs[@"X-Apple-I-MD-M"] isKindOfClass:[NSString class]] ? hdrs[@"X-Apple-I-MD-M"] : nil;
+		NSString *otp = [hdrs[@"X-Apple-I-MD"] isKindOfClass:[NSString class]] ? hdrs[@"X-Apple-I-MD"] : nil;
+		if (mid.length > 0 && otp.length > 0) {
+			return @{ @"mid_data": mid, @"otp_data": otp };
+		}
+	}
+	NSDictionary *(*fn)(id, SEL) = __atomic_load_n(&orig_aa_dev_prov_info, __ATOMIC_ACQUIRE);
+	return fn != NULL ? fn(self, _cmd) : nil;
+}
+
+static bool
+hakios_nac_bridge_is_configured(void)
+{
+	if (!hakios_proc_wants_nac_hooks(g_proc)) return false;
+	hakios_nac_signer_conf_t conf;
+	hakios_read_cached_nac_conf(&conf);
+	return conf.bridge_enabled;
+}
+
+static void (*orig_aa_absinthe_flow)(id, SEL, id, id, void (^)(NSDictionary *, NSError *));
+static void
+hook_aa_absinthe_flow(id self, SEL _cmd, id data, id flowID, void (^completion)(NSDictionary *, NSError *))
+{
+	char url[256];
+	if (completion != nil && !hakios_nac_bridge_is_configured() && hakios_read_anisette_url(url, sizeof(url))) {
+		void (^cb)(NSDictionary *, NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			cb(nil, nil);
+		});
+		return;
+	}
+	void (*fn)(id, SEL, id, id, void (^)(NSDictionary *, NSError *)) =
+	    __atomic_load_n(&orig_aa_absinthe_flow, __ATOMIC_ACQUIRE);
+	if (fn != NULL) fn(self, _cmd, data, flowID, completion);
+}
+
+static void (*orig_aa_absinthe_noflow)(id, SEL, id, void (^)(NSDictionary *, NSError *));
+static void
+hook_aa_absinthe_noflow(id self, SEL _cmd, id data, void (^completion)(NSDictionary *, NSError *))
+{
+	char url[256];
+	if (completion != nil && !hakios_nac_bridge_is_configured() && hakios_read_anisette_url(url, sizeof(url))) {
+		void (^cb)(NSDictionary *, NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			cb(nil, nil);
+		});
+		return;
+	}
+	void (*fn)(id, SEL, id, void (^)(NSDictionary *, NSError *)) =
+	    __atomic_load_n(&orig_aa_absinthe_noflow, __ATOMIC_ACQUIRE);
+	if (fn != NULL) fn(self, _cmd, data, completion);
+}
+
+static id
+hakios_align_aa_url_request_obj(id reqObj, bool include_aa_md)
+{
+	if (reqObj == nil || ![reqObj isKindOfClass:[NSURLRequest class]]) return reqObj;
+	NSURL *url = ((NSURLRequest *)reqObj).URL;
+	if (!hakios_is_icloud_https_url(url)) return reqObj;
+
+	NSMutableURLRequest *mreq = [reqObj isKindOfClass:[NSMutableURLRequest class]]
+	    ? (NSMutableURLRequest *)reqObj
+	    : [(NSURLRequest *)reqObj mutableCopy];
+	if (mreq == nil) return reqObj;
+
+	hakios_apply_gsa_identity_to_request(mreq, false);
+	if (include_aa_md) {
+		NSDictionary *hdrs = hakios_fetch_anisette_headers();
+		NSString *mid = hdrs[@"X-Apple-I-MD-M"];
+		NSString *otp = hdrs[@"X-Apple-I-MD"];
+		if ([mid isKindOfClass:[NSString class]] && mid.length > 0 &&
+		    [otp isKindOfClass:[NSString class]] && otp.length > 0) {
+			[mreq setValue:otp forHTTPHeaderField:@"X-Apple-MD"];
+			[mreq setValue:mid forHTTPHeaderField:@"X-Apple-MD-M"];
+		}
+	}
+	return mreq;
+}
+
+static id (*orig_aa_base_req)(id, SEL);
+static id
+hook_aa_base_req(id self, SEL _cmd)
+{
+	id (*fn)(id, SEL) = __atomic_load_n(&orig_aa_base_req, __ATOMIC_ACQUIRE);
+	return hakios_align_aa_url_request_obj(fn != NULL ? fn(self, _cmd) : nil, false);
+}
+
+static id (*orig_aa_login_delegates_req)(id, SEL);
+static id
+hook_aa_login_delegates_req(id self, SEL _cmd)
+{
+	id (*fn)(id, SEL) = __atomic_load_n(&orig_aa_login_delegates_req, __ATOMIC_ACQUIRE);
+	return hakios_align_aa_url_request_obj(fn != NULL ? fn(self, _cmd) : nil, true);
+}
+
+static id (*orig_aa_login_acct_req)(id, SEL);
+static id
+hook_aa_login_acct_req(id self, SEL _cmd)
+{
+	id (*fn)(id, SEL) = __atomic_load_n(&orig_aa_login_acct_req, __ATOMIC_ACQUIRE);
+	return hakios_align_aa_url_request_obj(fn != NULL ? fn(self, _cmd) : nil, true);
+}
+
+static void (*orig_aa_ctx_appleid_hdrs)(id, SEL, id, id, id, void (^)(BOOL, NSDictionary *));
+static void
+hook_aa_ctx_appleid_hdrs(id self, SEL _cmd, id session, id task, id response,
+                         void (^completionHandler)(BOOL, NSDictionary *))
+{
+	void (*fn)(id, SEL, id, id, id, void (^)(BOOL, NSDictionary *)) =
+	    __atomic_load_n(&orig_aa_ctx_appleid_hdrs, __ATOMIC_ACQUIRE);
+	if (fn == NULL) {
+		if (completionHandler != nil) completionHandler(NO, nil);
+		return;
+	}
+	NSURL *taskUrl = nil;
+	if (completionHandler != nil && task != nil && !g_disabled && g_icloud_on) {
+		id req = nil;
+		if ([task respondsToSelector:@selector(currentRequest)]) {
+			req = ((id (*)(id, SEL))objc_msgSend)(task, @selector(currentRequest));
+		}
+		if (req == nil && [task respondsToSelector:@selector(originalRequest)]) {
+			req = ((id (*)(id, SEL))objc_msgSend)(task, @selector(originalRequest));
+		}
+		if ([req isKindOfClass:[NSURLRequest class]]) {
+			taskUrl = ((NSURLRequest *)req).URL;
+		}
+	}
+	if (!hakios_is_icloud_https_url(taskUrl)) {
+		fn(self, _cmd, session, task, response, completionHandler);
+		return;
+	}
+	void (^cb)(BOOL, NSDictionary *) = [completionHandler copy];
+	NSString *pathCopy = [taskUrl.path copy];
+	fn(self, _cmd, session, task, response, ^(BOOL shouldRetry, NSDictionary *hdrsIn) {
+		if (shouldRetry) {
+			NSDictionary *ani = hakios_fetch_anisette_headers();
+			NSString *gsaCi = hakios_gsa_client_info(ani);
+			NSString *gsaDevId = hakios_gsa_device_id(ani);
+			NSString *gsaLu = ani[@"X-Apple-I-MD-LU"];
+			if (gsaCi != nil && gsaDevId != nil) {
+				NSMutableDictionary *m = [hdrsIn isKindOfClass:[NSDictionary class]]
+				    ? [hdrsIn mutableCopy]
+				    : [NSMutableDictionary dictionaryWithCapacity:8];
+				bool hasNas = (m[@"X-MMe-Nas-Qualify"] != nil);
+				bool hasNasE = (m[@"X-MMe-Nas-E"] != nil);
+				hakios_dict_set_ci(m, @"X-MMe-Client-Info", gsaCi);
+				hakios_dict_set_ci(m, @"X-Mme-Device-Id", gsaDevId);
+				hakios_dict_set_ci(m, @"Device-UDID", gsaDevId);
+				hakios_dict_set_ci(m, @"X-Apple-I-Provisioning-Device-Id", gsaDevId);
+				hakios_dict_set_ci(m, @"X-Apple-Device-Id", gsaDevId);
+				if ([gsaLu isKindOfClass:[NSString class]] && gsaLu.length > 0) {
+					hakios_dict_set_ci(m, @"X-Apple-I-MD-LU", gsaLu);
+				}
+				if (pathCopy != nil &&
+				    ([pathCopy containsString:@"signin/v2/login"] || [pathCopy containsString:@"loginDelegates"])) {
+					hakios_say("AAURLSessionCtx %s nas=%d nas_e=%d",
+					    pathCopy.UTF8String ?: "?", hasNas ? 1 : 0, hasNasE ? 1 : 0);
+				}
+				cb(shouldRetry, [m copy]);
+				return;
+			}
+		}
+		cb(shouldRetry, hdrsIn);
+	});
+}
+
+static void
+install_auth_hooks(void)
+{
+	(void)hakios_swizzle_method("AKNativeAnisetteService",
+	    "fetchAnisetteDataAndProvisionIfNecessary:withCompletion:", false,
+	    (IMP)hook_nat_fetch_anisette, (IMP *)&orig_nat_fetch_anisette);
+	(void)hakios_swizzle_method("AKNativeAnisetteService", "provisionAnisetteWithCompletion:",
+	    false, (IMP)hook_nat_prov, (IMP *)&orig_nat_prov);
+	(void)hakios_swizzle_method("AKNativeAnisetteService", "syncAnisetteWithSIMData:completion:",
+	    false, (IMP)hook_nat_sync, (IMP *)&orig_nat_sync);
+	(void)hakios_swizzle_method("AKNativeAnisetteService", "eraseAnisetteWithCompletion:",
+	    false, (IMP)hook_nat_erase, (IMP *)&orig_nat_erase);
+	(void)hakios_swizzle_method("AKNativeAnisetteService", "legacyAnisetteDataForDSID:withCompletion:",
+	    false, (IMP)hook_nat_legacy, (IMP *)&orig_nat_legacy);
+	(void)hakios_swizzle_method("AKNativeAnisetteService", "fetchAttestationDataForRequestData:completion:",
+	    false, (IMP)hook_nat_att_req, (IMP *)&orig_nat_att_req);
+	(void)hakios_swizzle_method("AKNativeAnisetteService", "_isProcessExemptedFromVMBAA",
+	    false, (IMP)hook_nat_vm_baa_exempt, (IMP *)&orig_nat_vm_baa_exempt);
+
+	(void)hakios_swizzle_method("AKDevice", "isStrongDeviceIdentitySupported",
+	    false, (IMP)hook_ak_device_strong_id, (IMP *)&orig_ak_device_strong_id);
+	(void)hakios_swizzle_method("AKStrongDeviceIdentitySigner",
+	    "_shouldExcludeBAAForProcessName:requestHostName:completion:", false,
+	    (IMP)hook_ak_should_exclude_baa, (IMP *)&orig_ak_should_exclude_baa);
+	{
+		static bool s_logged_baa = false;
+		bool b1 = hakios_swizzle_method("AKBAAAttestationData", "updateFromAnisetteData:",
+		    false, (IMP)hook_baa_update_from_anisette, (IMP *)&orig_baa_update_from_anisette);
+		bool b2 = hakios_swizzle_method("AKBAAAttestationData", "encodeWithCoder:",
+		    false, (IMP)hook_baa_encode_with_coder, (IMP *)&orig_baa_encode_with_coder);
+		bool b3 = hakios_swizzle_method("AKBAAAttestationData", "allHeaders",
+		    false, (IMP)hook_baa_all_headers, (IMP *)&orig_baa_all_headers);
+		if (g_is_akd && !s_logged_baa && (b1 || b2 || b3)) {
+			s_logged_baa = true;
+			hakios_say("AKBAAAttestationData hooks armed (%d/%d/%d)", b1 ? 1 : 0, b2 ? 1 : 0, b3 ? 1 : 0);
+		}
+	}
+
+	(void)hakios_swizzle_method("AKAnisetteProvisioningService",
+	    "fetchAnisetteDataForContext:provisionIfNecessary:withCompletion:", false,
+	    (IMP)hook_svc_fetch, (IMP *)&orig_svc_fetch);
+	(void)hakios_swizzle_method("AKAnisetteProvisioningService",
+	    "fetchAnisetteDataAndProvisionIfNecessary:device:completion:", false,
+	    (IMP)hook_svc_fetch_dev, (IMP *)&orig_svc_fetch_dev);
+	(void)hakios_swizzle_method("AKAnisetteProvisioningService",
+	    "provisionAnisetteForContext:withCompletion:", false,
+	    (IMP)hook_svc_prov_ctx, (IMP *)&orig_svc_prov_ctx);
+	(void)hakios_swizzle_method("AKAnisetteProvisioningService",
+	    "provisionAnisetteForDevice:completion:", false,
+	    (IMP)hook_svc_prov_dev, (IMP *)&orig_svc_prov_dev);
+	(void)hakios_swizzle_method("AKAnisetteProvisioningService",
+	    "syncAnisetteForContext:withSIMData:completion:", false,
+	    (IMP)hook_svc_sync_ctx, (IMP *)&orig_svc_sync_ctx);
+	(void)hakios_swizzle_method("AKAnisetteProvisioningService",
+	    "syncAnisetteWithSIMData:device:completion:", false,
+	    (IMP)hook_svc_sync_dev, (IMP *)&orig_svc_sync_dev);
+	(void)hakios_swizzle_method("AKAnisetteProvisioningService",
+	    "eraseAnisetteForDevice:completion:", false,
+	    (IMP)hook_svc_erase_dev, (IMP *)&orig_svc_erase_dev);
+	(void)hakios_swizzle_method("AKAnisetteProvisioningService",
+	    "resetDeviceIdentityWithCompletion:", false,
+	    (IMP)hook_svc_reset_id, (IMP *)&orig_svc_reset_id);
+	(void)hakios_swizzle_method("AKAnisetteProvisioningService",
+	    "setTimeAdjustmentWithServerTime:completion:", false,
+	    (IMP)hook_svc_set_time_adj, (IMP *)&orig_svc_set_time_adj);
+	(void)hakios_swizzle_method("AKAnisetteProvisioningService",
+	    "refreshBAADeviceTokenWithCompletion:", false,
+	    (IMP)hook_svc_refresh_baa, (IMP *)&orig_svc_refresh_baa);
+	(void)hakios_swizzle_method("AKAnisetteProvisioningService",
+	    "legacyAnisetteDataForDSID:device:completion:", false,
+	    (IMP)hook_svc_legacy_dev, (IMP *)&orig_svc_legacy_dev);
+	(void)hakios_swizzle_method("AKAnisetteProvisioningService",
+	    "legacyAnisetteDataForContext:DSID:withCompletion:", false,
+	    (IMP)hook_svc_legacy_ctx, (IMP *)&orig_svc_legacy_ctx);
+	(void)hakios_swizzle_method("AKAnisetteProvisioningService",
+	    "attestationDataForRequestData:completion:", false,
+	    (IMP)hook_svc_att_req, (IMP *)&orig_svc_att_req);
+	(void)hakios_swizzle_method("AKAnisetteProvisioningService",
+	    "attestationDataForDevice:withRequest:completion:", false,
+	    (IMP)hook_svc_att_dev, (IMP *)&orig_svc_att_dev);
+
+	(void)hakios_swizzle_method("AKAnisetteProvisioningController", "anisetteDataWithError:",
+	    false, (IMP)hook_apc_data_err, (IMP *)&orig_apc_data_err);
+	(void)hakios_swizzle_method("AKAnisetteProvisioningController", "anisetteDataWithCompletion:",
+	    false, (IMP)hook_apc_data_comp, (IMP *)&orig_apc_data_comp);
+	(void)hakios_swizzle_method("AKAnisetteProvisioningController", "anisetteDataForURLRequest:error:",
+	    false, (IMP)hook_apc_req_err, (IMP *)&orig_apc_req_err);
+	(void)hakios_swizzle_method("AKAnisetteProvisioningController", "anisetteDataForURLRequest:completion:",
+	    false, (IMP)hook_apc_req_comp, (IMP *)&orig_apc_req_comp);
+	(void)hakios_swizzle_method("AKAnisetteProvisioningController",
+	    "fetchAnisetteDataAndProvisionIfNecessary:error:", false,
+	    (IMP)hook_apc_fetch_err, (IMP *)&orig_apc_fetch_err);
+	(void)hakios_swizzle_method("AKAnisetteProvisioningController",
+	    "fetchAnisetteDataAndProvisionIfNecessary:withCompletion:", false,
+	    (IMP)hook_apc_fetch_comp, (IMP *)&orig_apc_fetch_comp);
+	(void)hakios_swizzle_method("AKAnisetteProvisioningController",
+	    "_fetchAnisetteDataAndProvisionIfNecessary:error:", false,
+	    (IMP)hook_apc_ifetch_err, (IMP *)&orig_apc_ifetch_err);
+	(void)hakios_swizzle_method("AKAnisetteProvisioningController",
+	    "_fetchAnisetteDataAndProvisionIfNecessary:withCompletion:", false,
+	    (IMP)hook_apc_ifetch_comp, (IMP *)&orig_apc_ifetch_comp);
+	(void)hakios_swizzle_method("AKAnisetteProvisioningController",
+	    "legacyAnisetteDataForDSID:withCompletion:", false,
+	    (IMP)hook_apc_legacy_comp, (IMP *)&orig_apc_legacy_comp);
+	(void)hakios_swizzle_method("AKAnisetteProvisioningController",
+	    "syncWithSIMData:completion:", false,
+	    (IMP)hook_apc_sync_comp, (IMP *)&orig_apc_sync_comp);
+	(void)hakios_swizzle_method("AKAnisetteProvisioningController",
+	    "eraseWithCompletion:", false,
+	    (IMP)hook_apc_erase_comp, (IMP *)&orig_apc_erase_comp);
+	(void)hakios_swizzle_method("AKAnisetteProvisioningController",
+	    "resetDeviceIdentityWithCompletion:", false,
+	    (IMP)hook_apc_reset_id, (IMP *)&orig_apc_reset_id);
+	(void)hakios_swizzle_method("AKAnisetteProvisioningController",
+	    "setTimeAdjustmentWithServerTime:completion:", false,
+	    (IMP)hook_apc_set_time_adj, (IMP *)&orig_apc_set_time_adj);
+	(void)hakios_swizzle_method("AKAnisetteProvisioningController",
+	    "refreshBAADeviceTokenWithCompletion:", false,
+	    (IMP)hook_apc_refresh_baa, (IMP *)&orig_apc_refresh_baa);
+	(void)hakios_swizzle_method("AKAnisetteProvisioningController",
+	    "provisionWithCompletion:", false,
+	    (IMP)hook_apc_prov_comp, (IMP *)&orig_apc_prov_comp);
+
+	if (g_is_akd) {
+		static bool s_logged_aias = false;
+		(void)hakios_swizzle_method("AKAppleIDPushHelperService", "_publicAPSToken",
+		    false, (IMP)hook_ak_public_aps_token, (IMP *)&orig_ak_public_aps_token);
+		(void)hakios_swizzle_method("AKAppleIDPushHelperService", "_shouldProcessPushMessage:withAccount:",
+		    false, (IMP)hook_ak_should_process_push, (IMP *)&orig_ak_should_process_push);
+		if (hakios_swizzle_method("AIASSession",
+		    "requestWithURL:data:clientInfo:proxiedClientInfo:companionClientInfo:"
+		    "appleITeamId:appleIClientId:additionalHeaders:", false,
+		    (IMP)hook_aias_request_with_url, (IMP *)&orig_aias_req_with_url) && !s_logged_aias) {
+			s_logged_aias = true;
+			hakios_say("AIASSession hook armed");
+		}
+	}
+	(void)hakios_swizzle_method("AKAppleIDPushHelperService", "publicAPSTokenString",
+	    false, (IMP)hook_ak_public_aps_token_string, (IMP *)&orig_ak_public_aps_token_string);
+
+	(void)hakios_swizzle_method("AKAppleIDServerResourceLoadDelegate", "signRequest:",
+	    false, (IMP)hook_ak_sign_request, (IMP *)&orig_ak_sign_request);
+	(void)hakios_swizzle_method("NSMutableURLRequest", "ak_addAnisetteHeaders",
+	    false, (IMP)hook_ak_add_ani_hdrs, (IMP *)&orig_ak_add_ani_hdrs);
+	(void)hakios_swizzle_method("NSMutableURLRequest", "ak_addAttestationDataHeaders",
+	    false, (IMP)hook_ak_add_att_hdrs, (IMP *)&orig_ak_add_att_hdrs);
+	(void)hakios_swizzle_method("NSMutableURLRequest", "ak_addClientInfoHeader",
+	    false, (IMP)hook_ak_add_client_info_hdr, (IMP *)&orig_ak_add_client_info_hdr);
+	(void)hakios_swizzle_method("NSMutableURLRequest", "ak_addDeviceUDIDHeader",
+	    false, (IMP)hook_ak_add_dev_udid_hdr, (IMP *)&orig_ak_add_dev_udid_hdr);
+	(void)hakios_swizzle_method("NSMutableURLRequest", "ak_addProvisioningUDIDHeader",
+	    false, (IMP)hook_ak_add_prov_udid_hdr, (IMP *)&orig_ak_add_prov_udid_hdr);
+	(void)hakios_swizzle_method("NSMutableURLRequest", "aa_addDeviceIDHeader",
+	    false, (IMP)hook_aa_add_devid_hdr, (IMP *)&orig_aa_add_devid_hdr);
+	(void)hakios_swizzle_method("AADeviceProvisioningSession", "deviceProvisioningInfo",
+	    false, (IMP)hook_aa_dev_prov_info, (IMP *)&orig_aa_dev_prov_info);
+	(void)hakios_swizzle_method("AAURLSessionContext",
+	    "_additionalAbsintheHeadersForData:withFlowID:completion:", false,
+	    (IMP)hook_aa_absinthe_flow, (IMP *)&orig_aa_absinthe_flow);
+	(void)hakios_swizzle_method("AAURLSessionContext",
+	    "_additionalAbsintheHeadersForData:completion:", false,
+	    (IMP)hook_aa_absinthe_noflow, (IMP *)&orig_aa_absinthe_noflow);
+	(void)hakios_swizzle_method("AARequest", "urlRequest",
+	    false, (IMP)hook_aa_base_req, (IMP *)&orig_aa_base_req);
+	(void)hakios_swizzle_method("AALoginDelegatesRequest", "urlRequest",
+	    false, (IMP)hook_aa_login_delegates_req, (IMP *)&orig_aa_login_delegates_req);
+	(void)hakios_swizzle_method("AALoginAccountRequest", "urlRequest",
+	    false, (IMP)hook_aa_login_acct_req, (IMP *)&orig_aa_login_acct_req);
+	(void)hakios_swizzle_method("AAURLSessionContext",
+	    "URLSession:task:getAppleIDHeadersForResponse:completionHandler:", false,
+	    (IMP)hook_aa_ctx_appleid_hdrs, (IMP *)&orig_aa_ctx_appleid_hdrs);
+
+	if (hakios_proc_wants_nac_hooks(g_proc)) {
+		(void)hakios_swizzle_method("AAAbsintheSigner", "signatureForData:completion:",
+		    false, (IMP)hook_aa_absinthe_signer_sig, (IMP *)&orig_aa_absinthe_signer_sig);
+		(void)hakios_swizzle_method("AALoginAccountResponse", "_parseResponse:responseBody:",
+		    false, (IMP)hook_aa_login_acct_parse, (IMP *)&orig_aa_login_acct_parse);
+	}
+}
+
+/* ============================================================================
+ * Module 4: cloudd *.icloud.com Header Alignment & icloud-content.com H3 Guard
+ * ============================================================================ */
+
+static id (*orig_c2_copy_decorate_req)(id, SEL, id) NS_RETURNS_RETAINED;
+static NS_RETURNS_RETAINED id
+hook_c2_copy_decorate_req(id self, SEL _cmd, id req)
+{
+	id (*fn)(id, SEL, id) NS_RETURNS_RETAINED = __atomic_load_n(&orig_c2_copy_decorate_req, __ATOMIC_ACQUIRE);
+	id decorated = fn != NULL ? fn(self, _cmd, req) : nil;
+	if (g_is_cloudd && g_icloud_on && !g_disabled && decorated != nil &&
+	    [decorated isKindOfClass:[NSURLRequest class]]) {
+		NSURL *url = ((NSURLRequest *)decorated).URL;
+		if (hakios_is_icloud_https_url(url) && [decorated isKindOfClass:[NSMutableURLRequest class]]) {
+			NSDictionary *ani = hakios_fetch_anisette_headers();
+			NSString *gsaCi = hakios_gsa_client_info(ani);
+			NSString *gsaDevId = hakios_gsa_device_id(ani);
+			if (gsaCi != nil && gsaDevId != nil) {
+				NSMutableURLRequest *mreq = (NSMutableURLRequest *)decorated;
+				[mreq setValue:gsaCi forHTTPHeaderField:@"X-MMe-Client-Info"];
+				if ([mreq valueForHTTPHeaderField:@"X-CloudKit-DeviceID"] != nil) {
+					[mreq setValue:gsaDevId forHTTPHeaderField:@"X-CloudKit-DeviceID"];
+				}
+				if ([mreq valueForHTTPHeaderField:@"X-Mme-Device-Id"] != nil) {
+					[mreq setValue:gsaDevId forHTTPHeaderField:@"X-Mme-Device-Id"];
+				}
+				if ([mreq valueForHTTPHeaderField:@"X-Apple-Device-Id"] != nil) {
+					[mreq setValue:gsaDevId forHTTPHeaderField:@"X-Apple-Device-Id"];
+				}
+			}
+		}
+		if (hakios_is_icloud_content_url(url)) {
+			SEL setH3 = sel_registerName("setAssumesHTTP3Capable:");
+			if ([decorated respondsToSelector:setH3]) {
+				((void (*)(id, SEL, BOOL))objc_msgSend)(decorated, setH3, NO);
+			}
+		}
+	}
+	return decorated;
+}
+
+static void (*orig_c2_set_http3)(id, SEL, BOOL);
+static void
+hook_c2_set_http3(id self, SEL _cmd, BOOL enabled)
+{
+	void (*fn)(id, SEL, BOOL) = __atomic_load_n(&orig_c2_set_http3, __ATOMIC_ACQUIRE);
+	if (fn != NULL) {
+		fn(self, _cmd, (g_is_cloudd && g_icloud_on && !g_disabled) ? NO : enabled);
+	}
+}
+
+static void
+install_cloudd_hooks(void)
+{
+	(void)hakios_swizzle_method("C2RequestOptions", "copyAndDecorateRequest:",
+	    false, (IMP)hook_c2_copy_decorate_req, (IMP *)&orig_c2_copy_decorate_req);
+	(void)hakios_swizzle_method("C2RequestOptions", "set_allowsHTTP3:",
+	    false, (IMP)hook_c2_set_http3, (IMP *)&orig_c2_set_http3);
+}
+
+/* ============================================================================
+ * Module 5: apsd Standalone PKCS#12 Client Identity & BAA Opt-Out (strictly apsd)
+ * ============================================================================ */
+
+static pthread_mutex_t g_apsd_mu = PTHREAD_MUTEX_INITIALIZER;
+static SecIdentityRef g_apsd_identity = NULL;
+static int64_t g_apsd_last_attempt_ms = 0LL;
+
+static BOOL (*orig_aps_baa_enabled)(id, SEL);
+static BOOL (*orig_aps_use_multi)(id, SEL);
+static BOOL (*orig_aps_dev_id_supported)(id, SEL);
+static BOOL (*orig_aps_albert_supported)(id, SEL);
+static void (*orig_aps_copy_identity)(id, SEL, SecIdentityRef *);
+static BOOL (*orig_aps_underlying_changed)(id, SEL);
+
+static void
+hakios_secure_zero(void *buf, size_t len)
+{
+	volatile unsigned char *p = (volatile unsigned char *)buf;
+	for (size_t i = 0u; i < len; i++) {
+		p[i] = 0u;
+	}
+}
+
+static bool
+hakios_read_private_file(const char *path, size_t min_len, size_t cap, uint8_t *buf, size_t *out_len)
+{
+	if (out_len != NULL) *out_len = 0u;
+	int fd = hakios_open_retry(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+	if (fd < 0) return false;
+
+	struct stat st;
+	if (fstat(fd, &st) != 0 ||
+	    !hakios_private_file_validate_stat((uint32_t)st.st_mode, (int64_t)st.st_size, min_len, cap)) {
+		close(fd);
+		return false;
+	}
+	size_t target = (size_t)st.st_size;
+	size_t off = 0u;
+	while (off < target) {
+		ssize_t r = read(fd, buf + off, target - off);
+		if (r < 0 && errno == EINTR) continue;
+		if (r <= 0) { close(fd); return false; }
+		off += (size_t)r;
+	}
+	close(fd);
+	if (out_len != NULL) *out_len = off;
+	return true;
+}
+
+static void
+hakios_apsd_load_p12_locked(void)
+{
+	static const char *const k_p12_paths[2] = {
+		HAKIOS_AUTH_APNS_P12_PRIMARY,
+		HAKIOS_AUTH_APNS_P12_FALLBACK,
+	};
+	static const char *const k_pass_paths[2] = {
+		HAKIOS_AUTH_APNS_PASS_PRIMARY,
+		HAKIOS_AUTH_APNS_PASS_FALLBACK,
+	};
+	uint8_t *p12_buf = (uint8_t *)malloc(HAKIOS_APNS_P12_MAX_BYTES);
+	if (p12_buf == NULL) return;
+
+	size_t p12_len = 0u;
+	int chosen = -1;
+	for (int i = 0; i < 2; i++) {
+		if (hakios_read_private_file(k_p12_paths[i], HAKIOS_APNS_P12_MIN_BYTES,
+		    HAKIOS_APNS_P12_MAX_BYTES, p12_buf, &p12_len)) {
+			chosen = i;
+			break;
+		}
+	}
+	if (chosen < 0) {
+		hakios_secure_zero(p12_buf, HAKIOS_APNS_P12_MAX_BYTES);
+		free(p12_buf);
+		return;
+	}
+
+	char pass_buf[HAKIOS_APNS_PASS_MAX_BYTES + 1u];
+	memset(pass_buf, 0, sizeof(pass_buf));
+	size_t pass_len = 0u;
+	if (hakios_read_private_file(k_pass_paths[chosen], 0u, HAKIOS_APNS_PASS_MAX_BYTES,
+	    (uint8_t *)pass_buf, &pass_len)) {
+		pass_buf[pass_len] = '\0';
+		pass_buf[strcspn(pass_buf, "\r\n")] = '\0';
+	}
+
+	@autoreleasepool {
+		NSData *p12Data = [NSData dataWithBytes:p12_buf length:p12_len];
+		NSString *p12Pass = [NSString stringWithUTF8String:pass_buf] ?: @"";
+		NSDictionary *opts = @{ (__bridge id)kSecImportExportPassphrase: p12Pass };
+		CFArrayRef items = NULL;
+		OSStatus st = SecPKCS12Import((__bridge CFDataRef)p12Data, (__bridge CFDictionaryRef)opts, &items);
+		if (st == errSecSuccess && items != NULL) {
+			CFIndex cnt = CFArrayGetCount(items);
+			for (CFIndex i = 0; i < cnt; i++) {
+				CFTypeRef elem = CFArrayGetValueAtIndex(items, i);
+				if (elem == NULL || CFGetTypeID(elem) != CFDictionaryGetTypeID()) continue;
+				CFTypeRef val = CFDictionaryGetValue((CFDictionaryRef)elem, kSecImportItemIdentity);
+				if (val == NULL || CFGetTypeID(val) != SecIdentityGetTypeID()) continue;
+				SecIdentityRef ident = (SecIdentityRef)val;
+				SecCertificateRef cert = NULL;
+				SecKeyRef pkey = NULL;
+				OSStatus c_st = SecIdentityCopyCertificate(ident, &cert);
+				OSStatus k_st = SecIdentityCopyPrivateKey(ident, &pkey);
+				if (c_st == errSecSuccess && cert != NULL && k_st == errSecSuccess && pkey != NULL) {
+					g_apsd_identity = (SecIdentityRef)CFRetain(ident);
+					hakios_say("loaded standalone APNs P12 identity (%s, %zu B)",
+					    k_p12_paths[chosen], p12_len);
+				}
+				if (cert != NULL) CFRelease(cert);
+				if (pkey != NULL) CFRelease(pkey);
+				if (g_apsd_identity != NULL) break;
+			}
+			CFRelease(items);
+		} else {
+			hakios_say("SecPKCS12Import failed (status=%d, path=%s)", (int)st, k_p12_paths[chosen]);
+		}
+	}
+
+	hakios_secure_zero(pass_buf, sizeof(pass_buf));
+	hakios_secure_zero(p12_buf, HAKIOS_APNS_P12_MAX_BYTES);
+	free(p12_buf);
+}
+
+static SecIdentityRef
+hakios_apsd_copy_identity(void)
+{
+	if (!g_is_apsd || !g_apns_on || g_disabled) return NULL;
+	pthread_mutex_lock(&g_apsd_mu);
+	if (g_apsd_identity != NULL) {
+		SecIdentityRef out = (SecIdentityRef)CFRetain(g_apsd_identity);
+		pthread_mutex_unlock(&g_apsd_mu);
+		return out;
+	}
+	int64_t now = hakios_monotonic_ms();
+	if (g_apsd_last_attempt_ms == 0LL || (now - g_apsd_last_attempt_ms) >= HAKIOS_AUTH_RETRY_TTL_MS) {
+		g_apsd_last_attempt_ms = now;
+		hakios_apsd_load_p12_locked();
+	}
+	SecIdentityRef out = g_apsd_identity != NULL ? (SecIdentityRef)CFRetain(g_apsd_identity) : NULL;
+	pthread_mutex_unlock(&g_apsd_mu);
+	return out;
+}
+
+static bool
+hakios_apsd_has_identity(void)
+{
+	SecIdentityRef ident = hakios_apsd_copy_identity();
+	if (ident != NULL) {
+		CFRelease(ident);
+		return true;
+	}
+	return false;
+}
+
+static BOOL
+hook_aps_baa_enabled(id self, SEL _cmd)
+{
+	if (g_is_apsd && g_apns_on && !g_disabled && hakios_apsd_has_identity()) return NO;
+	BOOL (*fn)(id, SEL) = __atomic_load_n(&orig_aps_baa_enabled, __ATOMIC_ACQUIRE);
+	return fn != NULL ? fn(self, _cmd) : NO;
+}
+
+static BOOL
+hook_aps_use_multi(id self, SEL _cmd)
+{
+	if (g_is_apsd && g_apns_on && !g_disabled && hakios_apsd_has_identity()) return NO;
+	BOOL (*fn)(id, SEL) = __atomic_load_n(&orig_aps_use_multi, __ATOMIC_ACQUIRE);
+	return fn != NULL ? fn(self, _cmd) : NO;
+}
+
+static BOOL
+hook_aps_dev_id_supported(id self, SEL _cmd)
+{
+	if (g_is_apsd && g_apns_on && !g_disabled && hakios_apsd_has_identity()) return NO;
+	BOOL (*fn)(id, SEL) = __atomic_load_n(&orig_aps_dev_id_supported, __ATOMIC_ACQUIRE);
+	return fn != NULL ? fn(self, _cmd) : NO;
+}
+
+static BOOL
+hook_aps_albert_supported(id self, SEL _cmd)
+{
+	if (g_is_apsd && g_apns_on && !g_disabled && hakios_apsd_has_identity()) return YES;
+	BOOL (*fn)(id, SEL) = __atomic_load_n(&orig_aps_albert_supported, __ATOMIC_ACQUIRE);
+	return fn != NULL ? fn(self, _cmd) : NO;
+}
+
+static void
+hook_aps_copy_identity(id self, SEL _cmd, SecIdentityRef *outIdentity)
+{
+	SecIdentityRef ident = hakios_apsd_copy_identity();
+	if (ident != NULL) {
+		if (outIdentity != NULL) *outIdentity = ident;
+		else CFRelease(ident);
+		return;
+	}
+	void (*fn)(id, SEL, SecIdentityRef *) = __atomic_load_n(&orig_aps_copy_identity, __ATOMIC_ACQUIRE);
+	if (fn != NULL) fn(self, _cmd, outIdentity);
+}
+
+static BOOL
+hook_aps_underlying_changed(id self, SEL _cmd)
+{
+	if (hakios_apsd_has_identity()) return NO;
+	BOOL (*fn)(id, SEL) = __atomic_load_n(&orig_aps_underlying_changed, __ATOMIC_ACQUIRE);
+	return fn != NULL ? fn(self, _cmd) : NO;
+}
+
+static void
+install_apsd_hooks(void)
+{
+	(void)hakios_swizzle_method("APSIdentityUtilities", "baaPushIdentityEnabled",
+	    false, (IMP)hook_aps_baa_enabled, (IMP *)&orig_aps_baa_enabled);
+	(void)hakios_swizzle_method("APSIdentityUtilities", "useMultiIdentityProvider",
+	    false, (IMP)hook_aps_use_multi, (IMP *)&orig_aps_use_multi);
+	(void)hakios_swizzle_method("APSIdentityUtilities", "deviceIdentitySupported",
+	    false, (IMP)hook_aps_dev_id_supported, (IMP *)&orig_aps_dev_id_supported);
+	(void)hakios_swizzle_method("APSIdentityUtilities", "albertIdentitySupported",
+	    false, (IMP)hook_aps_albert_supported, (IMP *)&orig_aps_albert_supported);
+	(void)hakios_swizzle_method("APSKeychainClientIdentityProvider", "_copyClientIdentityFromKeychain:",
+	    false, (IMP)hook_aps_copy_identity, (IMP *)&orig_aps_copy_identity);
+	(void)hakios_swizzle_method("APSKeychainClientIdentityProvider", "hasUnderlyingIdentityChanged",
+	    false, (IMP)hook_aps_underlying_changed, (IMP *)&orig_aps_underlying_changed);
+}
+
+/* ============================================================================
+ * Entrypoint & Lazy Image Loader Hook
+ * ============================================================================ */
+
+static pthread_mutex_t g_hook_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_in_add_image = 0;
+
+static void
+hakios_install_active_hooks(void)
+{
+	if (g_disabled) return;
+	pthread_mutex_lock(&g_hook_mu);
+	if (g_is_cloudd && g_icloud_on) {
+		install_cloudd_hooks();
+	}
+	if (g_is_apsd && g_apns_on) {
+		install_apsd_hooks();
+	}
+	if (g_is_icloud_auth_client && g_icloud_on) {
+		install_auth_hooks();
+	}
+	pthread_mutex_unlock(&g_hook_mu);
+}
+
+static void
+hakios_image_added(const struct mach_header *hdr, intptr_t slide)
+{
+	(void)hdr;
+	(void)slide;
+	if (g_disabled || __atomic_load_n(&g_in_add_image, __ATOMIC_ACQUIRE) != 0) {
+		return;
+	}
+	hakios_install_active_hooks();
+}
+
+__attribute__((constructor))
+static void
+hakios_apple_auth_hooks_init(void)
+{
+	const char *pn = getprogname();
+	if (pn != NULL && *pn != '\0') {
+		strlcpy(g_proc, pn, sizeof(g_proc));
+	}
+	if (hakios_file_exists_nofollow(HAKIOS_AUTH_DISABLE_PATH)) {
+		g_disabled = true;
+		return;
+	}
+
+	bool master = hakios_boot_arg_one("apple_auth") ||
+	              hakios_file_exists_nofollow(HAKIOS_AUTH_ENABLE_PATH);
+	g_icloud_on = master || hakios_boot_arg_one("apple_icloud");
+	g_apns_on = master || hakios_boot_arg_one("apple_apns") ||
+	            hakios_file_exists_nofollow(HAKIOS_AUTH_APNS_P12_PRIMARY) ||
+	            hakios_file_exists_nofollow(HAKIOS_AUTH_APNS_P12_FALLBACK);
+
+	g_is_akd = (strcmp(g_proc, "akd") == 0);
+	g_is_apsd = (strcmp(g_proc, "apsd") == 0);
+	g_is_cloudd = (strcmp(g_proc, "cloudd") == 0);
+	g_is_icloud_auth_client = g_is_akd ||
+	                          strcmp(g_proc, "accountsd") == 0 ||
+	                          strcmp(g_proc, "appleaccountd") == 0 ||
+	                          strcmp(g_proc, "Preferences") == 0 ||
+	                          strcmp(g_proc, "ind") == 0 ||
+	                          strcmp(g_proc, "familycircled") == 0;
+
+	bool kc_target = g_is_icloud_auth_client || g_is_cloudd ||
+	                 strcmp(g_proc, "cdpd") == 0 ||
+	                 strcmp(g_proc, "bird") == 0 ||
+	                 strcmp(g_proc, "cloudphotod") == 0 ||
+	                 strcmp(g_proc, "photolibraryd") == 0 ||
+	                 strcmp(g_proc, "dataaccessd") == 0 ||
+	                 strcmp(g_proc, "calaccessd") == 0 ||
+	                 strcmp(g_proc, "com.apple.sbd") == 0 ||
+	                 strcmp(g_proc, "ProtectedCloudKeySyncing") == 0 ||
+	                 strcmp(g_proc, "fileproviderd") == 0 ||
+	                 strcmp(g_proc, "ckdiscretionaryd") == 0 ||
+	                 strcmp(g_proc, "identityservicesd") == 0;
+
+	g_needs_kc_interpose = (g_is_apsd && g_apns_on) ||
+	                       (kc_target && (g_icloud_on || hakios_boot_arg_one("apple_kc")));
+
+	if (!g_icloud_on && !g_apns_on && !g_needs_kc_interpose) {
+		return;
+	}
+	hakios_say("active icloud=%d apns=%d kc=%d", g_icloud_on ? 1 : 0, g_apns_on ? 1 : 0, g_needs_kc_interpose ? 1 : 0);
+
+	hakios_install_active_hooks();
+	if ((g_is_cloudd && g_icloud_on) || (g_is_apsd && g_apns_on) ||
+	    (g_is_icloud_auth_client && g_icloud_on)) {
+		__atomic_store_n(&g_in_add_image, 1, __ATOMIC_RELEASE);
+		_dyld_register_func_for_add_image(hakios_image_added);
+		__atomic_store_n(&g_in_add_image, 0, __ATOMIC_RELEASE);
+	}
+}

@@ -13,7 +13,11 @@
  *   read  "C <id> <state> <direction> <type> <mode> <number or ->"  state 1 originating 2 incoming 3 conversation
  *         4 cc in progress 5 alerting 6 hold 7 waiting 8 disconnecting 9 end 10 setup; direction 1 out 2 in
  *         "R <message> <result> <error> <id or ->"  the modem's answer to a command (0x20 dial, 0x21 end, 0x22 answer)
- *   write "D <number>" dial, "A <id>" answer, "E <id>" end, "T <id> <digit>" keypad tone on, "U <id>" off
+ *   write "D <number>" dial, "A <id>" answer, "E <id>" end, "T <id> <digit>" keypad tone on, "U <id>" off, "S 0/1" earpiece /
+ *         loudspeaker, "M 0/1" microphone on / muted, "H <sim>" that SIM's calls exchanged (active <-> held or waiting)
+ * (2026-12-22, two SIMs) the second SIM's calls have ids from 101 on, everywhere; "D <number>" goes over the SIM chosen in
+ * Settings (kern.hakios.cellular_voice_line), "D1 <number>" and "D2 <number>" over that one. iOS knows the SIMs as our provider's
+ * sender identities (identities(), below): with two of them its own Phone app shows which one a call uses and lets one be picked.
  * read every 150 ms (the device never waits). The call's audio is the kernel's own (the audio DSP's voice graphs).
  *
  * Lines on /dev/console: "hakios-calls: ...". Phone numbers are never logged (digit count only).
@@ -26,6 +30,7 @@
 #include <notify.h>
 #include <stdarg.h>
 #include <string.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 
 /* CallKit's methods, as the library sends them (CallKit is in callservicesd already; nothing is linked) */
@@ -39,6 +44,14 @@
 - (id)provider;
 - (void)setProvider:(id)provider;
 - (id)initWithLocalizedName:(NSString *)name;
+- (id)initWithUUID:(NSUUID *)uuid description:(NSString *)description serviceName:(NSString *)service isoCountryCode:(NSString *)country
+    handle:(id)handle shortLabel:(NSString *)label;
+- (id)initWithUUID:(NSUUID *)uuid account:(id)account;
+- (void)setPrioritizedSenderIdentities:(NSOrderedSet *)identities;
+- (void)setConfiguration:(id)configuration;
+- (void)setLocalSenderIdentityUUID:(NSUUID *)uuid;
+- (void)setLocalSenderIdentityAccountUUID:(NSUUID *)uuid;
+- (NSUUID *)localSenderIdentityUUID;
 - (void)setSupportsVideo:(BOOL)v;
 - (void)setSupportsVoicemail:(BOOL)v;
 - (void)setSupportsEmergency:(BOOL)v;
@@ -50,12 +63,17 @@
 - (void)setSupportedHandleTypes:(NSSet *)types;
 - (id)initWithType:(NSInteger)type value:(NSString *)value;
 - (void)setRemoteHandle:(id)handle;
+- (void)setISOCountryCode:(NSString *)country;
+- (NSString *)normalizedValue;
 - (void)setHasVideo:(BOOL)v;
 - (void)setSupportsHolding:(BOOL)v;
 - (void)setSupportsGrouping:(BOOL)v;
 - (void)setSupportsUngrouping:(BOOL)v;
 - (void)setSupportsDTMF:(BOOL)v;
 - (void)reportNewIncomingCallWithUUID:(NSUUID *)uuid update:(id)update completion:(void (^)(NSError *))completion;
+- (void)reportCallWithUUID:(NSUUID *)uuid updated:(id)update;
+- (BOOL)isMuted;
+- (BOOL)isOnHold;
 - (void)reportCallWithUUID:(NSUUID *)uuid endedAtDate:(NSDate *)date reason:(NSInteger)reason;
 - (void)reportOutgoingCallWithUUID:(NSUUID *)uuid startedConnectingAtDate:(NSDate *)date;
 - (void)reportOutgoingCallWithUUID:(NSUUID *)uuid connectedAtDate:(NSDate *)date;
@@ -67,9 +85,12 @@
 - (void)fail;
 - (id)delegate;
 - (dispatch_queue_t)queue;
+- (void)setSupportsRecording:(BOOL)v;
+- (void)setCallTokens:(id)tokens;
 @end
 
 #define CX_HANDLE_PHONE_NUMBER  2
+#define SIMS_COUNTRY            @"cn"           /* of the SIMs' lines and of the calls over them: the two must go together (domestic()) */
 #define CX_ENDED_FAILED         1
 #define CX_ENDED_REMOTE         2
 #define CX_ENDED_UNANSWERED     3
@@ -99,6 +120,8 @@ say(const char *format, ...)
 	}
 }
 
+#include "../cellular/sims.h"
+
 /* ---- the calls: the modem's id <-> CallKit's UUID ---------------------------------------------------------------- */
 
 #define MAX_CALLS 8
@@ -108,6 +131,9 @@ static struct hk_call {
 	__strong NSUUID *uuid;
 	int state, direction;
 	bool connecting_told, connected, ended_by_us;
+	unsigned rec_ticks;             /* polls since it connected (rec_tick) */
+	bool rec_done;
+	__strong id hold_action;        /* iOS's CXSetHeldCallAction, until the modem has answered (settle_holds) */
 } calls[MAX_CALLS];
 
 static dispatch_queue_t queue;          /* everything of ours, and the provider's delegate, on this one */
@@ -152,6 +178,10 @@ call_new(unsigned id, NSUUID *uuid, int direction)
 static void
 call_forget(struct hk_call *c)
 {
+	if (c->hold_action != nil) {
+		[c->hold_action fail];          /* (the call is gone: nothing to hold) */
+		c->hold_action = nil;
+	}
 	c->uuid = nil;
 	c->used = false;
 }
@@ -179,6 +209,187 @@ voice_write(const char *format, ...)
 	return true;
 }
 
+/*
+ * ---- hold and call waiting (2026-12-22) ----
+ *
+ * The modem has one command for all of it ("H": hold the active call, accept the waiting or held one). iOS asks piece by piece:
+ * "hold & accept" is a hold and an answer, a swap is a hold and a hold's end. So a hold is not sent at once: a moment later
+ * (settle_holds), when the other piece is there too, one "H" does both. The modem's answer completes iOS's actions.
+ */
+#define STATE_ACTIVE    3
+#define STATE_HOLD      6
+#define STATE_WAITING   7
+static bool exchanging;                 /* an "H" is with the modem */
+
+static unsigned
+sim_of(const struct hk_call *c)
+{
+	return c->id > 100 ? 2 : 1;
+}
+
+static void holds_done(bool ok);
+
+static bool
+holds_exchange(const struct hk_call *c)
+{
+	static unsigned count;
+	unsigned mine = ++count;
+
+	exchanging = voice_write("H %u", sim_of(c));
+	if (exchanging) {
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), queue, ^{
+			if (exchanging && mine == count) {
+				say("the modem never answered the hold");
+				holds_done(false);
+			}
+		});
+	}
+	return exchanging;
+}
+
+/* the modem has answered "H" (or it never will) */
+static void
+holds_done(bool ok)
+{
+	exchanging = false;
+	for (int i = 0; i < MAX_CALLS; i++) {
+		id action = calls[i].hold_action;
+
+		if (calls[i].used && action != nil) {
+			calls[i].hold_action = nil;
+			say("call %u: %s: %s", calls[i].id, [action isOnHold] ? "hold" : "hold ended", ok ? "DONE" : "REFUSED by the modem");
+			ok ? [action fulfill] : [action fail];
+		}
+	}
+}
+
+static void
+settle_holds(int tries)
+{
+	struct hk_call *todo = NULL, *waiting = NULL;
+
+	if (exchanging) {
+		return;         /* (its answer completes them) */
+	}
+	for (int i = 0; i < MAX_CALLS; i++) {
+		struct hk_call *c = &calls[i];
+
+		if (!c->used) {
+			continue;
+		}
+		if (c->state == STATE_WAITING) {
+			waiting = c;
+		}
+		if (c->hold_action != nil) {
+			BOOL hold = [c->hold_action isOnHold];
+
+			if ((hold && c->state == STATE_HOLD) || (!hold && c->state == STATE_ACTIVE)) {
+				[c->hold_action fulfill];       /* (so already) */
+				c->hold_action = nil;
+			} else if (c->state == STATE_ACTIVE || c->state == STATE_HOLD) {
+				todo = c;
+			} else {
+				say("call %u: in state %d, not one to hold", c->id, c->state);
+				[c->hold_action fail];
+				c->hold_action = nil;
+			}
+		}
+	}
+	if (todo == NULL) {
+		return;
+	}
+	if (waiting != NULL) {
+		/* "H" would take the waiting call too: only iOS's answer to it may do that (performAnswerCallAction) */
+		if (tries < 5) {
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_MSEC), queue, ^{
+				settle_holds(tries + 1);
+			});
+		} else {
+			say("call %u: not held: another one is waiting and iOS has not answered it", todo->id);
+			holds_done(false);
+		}
+		return;
+	}
+	if (!holds_exchange(todo)) {
+		holds_done(false);
+	}
+}
+
+/*
+ * ---- the SIMs as iOS's Phone app knows them (2026-12-22) ----
+ *
+ * CommCenter's provider has a "sender identity" for each line (CXSenderIdentity: a UUID, the line's name, its number). From them
+ * iOS has the letter beside a call, "Primary" on the ringing screen, the line's row above the keypad and in a contact. The UUID
+ * is the subscription's, the same as in components/cellular/cellular.m (CoreTelephony's own for a slot). The first one is what
+ * iOS dials over when nobody picks: the one chosen in Settings. With one SIM there is none, as before.
+ */
+static id configuration;                /* ours, told again when a SIM changes */
+
+static id
+identity(int line)
+{
+	Class account = objc_getClass("CXAccount"), sender = objc_getClass("CXSenderIdentity");
+	NSString *name = sim_name(line), *number = sim_number(line);
+	NSString *network = sims_string(line ? "kern.hakios.cellular2_operator" : "kern.hakios.cellular_operator");
+	id handle = number ? [[objc_getClass("CXHandle") alloc] initWithType:CX_HANDLE_PHONE_NUMBER value:number] : nil;
+	NSRange first = [name rangeOfComposedCharacterSequenceAtIndex:0];
+	id made;
+
+	if (sim_uuid(line) == nil || ![account instancesRespondToSelector:@selector(initWithUUID:description:serviceName:isoCountryCode:handle:shortLabel:)] ||
+	    ![sender instancesRespondToSelector:@selector(initWithUUID:account:)]) {
+		return nil;
+	}
+	made = [[account alloc] initWithUUID:sim_uuid(line) description:name serviceName:network ?: name isoCountryCode:SIMS_COUNTRY handle:handle
+	    shortLabel:[name substringWithRange:first]];
+	return made ? [[sender alloc] initWithUUID:sim_uuid(line) account:made] : nil;
+}
+
+/* told iOS when there are two SIMs, and again when one is renamed, gets its number, or another is chosen for calls */
+static void
+identities(bool now)
+{
+	static NSString *told;
+	bool two = two_sims();
+	int chosen = two && sims_int("kern.hakios.cellular_voice_line") == 1;
+	NSString *is;
+	id one, other;
+
+	if (!two && told == nil) {
+		return;
+	}
+	/* (not the networks' names: they come and go with the signal, and each time the Phone app would start over) */
+	is = !two ? @"one" : [NSString stringWithFormat:@"%d %@ %@ %@ %@", chosen, sim_name(0), sim_name(1), sim_number(0), sim_number(1)];
+	if ([is isEqualToString:told] || ![configuration respondsToSelector:@selector(setPrioritizedSenderIdentities:)]) {
+		return;
+	}
+	one = two ? identity(chosen) : nil;
+	other = two ? identity(!chosen) : nil;
+	if (two && (one == nil || other == nil)) {
+		say("two SIMs: no sender identities can be made: the Phone app shows no line");
+		told = is;
+		return;
+	}
+	told = is;
+	[configuration setPrioritizedSenderIdentities:two ? [NSOrderedSet orderedSetWithObjects:one, other, nil] : [NSOrderedSet orderedSet]];
+	if (!now) {
+		[provider setConfiguration:configuration];
+	}
+	say("two SIMs: the Phone app is told of %d lines, SIM %d first", two ? 2 : 0, chosen + 1);
+}
+
+static void
+say_line(id update, int line)
+{
+	if (two_sims() && [update respondsToSelector:@selector(setLocalSenderIdentityUUID:)]) {
+		[update setLocalSenderIdentityUUID:sim_uuid(line)];
+		if ([update respondsToSelector:@selector(setLocalSenderIdentityAccountUUID:)]) {
+			[update setLocalSenderIdentityAccountUUID:sim_uuid(line)];
+		}
+	}
+}
+
+#include "recording.h"
+
 /* ---- what the modem says ------------------------------------------------------------------------------------------- */
 
 static void
@@ -193,6 +404,13 @@ call_line(unsigned cid, int state, int direction, const char *number)
 				c = &calls[i];
 				c->id = cid;
 				say("call %u = the one iOS dialed", cid);
+				if (two_sims() && [provider respondsToSelector:@selector(reportCallWithUUID:updated:)]) {
+					/* (the SIM it really went over: the kernel may take the other for an emergency number) */
+					id update = [[objc_getClass("CXCallUpdate") alloc] init];
+
+					say_line(update, cid > 100);
+					[provider reportCallWithUUID:c->uuid updated:update];
+				}
 			}
 		}
 	}
@@ -208,12 +426,17 @@ call_line(unsigned cid, int state, int direction, const char *number)
 			return;
 		}
 		[update setRemoteHandle:[[objc_getClass("CXHandle") alloc] initWithType:CX_HANDLE_PHONE_NUMBER value:value]];
+		/* (without a country callservicesd makes no normalized number of the caller's: see domestic()) */
+		if ([update respondsToSelector:@selector(setISOCountryCode:)]) {
+			[update setISOCountryCode:SIMS_COUNTRY];
+		}
 		[update setHasVideo:NO];
-		[update setSupportsHolding:NO];
+		[update setSupportsHolding:YES];
 		[update setSupportsGrouping:NO];
 		[update setSupportsUngrouping:NO];
 		[update setSupportsDTMF:YES];
-		say("call %u: INCOMING (%zu digits): reported to iOS", cid, strlen(number));
+		say_line(update, cid > 100);
+		say("call %u: INCOMING over SIM %d (%zu digits): reported to iOS", cid, cid > 100 ? 2 : 1, strlen(number));
 		[provider reportNewIncomingCallWithUUID:uuid update:update completion:^(NSError *error) {
 			if (error != nil) {
 				say("call %u: iOS REFUSED the incoming call: %s", cid, error.description.UTF8String);
@@ -245,7 +468,16 @@ call_line(unsigned cid, int state, int direction, const char *number)
 	if (state == 3 && !c->connected) {
 		c->connected = true;
 		if (c->direction == 1) {
+			id update = [[objc_getClass("CXCallUpdate") alloc] init];
+
 			[provider reportOutgoingCallWithUUID:c->uuid connectedAtDate:[NSDate date]];
+			/* (an incoming call says this as it is reported) */
+			[update setSupportsHolding:YES];
+			[update setSupportsDTMF:YES];
+			say_line(update, cid > 100);
+			if ([provider respondsToSelector:@selector(reportCallWithUUID:updated:)]) {
+				[provider reportCallWithUUID:c->uuid updated:update];
+			}
 		}
 		say("call %u: CONNECTED", cid);
 	}
@@ -266,6 +498,9 @@ static void
 answer_line(unsigned message, unsigned result, unsigned error, const char *id_text)
 {
 	say("the modem answers %#x: result %u, error %u, call %s", message, result, error, id_text);
+	if (message == 0x31) {
+		holds_done(result == 0);
+	}
 	if (message == 0x20 && result != 0) {
 		/* the dial was refused: the outgoing call the modem never numbered fails */
 		for (int i = 0; i < MAX_CALLS; i++) {
@@ -324,6 +559,7 @@ voice_poll(void)
 			have = 0;
 		}
 	}
+	rec_tick();
 }
 
 /* ---- what iOS asks (the provider's delegate) ----------------------------------------------------------------------- */
@@ -354,6 +590,7 @@ voice_poll(void)
 	NSString *value = [[action handle] value];
 	char number[49];
 	size_t n = 0;
+	int sim = 0;                    /* the one picked in the Phone app; 0: as Settings has it */
 
 	for (NSUInteger i = 0; i < value.length && n < sizeof(number) - 1; i++) {
 		unichar ch = [value characterAtIndex:i];
@@ -363,8 +600,13 @@ voice_poll(void)
 		}
 	}
 	number[n] = 0;
-	say("iOS DIALS (%zu digits)", n);
-	if (n == 0 || call_new(0, [action callUUID], 1) == NULL || !voice_write("D %s", number)) {
+	if (two_sims() && [action respondsToSelector:@selector(localSenderIdentityUUID)]) {
+		NSUUID *picked = [action localSenderIdentityUUID];
+
+		sim = [picked isEqual:sim_uuid(0)] ? 1 : [picked isEqual:sim_uuid(1)] ? 2 : 0;
+	}
+	say("iOS DIALS (%zu digits)%s", n, sim == 1 ? " over SIM 1" : sim == 2 ? " over SIM 2" : "");
+	if (n == 0 || call_new(0, [action callUUID], 1) == NULL || !(sim ? voice_write("D%d %s", sim, number) : voice_write("D %s", number))) {
 		struct hk_call *c = call_by_uuid([action callUUID]);
 
 		if (c != NULL) {
@@ -380,7 +622,7 @@ voice_poll(void)
 {
 	struct hk_call *c = call_by_uuid([action callUUID]);
 
-	if (c == NULL || c->id == 0 || !voice_write("A %u", c->id)) {
+	if (c == NULL || c->id == 0 || !(c->state == STATE_WAITING ? holds_exchange(c) : voice_write("A %u", c->id))) {
 		say("iOS answers a call that is not there");
 		[action fail];
 		return;
@@ -411,14 +653,29 @@ voice_poll(void)
 
 - (void)provider:(id)p performSetHeldCallAction:(id)action
 {
-	say("iOS asks to hold a call: not yet");
-	[action fail];
+	struct hk_call *c = call_by_uuid([action callUUID]);
+
+	if (c == NULL || c->id == 0) {
+		say("iOS holds a call that is not there");
+		[action fail];
+		return;
+	}
+	say("iOS asks: call %u %s", c->id, [action isOnHold] ? "ON HOLD" : "off hold");
+	if (c->hold_action != nil) {
+		[c->hold_action fail];
+	}
+	c->hold_action = action;
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC), queue, ^{
+		settle_holds(0);
+	});
 }
 
 - (void)provider:(id)p performSetMutedCallAction:(id)action
 {
-	say("iOS asks to mute: not yet (the microphone stays on)");
-	[action fulfill];
+	BOOL muted = [action isMuted];
+
+	say("iOS asks: the microphone %s", muted ? "MUTED" : "on");
+	voice_write("M %d", muted ? 1 : 0) ? [action fulfill] : [action fail];
 }
 
 - (void)provider:(id)p performPlayDTMFCallAction:(id)action
@@ -448,6 +705,12 @@ voice_poll(void)
 - (void)provider:(id)p timedOutPerformingAction:(id)action
 {
 	say("iOS: an action timed out: %s", NSStringFromClass([action class]).UTF8String);
+	for (int i = 0; i < MAX_CALLS; i++) {
+		if (calls[i].hold_action == action) {
+			calls[i].hold_action = nil;
+			exchanging = false;
+		}
+	}
 }
 
 - (void)provider:(id)p didActivateAudioSession:(id)session
@@ -805,11 +1068,27 @@ trace_install(void)
 
 /* ---- our call source, in callservicesd's manager ------------------------------------------------------------------- */
 
+/*
+ * (2026-12-22, cool1: with two SIMs the first incoming call ended callservicesd, and no call rang) -[CSDProviderCall isDomestic] takes the
+ * country of the call's line and hands -[TUHandle normalizedValue].UTF8String to PNDecomposeForCountry() unseen; NULL there is a crash.
+ * There is no such value for a call whose update names no country, and never one for a caller who withholds the number.
+ */
+static BOOL (*domestic_was)(id, SEL);
+static BOOL
+domestic(id self, SEL _cmd)
+{
+	id handle = [self handle];
+
+	if (![handle respondsToSelector:@selector(normalizedValue)] || [handle normalizedValue] == nil) {
+		return NO;
+	}
+	return domestic_was(self, _cmd);
+}
+
 static void
 calls_start(void)
 {
 	Class source_class = objc_getClass("CXInProcessCallSource"), provider_class = objc_getClass("CXInProcessProvider");
-	id configuration;
 
 	if (source_class == Nil || provider_class == Nil || objc_getClass("CXProviderConfiguration") == Nil) {
 		say("no in-process CallKit classes: nothing done");
@@ -819,6 +1098,7 @@ calls_start(void)
 		say("a com.apple.coretelephony call source is there already (CommCenter?): ours not added");
 		return;
 	}
+	trace_one("CSDProviderCall", "isDomestic", (IMP)domestic, (IMP *)&domestic_was);
 	configuration = [[objc_getClass("CXProviderConfiguration") alloc] initWithLocalizedName:@"Phone"];
 	[configuration setSupportsVideo:NO];
 	[configuration setSupportsVoicemail:YES];
@@ -829,6 +1109,7 @@ calls_start(void)
 	[configuration setMaximumCallGroups:2];
 	[configuration setMaximumCallsPerCallGroup:1];
 	[configuration setSupportedHandleTypes:[NSSet setWithObject:@(CX_HANDLE_PHONE_NUMBER)]];
+	identities(true);
 	source = [[source_class alloc] initWithIdentifier:@"com.apple.coretelephony" bundleIdentifier:@"com.apple.CommCenter"];
 	if ([source valueForKey:@"queue"] == nil && [manager valueForKey:@"queue"] != nil) {
 		[source setValue:[manager valueForKey:@"queue"] forKey:@"queue"];
@@ -871,6 +1152,7 @@ calls_start(void)
 	dispatch_source_set_event_handler(route_timer, ^{
 		@autoreleasepool {
 			route_tick();
+			identities(false);
 		}
 	});
 	dispatch_resume(route_timer);
@@ -891,6 +1173,7 @@ manager_init(id self, SEL _cmd, id delegate, dispatch_queue_t q)
 	if (made != nil && manager == nil) {
 		manager = made;
 		trace_install();
+		rec_install();
 		/* (all295 cleanup) route_watch() not any more: its CSDCallStateController pick and AVSystemController notes never fired */
 		speaker_notes();
 		/* (once callservicesd has set up the rest: its own sources are added right after) */

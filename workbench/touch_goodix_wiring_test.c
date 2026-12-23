@@ -81,6 +81,8 @@ as_it_was(void)
 	uint32_t is[15];
 
 	board = "phone-video";
+	goodix_wired = &hakios_board()->touch;
+	se_rcg_offset = WIRED->se_clock + 0x04;
 	wiring(is);
 	same(is, was, "phone-video");
 	/* the engine's rate generator follows its clock at distances that are the same for every engine */
@@ -99,6 +101,8 @@ another_wiring(void)
 	uint32_t is[15];
 
 	board = "phone-keys";
+	goodix_wired = &hakios_board()->touch;
+	se_rcg_offset = WIRED->se_clock + 0x04;
 	wiring(is);
 	same(is, its, "phone-keys");
 	CHECK((uint32_t)GCC_VOTE == 0x61010, "the register the votes go into is the board's: %#x", (uint32_t)GCC_VOTE);

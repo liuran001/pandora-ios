@@ -43,6 +43,7 @@
 #include <vm/vm_kern_xnu.h>          /* (12377: kmem_alloc, KMA_*) */
 
 #include "adreno_gen8_regs.h"
+#include "gov_ease.h"
 
 extern void hakios_tl(const char *format, ...) __printflike(1, 2);
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
@@ -981,12 +982,130 @@ phase_gmu_start(void)
 
 #define HFI_MSG_BW_TABLE        3
 #define HFI_MSG_START           10
+#define HFI_MSG_FEATURE_CTRL    11
 #define HFI_MSG_CORE_FW_START   14
 #define HFI_MSG_TABLE           15
 #define HFI_MSG_GX_BW_PERF_VOTE 30
 #define HFI_MSG_PREPARE_SLUMBER 33
+#define HFI_FEATURE_IFPC        9
+#define HFI_IFPC_HYSTERESIS     0x1680u
 #define HFI_F2H_ERROR           100
 #define HFI_TABLE_GPU_PERF      1
+
+/*
+ * Boot-arg gpu8_ifpc=1 (default 0: off): enables Adreno 840v2 Inter-Frame Power Collapse (IFPC).
+ * Ported from mzakamin-hub/UniXNU-iceland (a059578) drivers/xnu/bsd/dev/hakios_iceland_gpu.c
+ * (adapted from UniXNU/UniXNU-sheng 1247dd5 GpuIfpc.h / GpuPowerProbe.cpp, BSD-2-Clause-Patent):
+ * sends HFI FEATURE_CTRL {0, 9, 1, 0x1680}, populates the CP power-up register list, releases the
+ * GMU OOB GPU vote while idle at rest, re-acquires it before any GX register access, and retries
+ * CP_RB_WPTR writes if the GMU AHB fence reports a dropped write during GX wake.
+ */
+static TUNABLE(uint32_t, gpu_ifpc_arg, "gpu8_ifpc", 0);
+static LCK_GRP_DECLARE(ifpc_lock_group, "gpu8-ifpc");
+static LCK_MTX_DECLARE(ifpc_lock, &ifpc_lock_group);
+static bool ifpc_feature_ok, ifpc_live;
+static volatile uint32_t ifpc_oob_held;
+static volatile uint32_t ifpc_submit_depth;
+static uint32_t ifpc_off, ifpc_on, ifpc_fr, ifpc_ffail, ifpc_pauses, ifpc_resumes, ifpc_paused;
+
+static bool
+ifpc_oob_get_locked(void)
+{
+	uint32_t granted = 0;
+
+	if (__atomic_load_n(&ifpc_oob_held, __ATOMIC_ACQUIRE) != 0) {
+		return true;
+	}
+	Gw(G8_GMU_HOST2GMU_INTR_SET, 1u << 30);         /* OOB_GPU_SET */
+	for (int i = 0; i < 1000 && !(granted & (1u << 31)); i++) {
+		sleep_us(100);
+		granted = G(G8_GMU_GMU2HOST_INTR_INFO);
+	}
+	if (granted & (1u << 31)) {
+		Gw(G8_GMU_GMU2HOST_INTR_CLR, 1u << 31);
+	}
+	if (!(granted & (1u << 31))) {
+		say("ifpc: OOB GPU grant timed out (g2h %08x pwr_clk %08x): disabling IFPC\n",
+		    granted, G(G8_GMU_PWR_CLK_STATUS));
+		ifpc_live = false;
+		return false;
+	}
+	(void)wait_bits(gpu + 4UL * G8_GMU_PWR_CLK_STATUS, 3, 0, 100);
+	Gw(G8_GMU_AHB_FENCE_STATUS_CLR, 7);
+	Gw(G8_GMU_AO_AHB_FENCE_CTRL, 0);
+	__asm__ volatile ("dsb sy");
+	__atomic_store_n(&ifpc_oob_held, 1u, __ATOMIC_RELEASE);
+	ifpc_on++;
+	return true;
+}
+
+static void
+ifpc_oob_put_locked(void)
+{
+	uint32_t granted = 0;
+
+	if (!ifpc_live || __atomic_load_n(&ifpc_oob_held, __ATOMIC_ACQUIRE) == 0) {
+		return;
+	}
+	Gw(G8_GMU_HOST2GMU_INTR_SET, 1u << 31);         /* OOB_GPU_CLEAR */
+	__asm__ volatile ("dsb sy");
+	for (int i = 0; i < 100 && !(granted & (1u << 31)); i++) {
+		granted = G(G8_GMU_GMU2HOST_INTR_INFO);
+		if (!(granted & (1u << 31))) {
+			sleep_us(10);
+		}
+	}
+	if (granted & (1u << 31)) {
+		Gw(G8_GMU_GMU2HOST_INTR_CLR, 1u << 31);
+	}
+	__atomic_store_n(&ifpc_oob_held, 0u, __ATOMIC_RELEASE);
+	ifpc_off++;
+}
+
+static bool
+ifpc_wake(void)
+{
+	bool ok;
+
+	if (!ifpc_live || __atomic_load_n(&ifpc_oob_held, __ATOMIC_ACQUIRE) != 0) {
+		return true;
+	}
+	lck_mtx_lock(&ifpc_lock);
+	ok = ifpc_oob_get_locked();
+	lck_mtx_unlock(&ifpc_lock);
+	return ok;
+}
+
+/* Fenced CP_RB_WPTR write (Linux a6xx_fenced_write / UniXNU-sheng sheng_gpu_ifpc_fenced_write). */
+static void
+ifpc_write_wptr(uint32_t wptr)
+{
+	if (!ifpc_live) {
+		Gw(G8_CP_RB_WPTR, wptr);
+		return;
+	}
+	bool dropped = true;
+
+	for (unsigned round = 0; round < 2 && dropped; round++) {
+		Gw(G8_CP_RB_WPTR, wptr);
+		__asm__ volatile ("dsb sy");
+		for (unsigned poll = 0; poll < 100; poll++) {
+			if ((G(G8_GMU_AHB_FENCE_STATUS) & 1u) == 0) {
+				dropped = false;
+				break;
+			}
+			ifpc_fr++;
+			sleep_us(10);
+			if (poll + 1 < 100) {
+				Gw(G8_CP_RB_WPTR, wptr);
+				__asm__ volatile ("dsb sy");
+			}
+		}
+	}
+	if (dropped) {
+		ifpc_ffail++;
+	}
+}
 
 static uint32_t hfi_seqnum;
 
@@ -1477,8 +1596,20 @@ phase_core_power(void)
 	}
 
 	if (!hfi_send("the table of speeds", HFI_MSG_TABLE, perf, at) ||
-	    !hfi_send("the table of bus votes", HFI_MSG_BW_TABLE, bw, BW_WORDS) ||
-	    !hfi_send("core firmware start", HFI_MSG_CORE_FW_START, empty, 2) ||
+	    !hfi_send("the table of bus votes", HFI_MSG_BW_TABLE, bw, BW_WORDS)) {
+		return false;
+	}
+	ifpc_feature_ok = false;
+	if (gpu_ifpc_arg != 0) {
+		uint32_t feature[4] = { 0, HFI_FEATURE_IFPC, 1, HFI_IFPC_HYSTERESIS };
+
+		if (hfi_send("IFPC", HFI_MSG_FEATURE_CTRL, feature, 4)) {
+			ifpc_feature_ok = true;
+		} else {
+			say("4: IFPC refused by GMU: continuing without IFPC\n");
+		}
+	}
+	if (!hfi_send("core firmware start", HFI_MSG_CORE_FW_START, empty, 2) ||
 	    !hfi_send("start", HFI_MSG_START, empty, 1)) {
 		return false;
 	}
@@ -1517,6 +1648,7 @@ phase_core_power(void)
 		gmu_log_tail();
 		return false;
 	}
+	__atomic_store_n(&ifpc_oob_held, 1u, __ATOMIC_RELEASE);
 	say("4: the 3D core: rbbm status %08x int %08x, cp rb base %08x\n", G(G8_RBBM_STATUS), G(G8_RBBM_INT_0_STATUS),
 	    G(G8_CP_RB_BASE));
 	say("4: THE 3D CORE HAS POWER AND ANSWERS\n");
@@ -2613,7 +2745,7 @@ ring_rptr(uint32_t r)
 static bool
 ring_idle(uint32_t r)
 {
-	return *ring_ats[r] == ring_rptr(r) || scratch_word(RING_FENCE_AT(r)) == last_ticket[r];
+	return scratch_word(RING_FENCE_AT(r)) == last_ticket[r] || *ring_ats[r] == ring_rptr(r);
 }
 
 /* a6xx_preempt.h get_next_ring: the first ring by priority with something in it */
@@ -2633,7 +2765,7 @@ static void
 preempt_update_wptr(uint32_t r)
 {
 	if (restore_wptr[r]) {
-		Gw(G8_CP_RB_WPTR, *ring_ats[r]);
+		ifpc_write_wptr(*ring_ats[r]);
 		restore_wptr[r] = false;
 	}
 }
@@ -2704,10 +2836,18 @@ extern void gen8_gpu_report(const char *why);
  * reset of the core is written for dada yet; one that is must set both rings up again, as phase_core_start and
  * preempt_setup do). True: look again soon.
  */
+static bool all_done(void);
+
 static bool
 preempt_poll(void)
 {
 	if (!preempt_on || preempt_halted) {
+		return false;
+	}
+	if (preempt_state == PREEMPT_NONE && all_done()) {
+		return false;
+	}
+	if (!ifpc_wake()) {
 		return false;
 	}
 	if (preempt_state == PREEMPT_TRIGGERED) {
@@ -2844,7 +2984,7 @@ ring_flush(uint32_t r)
 {
 	to_memory(ring_blocks[r]->memory, ring_blocks[r]->size);
 	if (!preempt_in_flight() && cur_ring == r) {
-		Gw(G8_CP_RB_WPTR, *ring_ats[r]);
+		ifpc_write_wptr(*ring_ats[r]);
 	} else {
 		restore_wptr[r] = true;
 	}
@@ -3086,6 +3226,11 @@ submit_rings(const uint64_t *addresses, const uint32_t *words, uint32_t count)
 	uint32_t r = submit_ring, wanted = 96 + 4 * count, room = 0, ticket, slot;
 
 	submit_ring = 0;
+	__atomic_add_fetch(&ifpc_submit_depth, 1u, __ATOMIC_ACQ_REL);
+	if (!ifpc_wake()) {
+		__atomic_sub_fetch(&ifpc_submit_depth, 1u, __ATOMIC_RELEASE);
+		return 0;
+	}
 	lck_mtx_lock(preempt_lock);
 	for (int i = 0; i < 20000; i++) {
 		room = (ring_rptr(r) + RING_WORDS - *ring_ats[r] - 1) % RING_WORDS;
@@ -3103,6 +3248,7 @@ submit_rings(const uint64_t *addresses, const uint32_t *words, uint32_t count)
 	}
 	if (room < wanted) {
 		lck_mtx_unlock(preempt_lock);
+		__atomic_sub_fetch(&ifpc_submit_depth, 1u, __ATOMIC_RELEASE);
 		return 0;
 	}
 	times_add();
@@ -3181,6 +3327,7 @@ submit_rings(const uint64_t *addresses, const uint32_t *words, uint32_t count)
 	lck_mtx_unlock(preempt_lock);
 	thread_wakeup((event_t)&preempt_poller);
 	gov_submitted();
+	__atomic_sub_fetch(&ifpc_submit_depth, 1u, __ATOMIC_RELEASE);
 	return ticket;
 }
 
@@ -3225,6 +3372,11 @@ gen8_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count
 	if (preempt_on) {
 		return submit_rings(addresses, words, count);
 	}
+	__atomic_add_fetch(&ifpc_submit_depth, 1u, __ATOMIC_ACQ_REL);
+	if (!ifpc_wake()) {
+		__atomic_sub_fetch(&ifpc_submit_depth, 1u, __ATOMIC_RELEASE);
+		return 0;
+	}
 	for (int i = 0; i < 20000; i++) {
 		room = (G(G8_CP_RB_RPTR) + RING_WORDS - ring_at - 1) % RING_WORDS;
 		if (room >= wanted) {
@@ -3233,6 +3385,7 @@ gen8_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count
 		sleep_us(100);
 	}
 	if (room < wanted) {
+		__atomic_sub_fetch(&ifpc_submit_depth, 1u, __ATOMIC_RELEASE);
 		return 0;
 	}
 	times_add();
@@ -3277,10 +3430,11 @@ gen8_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count
 	ring(fence);
 	ring_thread(THREAD_BOTH);
 	ring_command(CP_SET_MARKER, 1);
-	ring(0x100);                            /* IFPC on (the GMU has it off anyway) */
+	ring(0x100);                            /* IFPC on (active when gpu8_ifpc=1) */
 	to_memory(core_ring.memory, core_ring.size);
-	Gw(G8_CP_RB_WPTR, ring_at);
+	ifpc_write_wptr(ring_at);
 	gov_submitted();
+	__atomic_sub_fetch(&ifpc_submit_depth, 1u, __ATOMIC_RELEASE);
 	return fence;
 }
 
@@ -3524,6 +3678,8 @@ gen8_gpu_report(const char *why)
 {
 	uint32_t context = smmu_context(&core_space);
 
+	(void)ifpc_wake();
+
 	say("gpu: %s: submission %u is the last, done %u (bv %u); rptr %u wptr %u; status %08x int %08x\n", why, fence,
 	    *(volatile uint32_t *)(core_scratch.memory + FENCE_AT), *(volatile uint32_t *)(core_scratch.memory + BV_FENCE_AT),
 	    G(G8_CP_RB_RPTR), ring_at, G(G8_RBBM_STATUS), G(G8_RBBM_INT_0_STATUS));
@@ -3637,6 +3793,7 @@ gen8_gpu_recover(void)
 	if (preempt_on) {
 		lck_mtx_lock(preempt_lock);
 	}
+	(void)ifpc_wake();
 	say("gpu: RECOVERY %u: the core is halted, reset and started again\n", gen8_recoveries);
 	aperture(PIPE_NONE);
 	Gw(G8_CP_SQE_CNTL, 0);
@@ -3677,6 +3834,10 @@ gen8_gpu_recover(void)
 	}
 	if (ok && preempt_on) {
 		ok = preempt_restart();
+	} else if (ok && ifpc_live) {
+		uint32_t ifpc_n, preempt_n, dyn_n;
+
+		preempt_pwrup_list(&ifpc_n, &preempt_n, &dyn_n);
 	}
 	/* every submission given up as done (msm recover_worker): the waits end; the rings' read positions back at 0 */
 	*(volatile uint32_t *)(core_scratch.memory + FENCE_AT) = fence;
@@ -3737,6 +3898,7 @@ gen8_gpu_stop(void)
 static void
 gpu_block_stop(void)
 {
+	(void)ifpc_wake();
 	if (core_runs) {
 		Gw(G8_CP_SQE_CNTL, 0);
 		Gw(G8_GBIF_HALT, 1);
@@ -3746,6 +3908,8 @@ gpu_block_stop(void)
 		uint32_t empty[2] = { 0, 0 };
 
 		Gw(G8_GMU_HOST2GMU_INTR_SET, 1u << 31);         /* OOB GPU clear */
+		__atomic_store_n(&ifpc_oob_held, 0u, __ATOMIC_RELEASE);
+		ifpc_live = false;
 		sleep_ms(5);
 		hfi_send("prepare slumber", HFI_MSG_PREPARE_SLUMBER, empty, 2);
 		core_powered = false;
@@ -3846,6 +4010,56 @@ clock_gating_on(void)
 
 static void gov_start(void);
 
+/*
+ * (idle_gating=1 and idle_probe=2, board/idle_probe.c) the clock gating above, switched while the core rests, and back as it was: a8xx_set_hwcg(false).
+ * False: the GPU is not ours or at work, gating is on from the start (gpu8_cg=1), or its list was not taken.
+ */
+bool hakios_gen8_idle_gating(bool on);
+bool
+hakios_gen8_idle_gating(bool on)
+{
+	static bool is_on;
+	bool done = false;
+
+	if (on == is_on) {
+		return true;
+	}
+	if (!kept || preempt_halted || gpu_clock_gating) {
+		return false;
+	}
+	if (preempt_on) {
+		lck_mtx_lock(preempt_lock);
+	}
+	(void)ifpc_wake();
+	if (on && kept && !preempt_halted && all_done()) {
+		Gw(G8_GPU_GMU_AO_GMU_CGC_MODE_CNTL, 0x00020202);
+		Gw(G8_GPU_GMU_AO_GMU_CGC_DELAY_CNTL, 0x110111);
+		Gw(G8_GPU_GMU_AO_GMU_CGC_HYST_CNTL, 0x55555);
+		Gw(G8_RBBM_CLOCK_CNTL_GLOBAL, 1);
+		Gw(G8_RBBM_CGC_GLOBAL_LOAD_CMD, 1);
+		Gw(G8_RBBM_CGC_P2S_TRIG_CMD, 1);
+		for (int i = 0; i < 100 && !(done = (G(G8_RBBM_CGC_P2S_STATUS) & 1) != 0); i++) {
+			sleep_us(10);
+		}
+		if (done) {
+			Gw(G8_RBBM_CLOCK_CNTL_GLOBAL, 0);
+		}
+	}
+	if (kept && !preempt_halted && !done && (is_on || on)) {
+		Gw(G8_RBBM_CLOCK_CNTL_GLOBAL, 1);
+		Gw(G8_RBBM_CGC_GLOBAL_LOAD_CMD, 0);
+		Gw(G8_GPU_GMU_AO_GMU_CGC_MODE_CNTL, 0);
+		Gw(G8_GPU_GMU_AO_GMU_CGC_DELAY_CNTL, 0);
+		Gw(G8_GPU_GMU_AO_GMU_CGC_HYST_CNTL, 0);
+	}
+	is_on = done;
+	if (preempt_on) {
+		lck_mtx_unlock(preempt_lock);
+	}
+	say("clock gating (idle_probe): %s\n", done ? "on" : on ? "not taken, or the core is at work: off" : "off again");
+	return done == on;
+}
+
 void
 hakios_gen8_init(void)
 {
@@ -3918,6 +4132,13 @@ hakios_gen8_init(void)
 		}
 		say("THE GPU STAYS ON for the system to draw with: the service HakiosGPU\n");
 		clock_gating_on();
+		if (gpu_ifpc_arg != 0 && ifpc_feature_ok) {
+			uint32_t ifpc_n, preempt_n, dyn_n;
+
+			preempt_pwrup_list(&ifpc_n, &preempt_n, &dyn_n);
+			ifpc_live = true;
+			say("ifpc (gpu8_ifpc=1): live (list %u+%u, %u)\n", ifpc_n, preempt_n, dyn_n);
+		}
 		HakiosGPUStart();
 		gov_start();
 		say("done\n");
@@ -3955,17 +4176,32 @@ static LCK_GRP_DECLARE(speed_lock_group, "gpu8-speed");
 static LCK_MTX_DECLARE(speed_lock, &speed_lock_group);
 static bool speed_closed;               /* the GPU is being given back */
 
+/*
+ * (idle_gpu_bus, board/idle_probe.c) At rest too the GMU holds the memory's bandwidth of its speed, 5.3 GB/s: the memory, its cache and
+ * the ways there run for it day and night. While the screen is off and the core has nothing to do it is asked for level 0 of the
+ * table instead (none: what Linux's OPPs without a bandwidth send, and what this GPU ran with until bus_table_fill() was written).
+ * The next speed asked for, as the first submission wakes the governor, brings the bandwidth back in the same message.
+ */
+static volatile bool gov_bus_wish;              /* the screen is off */
+static bool gov_bus_off;                        /* it is given back now (the governor's thread) */
+static uint32_t gov_bus_times;
+
+static bool speed_send(uint32_t index, uint32_t bus);
+
 bool hakios_gen8_set_speed(uint32_t index);
 bool
 hakios_gen8_set_speed(uint32_t index)
 {
+	return index >= 1 && index < GPU_SPEEDS && speed_send(index, gpu_bus_index(index));
+}
+
+static bool
+speed_send(uint32_t index, uint32_t bus)
+{
 	uint32_t vote[4] = { 0, 1, index, 0 };  /* {header, ack_type blocking, freq index, bw index} (see the first vote) */
 	bool ok;
 
-	if (index < 1 || index >= GPU_SPEEDS) {
-		return false;
-	}
-	vote[3] = gpu_bus_index(index);         /* a6xx_gmu_set_freq: the OPP's bandwidth's index, with every speed */
+	vote[3] = bus;                          /* a6xx_gmu_set_freq: the OPP's bandwidth's index, with every speed */
 	lck_mtx_lock(&speed_lock);
 	ok = !speed_closed && core_powered && gmu_runs;
 	if (ok) {
@@ -4032,21 +4268,78 @@ gov_wake_index(void)
  * 50 % of the time) while each frame took ~8 ms of the core there: 8 ms between a touch and the screen, half a 60 Hz
  * frame. Now also: the speed at which the longest submission since the last look would have taken gpu8_frame_us
  * (default 4 ms; 0 = by load alone, as before) -- up at once, down as before (after GOV_DOWN_LOOKS).
+ *
+ * (pandora, 2026-12-22) ... of a phone that is not warm. With the thermal guard three steps down the App Store's spinner,
+ * 30 frames a second of 3 ms each -- 8 % of the time --, held the core at 826 MHz for 22 s of every 30: the guard lowered the
+ * ceiling and this put the core at it. A warm phone's frame may take 1.5 times as long (guard 1, 2), then twice (from 3):
+ * 8 ms, a 120 Hz frame still. gpu8_frame_warm=0: the same time however warm.
  */
 static TUNABLE(uint32_t, gpu_frame_us, "gpu8_frame_us", 4000);
+static TUNABLE(uint32_t, gpu_frame_warm, "gpu8_frame_warm", 1);
+
+static uint32_t
+gov_frame_us(uint32_t guard)
+{
+	if (!gpu_frame_warm || guard == 0) {
+		return gpu_frame_us;
+	}
+	return guard < 3 ? gpu_frame_us + gpu_frame_us / 2 : gpu_frame_us * 2;
+}
+
+/*
+ * gpu8_ease=N (gov_ease.h): 1: while the screen has not been touched for 3 s the GPU gets the speed its work fills to 70 % over the last
+ * 8 looks, a frame allowed 6 ms, not the one that would have left the busiest look half idle; 2: also while it is touched (to
+ * measure with); 0 (when not given): as before.
+ */
+static TUNABLE(uint32_t, gpu_ease, "gpu8_ease", 0);
+extern uint64_t hakios_touch_last;      /* input.c */
+
 static uint32_t frame_raised;           /* looks that went higher for a frame's time than load would have (the 30 s line) */
 
 static bool
 gov_to(uint32_t *now_at, uint32_t index, uint32_t *votes)
 {
-	if (index == *now_at) {
+	if (index == *now_at && !gov_bus_off) {
 		return true;
 	}
 	if (!hakios_gen8_set_speed(index)) {
 		return false;
 	}
+	gov_bus_off = false;
 	*now_at = index;
 	(*votes)++;
+	return true;
+}
+
+/* at rest: the memory's bandwidth given back while the screen is off, or taken again; false: the GMU did not take it */
+static bool
+gov_rest_bus(uint32_t index)
+{
+	const bool off = gov_bus_wish && all_done();
+
+	if (off == gov_bus_off) {
+		return true;
+	}
+	if (!speed_send(index, off ? 0 : gpu_bus_index(index))) {
+		return false;
+	}
+	gov_bus_off = off;
+	if (off && gov_bus_times++ < 3) {
+		say("gov: the screen is off and nothing is drawn: no memory bandwidth is held for the GPU (level 0, %u before)\n",
+		    gpu_bus_index(index));
+	}
+	return true;
+}
+
+bool hakios_gen8_idle_bus(bool on);
+bool
+hakios_gen8_idle_bus(bool on)
+{
+	if (on && (!kept || speed_closed || !gpu_gov_on || bus_levels < 2)) {
+		return false;
+	}
+	gov_bus_wish = on;
+	thread_wakeup((event_t)&gov_event);
 	return true;
 }
 
@@ -4056,15 +4349,38 @@ gov_thread(__unused void *parameter, __unused wait_result_t result)
 	uint32_t top = gpu_speed_index >= 1 && gpu_speed_index < GPU_SPEEDS ? gpu_speed_index : 1, at = top, votes = 0, quiet = 0;
 	uint32_t down = 0, down_most = 0, submitted = gov_submissions, ms_at[GPU_SPEEDS_MAX] = { 0 }, done = 0, stuck = 0;
 	uint64_t busy = hakios_gen8_busy_us(), then = mach_absolute_time(), said = then, worked = 0, ns;
+	struct ease_gpu ease = { { 0 }, { 0 }, 0 };
+	uint32_t eased_looks = 0;
 
 	for (;;) {
-		uint64_t now, busy_now, took, us, longest_us;
-		uint32_t guard, cap, submitted_now, load, want, need, done_now;
-		bool rested = false;
+		uint64_t now, busy_now, took, us, longest_us, touched = hakios_touch_last;
+		uint32_t guard, cap, submitted_now, load, want, need, done_now, frame_us, eased_mhz;
+		bool rested = false, eased;
 
 		if (quiet >= GOV_IDLE_LOOKS) {
-			if (!gov_to(&at, GOV_REST, &votes)) {
+			if (at != GOV_REST && !gov_to(&at, GOV_REST, &votes)) {
 				break;
+			}
+			if (!gov_rest_bus(at)) {
+				break;
+			}
+			if (ifpc_live) {
+				if (ifpc_paused != 0) {
+					ifpc_paused = 0;
+					ifpc_resumes++;
+				}
+				if (preempt_on) {
+					lck_mtx_lock(preempt_lock);
+				}
+				lck_mtx_lock(&ifpc_lock);
+				if (kept && !preempt_halted && (!preempt_on || preempt_state == PREEMPT_NONE) && all_done() &&
+				    __atomic_load_n(&ifpc_submit_depth, __ATOMIC_ACQUIRE) == 0 && gov_submissions == submitted) {
+					ifpc_oob_put_locked();
+				}
+				lck_mtx_unlock(&ifpc_lock);
+				if (preempt_on) {
+					lck_mtx_unlock(preempt_lock);
+				}
 			}
 			gov_resting = true;
 			__asm__ volatile ("dmb ish");
@@ -4096,6 +4412,7 @@ gov_thread(__unused void *parameter, __unused wait_result_t result)
 		longest_ticks = 0;
 		submitted_now = gov_submissions;
 		guard = hakios_thermal_guard();
+		frame_us = gov_frame_us(guard);
 		cap = top > guard ? top - guard : 1;
 		cap = MAX(cap, MIN(top, GOV_LEAST));
 		done_now = scratch_word(RING_FENCE_AT(0)) + scratch_word(RING_FENCE_AT(1));
@@ -4131,8 +4448,15 @@ gov_thread(__unused void *parameter, __unused wait_result_t result)
 			quiet = 0;
 			load = us != 0 ? (uint32_t)MIN(100, took * 100 / us) : 0;
 			need = (uint32_t)((uint64_t)(gpu_speeds[at].hz / 1000000) * load / GOV_LOAD);
-			if (gpu_frame_us != 0 && longest_us > gpu_frame_us) {
-				uint32_t frame_need = (uint32_t)MIN((uint64_t)(gpu_speeds[at].hz / 1000000) * longest_us / gpu_frame_us, 100000);
+			absolutetime_to_nanoseconds(now > touched ? now - touched : 0, &ns);
+			eased = ease_now(gpu_ease, ns / NSEC_PER_MSEC);
+			/* (told of every look, that it knows the last ones when the finger has gone) */
+			eased_mhz = ease_gpu_mhz(&ease, gpu_speeds[at].hz / 1000000, us, took, longest_us, frame_us);
+			if (eased) {
+				need = eased_mhz;
+				eased_looks++;
+			} else if (frame_us != 0 && longest_us > frame_us) {
+				uint32_t frame_need = (uint32_t)MIN((uint64_t)(gpu_speeds[at].hz / 1000000) * longest_us / frame_us, 100000);
 
 				if (frame_need > need) {
 					need = frame_need;
@@ -4141,7 +4465,7 @@ gov_thread(__unused void *parameter, __unused wait_result_t result)
 			}
 			for (want = MIN(cap, GOV_LEAST); want < cap && gpu_speeds[want].hz / 1000000 < need; want++) {
 			}
-			if (load >= GOV_JUMP) {
+			if (!eased && load >= GOV_JUMP) {
 				want = cap;
 			}
 			if (want >= at || at > cap) {
@@ -4158,6 +4482,12 @@ gov_thread(__unused void *parameter, __unused wait_result_t result)
 			if (!gov_to(&at, want, &votes)) {
 				break;
 			}
+			if (ifpc_live && ifpc_paused == 0 && (at >= GOV_LEAST && us != 0 && took * 4 >= us)) {
+				if (ifpc_wake()) {
+					ifpc_paused = 1;
+					ifpc_pauses++;
+				}
+			}
 		}
 		submitted = submitted_now;
 		absolutetime_to_nanoseconds(now - said, &ns);
@@ -4170,9 +4500,13 @@ gov_thread(__unused void *parameter, __unused wait_result_t result)
 					n += (size_t)snprintf(line + n, sizeof(line) - n, " %u:%u", gpu_speeds[i].hz / 1000000, ms_at[i]);
 				}
 			}
-			say("gov: %llu s, worked %llu ms, %u votes, %u looks raised for a frame's time (%u us), guard %u; MHz:ms%s\n",
-			    ns / NSEC_PER_SEC, worked / 1000, votes, frame_raised, gpu_frame_us, guard, line);
-			frame_raised = 0;
+			say("gov: %llu s, worked %llu ms, %u votes, %u looks raised for a frame's time (%u us), %u eased, guard %u; MHz:ms%s\n",
+			    ns / NSEC_PER_SEC, worked / 1000, votes, frame_raised, frame_us, eased_looks, guard, line);
+			if (ifpc_live) {
+				say("ifpc: active=%u off=%u on=%u fr=%u ffail=%u pauses=%u resumes=%u\n",
+				    ifpc_paused ? 0 : 1, ifpc_off, ifpc_on, ifpc_fr, ifpc_ffail, ifpc_pauses, ifpc_resumes);
+			}
+			frame_raised = eased_looks = 0;
 			bzero(ms_at, sizeof(ms_at));
 			worked = 0;
 			votes = 0;

@@ -34,6 +34,7 @@
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
 #include <sys/board/input.h>
+#include <libkern/sysctl.h>
 #include <sys/systm.h>
 
 extern void hakios_tl(const char *format, ...) __printflike(1, 2);
@@ -51,6 +52,7 @@ static vm_offset_t tlmm, gcc, se, rsc, cmd_db;
  * while the phone runs.
  */
 #include "log.h"
+#include "rear_thp.h"
 #define printf hakios_say
 
 /*
@@ -109,12 +111,48 @@ static const goodix_wiring_t popsicle_rear = {
 };
 #define REAR_RCG_OFFSET         0xa828c
 
+/*
+ * (2026-12-21, experimental: never run on a phone) pandora's rear touch, from its Android device tree (dtbo fragment@44 =
+ * qupv3_se15_spi = spi@1988000, the same engine, clocks and pins as popsicle's): a FocalTech controller ("focaltech,fts",
+ * firmware /odm/firmware/focaltech_ts_fw.bin, 112 KB, downloaded by the host: Xiaomi runs it for touch host processing,
+ * pandora_focal_thp_config.ini), interrupt gpio201, reset gpio185, analog supply touch_avdd_vreg_second = gpio82 -- and
+ * its I/O supply touch_iovdd_vreg_second is a GPIO-switched one, gpio29, not an RPMh regulator (rear_io_gpio).
+ * display-coords 90400 x 57200 at super-resolution 100 = 904 x 572; focaltech,super-resolution-factors 16: the 15-bit report
+ * coordinates are taken as pixels x 16 (14464 x 9152) -- boot-args rear_touch_max_x= / rear_touch_max_y= change that.
+ */
+static const goodix_wiring_t pandora_rear = {
+	.serial_engine = 0x1988000,
+	.m_ahb_clock = 0x233f0, .s_ahb_clock = 0x233f4, .se_clock = 0xa827c,
+	.vote_register = 0x52018, .vote = { 11, 10, 8, 9, 14 },
+	.data_in = 12, .data_out = 13, .clock = 14, .chip_select = 15,
+	.interrupt = 201, .reset = 185, .analog_enable = 82,
+	.vendor_pin = { -1, -1 },
+	.io_supply = NULL, .analog_supply = NULL,
+	.max_x = 904 * 16, .max_y = 572 * 16,
+};
+static int rear_io_gpio = -1;           /* the I/O supply switched by this pin (pandora's gpio29); -1: RPMh's io_supply */
+static bool rear_focaltech;             /* the rear's controller is a FocalTech (pandora) */
+/*
+ * boot-arg rear_touch_parse=N (pandora): 0 (default) the chip is found, eight frames logged and nothing more; 1 the fingers worked
+ * out here from its raw frames (rear_thp.h); 2 the chip asked for coordinates of its own (register 0x9e = 0, "TIC" in Xiaomi's driver)
+ */
+static uint32_t rear_touch_parse;
+/*
+ * boot-arg rear_touch_rec=N (pandora): whole frames of the first touches in the log ("rt: ..."), for tools to work out the
+ * directions and the thresholds from; 1 the raw frames, 2 also, after five touches, a minute of the chip's own coordinates
+ */
+static uint32_t rear_touch_rec;
+static uint32_t rear_touch_flip;        /* boot-arg rear_touch_flip: 1 = left-right, 2 = top-bottom, 4 = the frame's rows and columns exchanged */
+static uint8_t focaltech_id_h, focaltech_id_l, focaltech_boot_h, focaltech_boot_l;
+static uint8_t focaltech_last_raw[16];
+
 /* A finger to iOS's main touch queue -- or, in rear mode, to /dev/hakios-rear-touch for reard (board/input.c), and counted */
 static struct {
 	uint32_t downs, moves, ups, last_x, last_y;
 } rear_seen;
 static bool looking_only;              /* touchscreen=-1 / rear_touch=-1 */
 
+bool hakios_rear_touch_wanted(void);    /* (board/rear.c) the rear screen is on, or dark but to be woken with a tap */
 bool hakios_rear_mirror_touch(uint32_t *x, uint32_t *y);     /* (iokit/Kernel/MiniIOMobileFramebuffer.cpp, mirror2) */
 
 static void
@@ -226,6 +264,13 @@ static bool io_voted;           /* ... and the request sent: it is withdrawn whe
 static bool
 io_supply_on(void)
 {
+	if (rear_io_gpio >= 0) {
+		/* (pandora's rear: a fixed regulator behind a pin, as touch_avdd's) */
+		gpio_output((unsigned)rear_io_gpio, true, PULL_NONE, 2);
+		io_voted = true;
+		printf("goodix: I/O supply on (gpio%d)\n", rear_io_gpio);
+		return true;
+	}
 	uint32_t base = rpmh_address(WIRED->io_supply);
 	uint32_t address[3] = { base + VRM_VOLTAGE, base + VRM_ENABLE, base + VRM_MODE };
 	uint32_t data[3] = { io_millivolts, 1, VRM_MODE_LDO_HPM };
@@ -255,6 +300,12 @@ io_supply_off(void)
 {
 	uint32_t address = io_supply + VRM_ENABLE, off = 0;
 
+	if (rear_io_gpio >= 0) {
+		gpio_output((unsigned)rear_io_gpio, false, PULL_NONE, 2);
+		io_voted = false;
+		printf("goodix: I/O supply off (gpio%d)\n", rear_io_gpio);
+		return true;
+	}
 	if (rpmh_write(&address, &off, 1) != NULL) {
 		return false;
 	}
@@ -810,7 +861,7 @@ goodix_poll(void)
 #define FOCALTECH_TOUCH_DATA        0x01		/* the touch report lives at this address */
 #define FOCALTECH_MAX_TOUCHES       10
 #define FOCALTECH_TOUCH_REPORT_LEN  (2 + 6 * FOCALTECH_MAX_TOUCHES)
-#define FOCALTECH_MAX_TRANSFER      (7 + FOCALTECH_TOUCH_REPORT_LEN + 2)
+#define FOCALTECH_MAX_TRANSFER      (7 + THP_FRAME_MOST + 2)     /* (pandora's raw frames; a report is 62 bytes) */
 
 static uint8_t focaltech_tx[FOCALTECH_MAX_TRANSFER], focaltech_rx[FOCALTECH_MAX_TRANSFER];
 
@@ -950,14 +1001,26 @@ focaltech_read_boot_id(uint8_t *high, uint8_t *low)
 }
 
 /* Vendor fts_wait_tp_to_valid: poll chip ID for up to TIMEOUT_READ_REG (1 s) at 200 ms steps. */
+/* an ID that is the chip's: FT3680's 56 62; on pandora's rear (model not known) anything but all zeros or all ones */
+static bool
+focaltech_id_ok(uint8_t high, uint8_t low)
+{
+	if (rear_focaltech) {
+		return !(high == 0x00 && low == 0x00) && !(high == 0xff && low == 0xff);
+	}
+	return high == 0x56 && low == 0x62;
+}
+
 static bool
 focaltech_wait_valid(uint8_t *high, uint8_t *low)
 {
 	for (int attempt = 0; attempt < 5; attempt++) {
 		if (focaltech_read(FOCALTECH_CHIP_ID_H, high, 1) &&
 		    focaltech_read(FOCALTECH_CHIP_ID_L, low, 1) &&
-		    *high == 0x56 && *low == 0x62) {
-			printf("focaltech: FT3680 runtime ID valid after %d attempt(s)\n", attempt + 1);
+		    focaltech_id_ok(*high, *low)) {
+			focaltech_id_h = *high;
+			focaltech_id_l = *low;
+			printf("focaltech: runtime ID %02x %02x valid after %d attempt(s)\n", *high, *low, attempt + 1);
 			return true;
 		}
 		sleep_ms(200);			/* vendor INTERVAL_READ_REG */
@@ -981,8 +1044,10 @@ focaltech_enter_boot_rom(void)
 		gpio_set(PIN_RESET, true);
 		sleep_ms(FTS_CMD_START_DELAY + cnt * 8);
 		if (focaltech_read_boot_id(&boot_high, &boot_low) &&
-		    boot_high == 0x56 && boot_low == 0x62) {
-			printf("focaltech: in boot ROM after reset %d\n", cnt);
+		    focaltech_id_ok(boot_high, boot_low)) {
+			focaltech_boot_h = boot_high;
+			focaltech_boot_l = boot_low;
+			printf("focaltech: in boot ROM after reset %d (boot ID %02x %02x)\n", cnt, boot_high, boot_low);
 			return true;
 		}
 		printf("focaltech: boot ID attempt %d: %02x %02x (not 56 62)\n", cnt, boot_high, boot_low);
@@ -1120,7 +1185,7 @@ focaltech_contact_update(uint32_t id, uint32_t event, uint32_t x, uint32_t y,
 		focaltech_contact[id].seen = true;
 		if (focaltech_contact[id].down) {
 			focaltech_contact[id].down = false;
-			hakios_touch_post(HAKIOS_TOUCH_UP, id, focaltech_contact[id].x, focaltech_contact[id].y);
+			touch_out(HAKIOS_TOUCH_UP, id, focaltech_contact[id].x, focaltech_contact[id].y);
 		}
 		return;
 	}
@@ -1140,9 +1205,9 @@ focaltech_contact_update(uint32_t id, uint32_t event, uint32_t x, uint32_t y,
 	focaltech_contact[id].seen = true;
 	if (!focaltech_contact[id].down) {
 		focaltech_contact[id].down = true;
-		hakios_touch_post(HAKIOS_TOUCH_DOWN, id, x, y);
+		touch_out(HAKIOS_TOUCH_DOWN, id, x, y);
 	} else if (focaltech_contact[id].x != x || focaltech_contact[id].y != y) {
-		hakios_touch_post(HAKIOS_TOUCH_MOVE, id, x, y);
+		touch_out(HAKIOS_TOUCH_MOVE, id, x, y);
 	}
 	focaltech_contact[id].x = x;
 	focaltech_contact[id].y = y;
@@ -1158,7 +1223,7 @@ focaltech_release(void)
 	for (uint32_t i = 0; i < FOCALTECH_MAX_TOUCHES; i++) {
 		if (focaltech_contact[i].down) {
 			focaltech_contact[i].down = false;
-			hakios_touch_post(HAKIOS_TOUCH_UP, i, focaltech_contact[i].x, focaltech_contact[i].y);
+			touch_out(HAKIOS_TOUCH_UP, i, focaltech_contact[i].x, focaltech_contact[i].y);
 		}
 	}
 }
@@ -1210,7 +1275,7 @@ focaltech_report(const uint8_t *report)
 	for (uint32_t i = 0; i < FOCALTECH_MAX_TOUCHES; i++) {
 		if (!focaltech_contact[i].seen && focaltech_contact[i].down) {
 			focaltech_contact[i].down = false;
-			hakios_touch_post(HAKIOS_TOUCH_UP, i, focaltech_contact[i].x, focaltech_contact[i].y);
+			touch_out(HAKIOS_TOUCH_UP, i, focaltech_contact[i].x, focaltech_contact[i].y);
 		}
 	}
 }
@@ -1243,9 +1308,29 @@ focaltech_poll(void)
 			focaltech_release();
 		}
 	} else {
+		static unsigned raw_said;
+
 		failed = 0;
 		seen.reports++;
-		focaltech_report(report);
+		memcpy(focaltech_last_raw, report, sizeof(focaltech_last_raw));
+		if (rear_focaltech && (!rear_touch_parse || (report[0] == 0xa5 && report[1] == 0x62))) {
+			/* (a raw frame is never taken for a report, whatever was asked for) */
+			if (raw_said < 8) {
+				raw_said++;
+				printf("focaltech (rear): raw[%u] %02x %02x | %02x %02x %02x %02x %02x %02x | %02x %02x %02x %02x %02x %02x | %02x %02x\n",
+				    raw_said, report[0], report[1], report[2], report[3], report[4], report[5], report[6], report[7],
+				    report[8], report[9], report[10], report[11], report[12], report[13], report[14], report[15]);
+			}
+		} else {
+			if (rear_mode && raw_said < 24 && (report[1] & 0x0f) != 0) {
+				/* (pandora's rear, experimental: what a THP firmware leaves at 0x01 when a finger is down) */
+				raw_said++;
+				printf("focaltech (rear): report %02x %02x | %02x %02x %02x %02x %02x %02x | %02x %02x %02x %02x %02x %02x\n",
+				    report[0], report[1], report[2], report[3], report[4], report[5], report[6], report[7], report[8], report[9],
+				    report[10], report[11], report[12], report[13]);
+			}
+			focaltech_report(report);
+		}
 	}
 	/*
 	 * As goodix_poll(): fingers left down while the chip has said nothing believable for a while are lifted. Counted
@@ -1261,6 +1346,457 @@ focaltech_poll(void)
 	}
 }
 
+/* ---- pandora's rear screen: fingers from raw frames (rear_thp.h) ----------------------------------------- */
+
+/* the chip's registers, from Xiaomi's driver for it (focaltech_3383: enum THP_IC_MODE_COMD_TYPE, focaltech_common.h) */
+#define FT3383_POWER            0xa5            /* 0 active, 1 monitoring (it wakes itself for a finger), 3 asleep until a reset */
+#define FT3383_MONITOR          1
+#define FT3383_SLEEP            3
+#define FT3383_IDLE_FAST        0x35            /* 16 bits: 1 = the baseline refreshed often while idle; HyperOS writes 0 when it rests */
+#define FT3383_OUTPUT           0x9e            /* 0x41 raw frames (what it starts with), 0 coordinates */
+#define FT3383_OUTPUT_FRAMES    0x41
+#define FT3383_CHARGER          0x8b
+#define FT3383_HOST_RESET       0xb6            /* 1: the reset to come is the phone's, not a fault */
+
+#define THP_LOOK_US             8000            /* while a finger is on: the chip's 120 frames a second */
+#define THP_REST_LOOK_US        24000           /* nobody touching: the interrupt line only */
+#define THP_CHATTY_LOOK_US      64000           /* ... on a chip that goes on sending frames without a finger */
+#define THP_DARK_LOOK_US        250000          /* the screen off: nothing but whether it still is */
+#define THP_REST_AFTER_MS       1000
+#define THP_SILENT_US           100000          /* a finger on and no frame for so long (12 of them): it has gone */
+
+static struct thp rear_thp;
+static struct {
+	uint32_t frames, bad, failed, resets, rests, chatty, longest_us;
+	uint64_t reading_us;
+} thp_seen;
+
+static bool
+rear_chip_take(void)
+{
+	__atomic_store_n(&busy, true, __ATOMIC_SEQ_CST);
+	if (__atomic_load_n(&leaving, __ATOMIC_SEQ_CST)) {
+		__atomic_store_n(&busy, false, __ATOMIC_SEQ_CST);
+		return false;
+	}
+	return true;
+}
+
+static void
+rear_chip_let_go(void)
+{
+	__atomic_store_n(&busy, false, __ATOMIC_SEQ_CST);
+}
+
+static void
+rear_thp_post(const struct thp_event *event, unsigned count)
+{
+	for (unsigned i = 0; i < count; i++) {
+		touch_out(event[i].kind == THP_DOWN ? HAKIOS_TOUCH_DOWN : event[i].kind == THP_UP ? HAKIOS_TOUCH_UP : HAKIOS_TOUCH_MOVE,
+		    event[i].finger, (uint32_t)event[i].x * 65535 / (THP_WIDTH - 1), (uint32_t)event[i].y * 65535 / (THP_HEIGHT - 1));
+	}
+}
+
+static void
+rear_thp_release(void)
+{
+	struct thp_event event[THP_EVENTS_MOST];
+
+	rear_thp_post(event, thp_release(&rear_thp, event));
+}
+
+/* the chip told what the phone's charger does, as Xiaomi's driver tells it (it scans otherwise then) */
+static void
+rear_thp_charger(bool again)
+{
+	static int told = -1;
+	int now = 0;
+	size_t size = sizeof(now);
+
+	if (kernel_sysctlbyname("kern.hakios.battery_charging", &now, &size, NULL, 0) != 0) {
+		return;
+	}
+	now = now != 0;
+	if ((now != told || again) && (now || told > 0)) {
+		uint8_t v = (uint8_t)now;
+
+		(void)focaltech_write(FT3383_CHARGER, &v, 1);
+	}
+	told = now;
+}
+
+/* the chip from sleep, or out of a fault: a reset is the only way (fts_ts_resume()) */
+static bool
+rear_thp_restart(void)
+{
+	uint8_t one = 1, high = 0, low = 0;
+
+	(void)focaltech_write(FT3383_HOST_RESET, &one, 1);
+	touch_reset();
+	thp_start(&rear_thp, rear_touch_flip);
+	if (!focaltech_wait_valid(&high, &low)) {
+		return false;
+	}
+	rear_thp_charger(true);
+	return true;
+}
+
+/* ---- the recorder (rear_touch_rec) ---- */
+
+#define REC_FRAMES              24              /* kept of one touch */
+#define REC_TOUCHES             14
+#define REC_LEVEL               120             /* a crossing this high opens a recording: below what counts as a finger */
+
+static struct {
+	uint32_t touches, kept, began, last, off_since;
+	bool open, full;
+	uint8_t at;
+	uint32_t ms[REC_FRAMES];
+	uint8_t frame[REC_FRAMES][THP_READ];
+} rec;
+
+static void
+rec_hex(const char *what, uint32_t touch, uint32_t index, const uint8_t *data, uint32_t length)
+{
+	char line[2 * 64 + 1];
+
+	for (uint32_t at = 0; at < length; at += 64) {
+		uint32_t n = length - at < 64 ? length - at : 64;
+
+		for (uint32_t i = 0; i < n; i++) {
+			snprintf(line + 2 * i, 3, "%02x", data[at + i]);
+		}
+		printf("rt: %s %u.%u +%u %s\n", what, touch, index, at, line);
+	}
+}
+
+/* 16-bit numbers as three hexadecimal digits each (12 bits, two's complement; what is beyond is held at the end) */
+static void
+rec_numbers(const char *what, uint32_t touch, uint32_t index, const uint8_t *data, uint32_t count)
+{
+	char line[3 * 42 + 1];
+
+	for (uint32_t at = 0; at < count; at += 42) {
+		uint32_t n = count - at < 42 ? count - at : 42;
+
+		for (uint32_t i = 0; i < n; i++) {
+			int v = (int16_t)thp_be16(data + 2 * (at + i));
+
+			v = v > 2047 ? 2047 : v < -2048 ? -2048 : v;
+			snprintf(line + 3 * i, 4, "%03x", (unsigned)v & 0xfff);
+		}
+		printf("rt: %s %u.%u +%u %s\n", what, touch, index, at, line);
+	}
+}
+
+static void
+rec_frame(uint32_t touch, uint32_t index, const uint8_t *frame, bool lines_too)
+{
+	if (index == 0) {
+		rec_hex("head", touch, index, frame, THP_MATRIX);
+	}
+	rec_numbers("node", touch, index, frame + THP_MATRIX, THP_NODES);
+	if (lines_too) {
+		rec_numbers("self", touch, index, frame + THP_SELF, 2 * THP_LINES);
+	}
+}
+
+/* once: a whole frame, for its length, its checksum and what is behind the matrix */
+static void
+rec_whole(void)
+{
+	static uint8_t whole[THP_FRAME_MOST];
+	uint8_t output = 0xee, power = 0xee;
+	uint32_t words, length;
+
+	(void)focaltech_read(FT3383_OUTPUT, &output, 1);
+	(void)focaltech_read(FT3383_POWER, &power, 1);
+	printf("rt: registers: output 0x9e %#x (0x41 = raw frames), power 0xa5 %u\n", output, power);
+	if (!focaltech_read(FOCALTECH_TOUCH_DATA, whole, THP_READ) || !thp_header_ok(whole)) {
+		printf("rt: no frame\n");
+		return;
+	}
+	words = thp_be32(whole + 8);
+	length = words * 4 + 20;
+	if (length < THP_READ || length > sizeof(whole) || !focaltech_read(FOCALTECH_TOUCH_DATA, whole, length)) {
+		printf("rt: a whole frame of %u bytes cannot be read\n", length);
+		return;
+	}
+	printf("rt: whole frame: %u bytes, checksum %#x, worked out %#x: %s; its own length %u, the next one's %u, columns %u rows %u\n",
+	    length, thp_be32(whole + 4), thp_checksum(whole + 20, length - 20),
+	    thp_be32(whole + 4) == thp_checksum(whole + 20, length - 20) ? "RIGHT" : "WRONG", thp_be16(whole + 0x2c),
+	    thp_be16(whole + 0x2e), whole[0x30], whole[0x31]);
+	rec_frame(0, 0, whole, true);
+	for (uint32_t at = THP_READ, said = 0; at < length && said < 24; at += 64) {
+		uint32_t n = length - at < 64 ? length - at : 64;
+		bool any = false;
+
+		for (uint32_t i = 0; i < n; i++) {
+			any |= whole[at + i] != 0;
+		}
+		if (any) {
+			printf("rt: behind the matrix, at %#x:\n", at);
+			rec_hex("tail", 0, at, whole + at, n);
+			said++;
+		}
+	}
+}
+
+/* the chip's own coordinates, if it has any: a minute of what it puts at register 0x01 then */
+static void
+rec_coordinates(void)
+{
+	uint8_t report[FOCALTECH_TOUCH_REPORT_LEN], was[FOCALTECH_TOUCH_REPORT_LEN] = { 0 }, v = 0, back = 0xee;
+	uint32_t said = 0, reads = 0;
+	uint64_t from = micros_now();
+
+	if (!rear_chip_take()) {
+		return;
+	}
+	rear_thp_release();
+	(void)focaltech_write(FT3383_OUTPUT, &v, 1);
+	(void)focaltech_read(FT3383_OUTPUT, &back, 1);
+	rear_chip_let_go();
+	printf("rt: the chip asked for coordinates (0x9e = 0, reads %#x): THE SAME TOUCHES AGAIN now, a minute\n", back);
+	while (micros_now() - from < 60000000 && said < 80) {
+		if (!gpio_get(PIN_INT)) {
+			if (!rear_chip_take()) {
+				return;
+			}
+			bool ok = focaltech_read(FOCALTECH_TOUCH_DATA, report, sizeof(report));
+
+			rear_chip_let_go();
+			reads++;
+			if (ok && (memcmp(report, was, 20) != 0 || said == 0) && !(report[0] == 0xa5 && report[1] == 0x62 && said >= 4)) {
+				rec_hex("tic", said++, (uint32_t)((micros_now() - from) / 1000), report, 32);
+				memcpy(was, report, sizeof(was));
+			}
+		}
+		sleep_us(THP_LOOK_US);
+	}
+	printf("rt: the chip's coordinates: %u reads, %u different; raw frames again\n", reads, said);
+	if (rear_chip_take()) {
+		(void)rear_thp_restart();
+		rear_chip_let_go();
+	}
+}
+
+/* after each frame worked out: kept while something is on the glass, said once it has gone (saying takes longer than a frame) */
+static void
+rec_take(const uint8_t *frame, uint32_t ms)
+{
+	bool on = rear_thp.frames > THP_SKIP && (rear_thp.highest >= REC_LEVEL || rear_thp.palm);
+	uint8_t at = rear_thp.peaks > 0 ? rear_thp.peak[0].node : 0xff;
+
+	if (on) {
+		rec.off_since = 0;
+		if (!rec.open) {
+			rec.open = true;
+			rec.kept = 0;
+			rec.began = ms;
+		}
+		if (rec.kept < REC_FRAMES && (rec.kept < 3 || at != rec.at || ms - rec.last >= 60)) {
+			memcpy(rec.frame[rec.kept], frame, THP_READ);
+			rec.ms[rec.kept++] = ms - rec.began;
+			rec.at = at;
+			rec.last = ms;
+		}
+		return;
+	}
+	if (!rec.open) {
+		return;
+	}
+	if (rec.off_since == 0) {
+		rec.off_since = ms | 1;
+	}
+	if (ms - rec.off_since < 100) {
+		return;
+	}
+	rec.open = false;
+	rec.touches++;
+	printf("rt: touch %u: %u ms, %u frames kept, the last at %u ms\n", rec.touches, rec.off_since - rec.began, rec.kept,
+	    rec.kept ? rec.ms[rec.kept - 1] : 0);
+	for (uint32_t i = 0; i < rec.kept; i++) {
+		printf("rt: time %u.%u %u\n", rec.touches, i, rec.ms[i]);
+		rec_frame(rec.touches, i, rec.frame[i], i < 2 || i == rec.kept / 2);
+	}
+	if (rear_touch_rec == 2 && rec.touches == 5) {
+		rear_touch_rec = 3;             /* (the coordinates next: rear_thp_loop()) */
+	} else if (rec.touches >= REC_TOUCHES) {
+		rear_touch_rec = 0;
+		printf("rt: %u touches recorded: no more\n", rec.touches);
+	}
+}
+
+static void
+rear_thp_loop(void)
+{
+	static uint8_t frame[THP_READ];
+	uint64_t frame_at = micros_now(), touched_at = frame_at, alive_at = frame_at, restarted_at = 0, said_at = frame_at;
+	uint32_t failed = 0, empties = 0, last_count = ~0u, says = 0;
+	bool asleep = false, resting = false, chatty = false;
+
+	thp_start(&rear_thp, rear_touch_flip);
+	for (unsigned i = 0; rear_touch_rec && i < 60 && gpio_get(PIN_INT); i++) {
+		sleep_us(THP_LOOK_US);          /* (a frame for rec_whole()) */
+	}
+	if (rear_chip_take()) {
+		rear_thp_charger(false);
+		if (rear_touch_rec) {
+			rec_whole();
+		}
+		rear_chip_let_go();
+	}
+	printf("focaltech (rear): fingers from raw frames: %u of %u bytes a frame, flip %u%s\n", (uint32_t)THP_READ, (uint32_t)2456, rear_touch_flip,
+	    rear_touch_rec ? "; RECORDING: tap the four corners, then swipe once" : "");
+	while (!__atomic_load_n(&leaving, __ATOMIC_SEQ_CST)) {
+		uint64_t now = micros_now();
+		bool wanted = rear_touch_rec != 0 || hakios_rear_touch_wanted();
+
+		if (rear_touch_rec == 3) {
+			rear_touch_rec = 1;
+			rec_coordinates();
+			last_count = ~0u;
+			resting = false;
+			frame_at = touched_at = alive_at = micros_now();
+			continue;
+		}
+		if (!wanted) {
+			if (!asleep) {
+				uint8_t v = FT3383_SLEEP;
+
+				if (!rear_chip_take()) {
+					break;
+				}
+				rear_thp_release();
+				asleep = focaltech_write(FT3383_POWER, &v, 1);
+				rear_chip_let_go();
+				printf("focaltech (rear): the screen is off: the chip %s\n", asleep ? "asleep" : "DOES NOT TAKE sleep");
+				asleep = true;
+			}
+			sleep_us(THP_DARK_LOOK_US);
+			continue;
+		}
+		if (asleep || failed >= READS_FAILED_MOST) {
+			if (!asleep && restarted_at != 0 && now - restarted_at < 60000000) {
+				sleep_us(THP_DARK_LOOK_US);
+				continue;
+			}
+			if (!rear_chip_take()) {
+				break;
+			}
+			rear_thp_release();
+			bool ok = rear_thp_restart();
+
+			rear_chip_let_go();
+			thp_seen.resets++;
+			if (thp_seen.resets <= 20 || !ok) {
+				printf("focaltech (rear): the chip reset (%s): %s\n", asleep ? "from sleep" : "it did not answer",
+				    ok ? "answers" : "NO ANSWER");
+			}
+			restarted_at = now;
+			asleep = false;
+			failed = ok ? 0 : READS_FAILED_MOST;
+			resting = chatty = false;
+			empties = 0;
+			last_count = ~0u;
+			frame_at = touched_at = alive_at = micros_now();
+			continue;
+		}
+
+		bool low = !gpio_get(PIN_INT), alive = !low && resting && now - alive_at >= 10000000;
+
+		if (low || alive) {
+			if (!rear_chip_take()) {
+				break;
+			}
+			uint8_t id = 0;
+			/* (at rest, every ten seconds: only whether it still answers) */
+			bool ok = low ? focaltech_read(FOCALTECH_TOUCH_DATA, frame, THP_READ) && thp_header_ok(frame) :
+			    focaltech_read(FOCALTECH_CHIP_ID_H, &id, 1) && id == focaltech_id_h;
+
+			if (resting && alive) {
+				rear_thp_charger(false);
+			}
+			rear_chip_let_go();
+			uint64_t after = micros_now();
+
+			alive_at = after;
+			seen.polls++;
+			if (!ok) {
+				thp_seen.bad++;
+				if (++failed == READS_FAILED_MOST) {
+					printf("focaltech (rear): %u frames in a row could not be read (%02x %02x %02x %02x)\n", failed, frame[0], frame[1],
+					    frame[2], frame[3]);
+				}
+			} else if (low) {
+				uint32_t count = thp_be16(frame + 2);
+
+				failed = 0;
+				if (count != last_count) {
+					struct thp_event event[THP_EVENTS_MOST];
+					uint32_t ms = (uint32_t)(now / 1000);
+
+					last_count = count;
+					frame_at = after;
+					seen.reports++;
+					thp_seen.frames++;
+					thp_seen.reading_us += after - now;
+					thp_seen.longest_us = after - now > thp_seen.longest_us ? (uint32_t)(after - now) : thp_seen.longest_us;
+					rear_thp_post(event, thp_frame(&rear_thp, frame, ms, event));
+					if (rear_touch_rec) {
+						rec_take(frame, ms);
+					}
+					if (rear_thp.frames <= THP_SKIP || thp_fingers_on(&rear_thp) || rear_thp.highest >= THP_AREA_LEVEL ||
+					    rear_thp.palm) {
+						touched_at = after;
+						empties = 0;
+						resting = false;
+					} else if (resting && ++empties == 40 && !chatty) {
+						chatty = true;
+						thp_seen.chatty++;
+						if (thp_seen.chatty <= 4) {
+							printf("focaltech (rear): the chip goes on sending frames with nobody touching: looked at every %u ms\n",
+							    THP_CHATTY_LOOK_US / 1000);
+						}
+					}
+				}
+			} else {
+				failed = 0;
+			}
+		} else if (resting && !chatty) {
+			empties = empties > 0 && now - frame_at > 1000000 ? 0 : empties;
+		}
+		if (thp_fingers_on(&rear_thp) && now > frame_at && now - frame_at >= THP_SILENT_US) {
+			rear_thp_release();
+		}
+		if (!resting && now > touched_at && now - touched_at >= THP_REST_AFTER_MS * 1000ull) {
+			/* as HyperOS does 500 frames after the last finger: the chip scans slowly and says nothing until one lands */
+			const uint8_t off[2] = { 0, 0 }, monitor = FT3383_MONITOR;
+
+			if (!rear_chip_take()) {
+				break;
+			}
+			(void)focaltech_write(FT3383_IDLE_FAST, off, sizeof(off));
+			(void)focaltech_write(FT3383_POWER, &monitor, 1);
+			rear_chip_let_go();
+			resting = true;
+			chatty = false;
+			empties = 0;
+			thp_seen.rests++;
+		}
+		if (now - said_at >= (says < 5 ? 60000000ull : 600000000ull)) {
+			said_at = now;
+			says++;
+			printf("focaltech (rear): %u frames (%llu us each to read, %u at most), %u bad, noise %d, highest %d, palms %u, noisy %u, learnt "
+			    "again %u, resets %u; rested %u times, %s; downs %u ups %u moves %u\n", thp_seen.frames,
+			    thp_seen.frames ? thp_seen.reading_us / thp_seen.frames : 0, thp_seen.longest_us, thp_seen.bad, rear_thp.noise,
+			    rear_thp.highest, rear_thp.palms, rear_thp.noisy, rear_thp.relearnt, thp_seen.resets, thp_seen.rests,
+			    chatty ? "CHATTY" : resting ? "resting" : "active", rear_seen.downs, rear_seen.ups, rear_seen.moves);
+		}
+		sleep_us(!resting ? THP_LOOK_US : chatty ? THP_CHATTY_LOOK_US : THP_REST_LOOK_US);
+	}
+}
 
 /* Which touch chip is on this board. */
 enum touch_chip { TOUCH_GOODIX, TOUCH_FOCALTECH };
@@ -1272,6 +1808,9 @@ static enum touch_chip touch_chip;
 static enum touch_chip
 touch_chip_detect(void)
 {
+	if (rear_focaltech) {
+		return TOUCH_FOCALTECH;
+	}
 	if (WIRED->vendor_pin[0] < 0 || WIRED->vendor_pin[1] < 0) {
 		return TOUCH_GOODIX;
 	}
@@ -1340,7 +1879,8 @@ static bool reset_driven, int_pulled, avdd_on;    /* what power_on() did, for po
 static bool
 power_on(void)
 {
-	if (rear_mode) {
+	/* (pandora's rear FocalTech: the main path's order below, the vendor's fts_power_source_ctrl -- I/O first, then analog) */
+	if (rear_mode && !rear_focaltech) {
 		/*
 		 * The GT9615's own order (Xiaomi's goodix_9615v brl_power_on: "avdd enabled before iovdd for 9615v"): reset
 		 * held low, the analog supply on, 3 ms, the I/O supply (1.2 V), 15 ms ("T2 must be longer than 10 ms"); the
@@ -1438,7 +1978,7 @@ bring_up(void)
 	show_state("as found");
 	touch_chip = touch_chip_detect();
 	printf("goodix: ID straps %u %u (9 = none): selected %s%s\n", STRAP(1), STRAP(0), chip_name(),
-	    rear_mode ? " -- the REAR screen's GT9615" : "");
+	    rear_mode ? (rear_focaltech ? " -- the REAR screen's FocalTech (pandora)" : " -- the REAR screen's GT9615") : "");
 	if (!power_on()) {
 		printf("goodix: the chip's I/O supply is not on: nothing more powered or driven\n");
 		return false;
@@ -1543,7 +2083,7 @@ goodix_thread(__unused void *parameter, __unused wait_result_t result)
 		return;
 	}
 	printf("goodix: %s touch screen ready; the interrupt line is looked at every %u us\n", chip_name(), poll_us);
-	if (rear_mode) {
+	if (rear_mode && touch_chip == TOUCH_GOODIX) {
 		/*
 		 * (2026-12-06) Xiaomi runs this chip in "touch host processing" (raw frames for Android's algorithm): the
 		 * first boot saw the interrupt line low for good and 0 touch reports. Xiaomi's goodix_brl_hw.c:
@@ -1575,6 +2115,19 @@ goodix_thread(__unused void *parameter, __unused wait_result_t result)
 			    done ? "acknowledged" : "NOT ACKNOWLEDGED");
 		}
 	}
+	if (rear_focaltech && (rear_touch_parse == 1 || rear_touch_rec)) {
+		rear_thp_loop();
+		thread_terminate(current_thread());     /* (the run's end has the chip) */
+		return;
+	}
+	if (rear_focaltech && rear_touch_parse == 2 && rear_chip_take()) {
+		uint8_t output = 0, back = 0xee;
+
+		(void)focaltech_write(FT3383_OUTPUT, &output, 1);
+		(void)focaltech_read(FT3383_OUTPUT, &back, 1);
+		rear_chip_let_go();
+		printf("focaltech (rear): the chip asked for coordinates of its own: 0x9e reads %#x\n", back);
+	}
 	last_active = micros_now();
 	for (unsigned tick = 1; !__atomic_load_n(&leaving, __ATOMIC_SEQ_CST); tick++) {
 		uint64_t looked = micros_now(), read_at;
@@ -1586,6 +2139,22 @@ goodix_thread(__unused void *parameter, __unused wait_result_t result)
 		 * instead of 8. The main screen's controller is never quiet. rear_quiet=0: as before.
 		 */
 		bool quiet = rear_mode && rear_quiet != 0 && looked - last_active > 2000000;
+
+		if (rear_focaltech && !rear_touch_parse && seen.reports >= 8) {
+			/* THP raw-only probe mode: already captured 8 samples, stay idle and report status every 60 s */
+			if (looked - last_forced >= 60000000) {
+				last_forced = looked;
+				printf("focaltech (rear): id %02x %02x (boot %02x %02x), parse %u, int %s, raw %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
+				    focaltech_id_h, focaltech_id_l, focaltech_boot_h, focaltech_boot_l, rear_touch_parse,
+				    gpio_get(PIN_INT) ? "high" : "low",
+				    focaltech_last_raw[0], focaltech_last_raw[1], focaltech_last_raw[2], focaltech_last_raw[3],
+				    focaltech_last_raw[4], focaltech_last_raw[5], focaltech_last_raw[6], focaltech_last_raw[7],
+				    focaltech_last_raw[8], focaltech_last_raw[9], focaltech_last_raw[10], focaltech_last_raw[11],
+				    focaltech_last_raw[12], focaltech_last_raw[13], focaltech_last_raw[14], focaltech_last_raw[15]);
+			}
+			sleep_us(200000);
+			continue;
+		}
 
 		/* the interrupt line is low while a report waits; look anyway every 80 ms (quiet: every second) in case it is missed */
 		if (!gpio_get(PIN_INT)) {
@@ -1620,7 +2189,7 @@ goodix_thread(__unused void *parameter, __unused wait_result_t result)
 			    "interrupt line %s; a report takes %llu us to read; the line looked at every %u us, reports %s a second\n",
 			    chip_name(), rear_mode ? " (rear)" : "", seen.reports, seen.polls, seen.bad, seen.touches, seen.last_x,
 			    seen.last_y, gpio_get(PIN_INT) ? "high" : "low", reads ? reading / reads : 0, poll_us, report_rate);
-			if (rear_mode) {
+			if (rear_mode && touch_chip == TOUCH_GOODIX) {
 				/* (the boot's first lines may be lost to the log: the chip and what waits at its addresses, again) */
 				uint8_t t[8] = { 0 }, f[8] = { 0 };
 
@@ -1719,11 +2288,30 @@ hakios_goodix_rear_init(void)
 	goodix_wired = &popsicle_rear;
 	se_rcg_offset = REAR_RCG_OFFSET;
 	io_millivolts = 1200;
+	if (hakios_board_named("pandora")) {
+		goodix_wired = &pandora_rear;
+		rear_focaltech = true;
+		rear_io_gpio = 29;
+	}
 	max_x = focaltech_max_x = WIRED->max_x;
 	max_y = focaltech_max_y = WIRED->max_y;
-	printf("goodix: rear touch (GT9615 on QUP3 SE2 %#x, int gpio%u, reset gpio%u, avdd gpio%u, I/O %s at %u mV)%s\n",
-	    WIRED->serial_engine, PIN_INT, PIN_RESET, PIN_AVDD, WIRED->io_supply, io_millivolts,
-	    looking_only ? ": looking only" : "");
+	if (rear_focaltech) {
+		(void)PE_parse_boot_argn("rear_touch_parse", &rear_touch_parse, sizeof(rear_touch_parse));
+		(void)PE_parse_boot_argn("rear_touch_rec", &rear_touch_rec, sizeof(rear_touch_rec));
+		(void)PE_parse_boot_argn("rear_touch_flip", &rear_touch_flip, sizeof(rear_touch_flip));
+		if (rear_touch_rec > 2) {
+			rear_touch_rec = 1;
+		}
+		(void)PE_parse_boot_argn("rear_touch_max_x", &focaltech_max_x, sizeof(focaltech_max_x));
+		(void)PE_parse_boot_argn("rear_touch_max_y", &focaltech_max_y, sizeof(focaltech_max_y));
+		printf("goodix: rear touch (FocalTech on QUP3 SE2 %#x, int gpio%u, reset gpio%u, avdd gpio%u, I/O gpio%d; parse=%u, up to "
+		    "%u x %u)%s\n", WIRED->serial_engine, PIN_INT, PIN_RESET, PIN_AVDD, rear_io_gpio, rear_touch_parse, focaltech_max_x,
+		    focaltech_max_y, looking_only ? ": looking only" : "");
+	} else {
+		printf("goodix: rear touch (GT9615 on QUP3 SE2 %#x, int gpio%u, reset gpio%u, avdd gpio%u, I/O %s at %u mV)%s\n",
+		    WIRED->serial_engine, PIN_INT, PIN_RESET, PIN_AVDD, WIRED->io_supply, io_millivolts,
+		    looking_only ? ": looking only" : "");
+	}
 	hakios_rear_touch_device();
 	if (kernel_thread_start(goodix_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);

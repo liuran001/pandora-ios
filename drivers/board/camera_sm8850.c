@@ -58,6 +58,7 @@
 #include <sys/board/camera.h>       /* (12377) /dev/hakios-camera's interface, shared with components/camera */
 
 #include "board.h"                  /* (12377) hakios_board_has: the board's "camera-sm8850" */
+#include "mm_votes.h"               /* the rails and MM1 are the video decoder's too (iris_sm8850.c): the higher vote is sent */
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern void loader_log_line(const char *line);
@@ -65,6 +66,8 @@ extern uint64_t kvtophys(vm_offset_t va);
 extern void flush_dcache64(addr64_t addr, unsigned count, int phys);
 extern bool hakios_touch_smmu_share(uint64_t iova, uint64_t l3, uint32_t *bank);
 extern lck_mtx_t hakios_rsc_lock;            /* RPMh's sequencer, shared with the DSPs' drivers */
+extern lck_mtx_t hakios_mm_lock;             /* (board/soc.c) */
+extern struct hakios_mm_votes hakios_mm_votes;
 
 #define TLMM_PHYS               0x0f100000UL
 #define TLMM_SIZE               0x100000UL
@@ -149,7 +152,7 @@ struct sensor {
  * wide_afvdd 3.308 V, @5 gpio113 tele_avdd 2.2 V; regulator-1v2 iovdd is fixed, fed from VIO) in HyperOS's power-up
  * order (BOB first, VAF ... VDIG, CUSTOM1, MCLK, reset).
  */
-static const struct sensor sensors[] = {
+static struct sensor sensors[] = {
 	{ "front OV50M (cam-sensor1)", 4, 5, 7, 93, 4, 0x10, {
 		  { "VAF", "L14B_E0", 2832, true, 1, 0, false }, { "VANA", "L3M_E1", 2800, true, 1, 0, false },
 		  { "VIO", "L5M_E1", 1800, true, 2, 0, false }, { "VDIG", "L1M_E1", 1100, true, 1, 0, false }, { NULL, NULL, 0, false, 0, 0, false } }, 0 },
@@ -174,6 +177,13 @@ static vm_offset_t tlmm, gcc, mclkcc, cmd_db, rsc;
 static uint32_t level;
 static bool mclkcc_usable;
 
+#if defined(HAKIOS_MMIO_TEST)
+/* (workbench/camera_sm8850_test.c: a model of the registers, in which a block without its clock ends the phone) */
+extern uint32_t hakios_test_rd(vm_offset_t address);
+extern void hakios_test_wr(vm_offset_t address, uint32_t value);
+#define rd(a)           hakios_test_rd(a)
+#define wr(a, v)        hakios_test_wr((a), (v))
+#else
 static inline uint32_t
 rd(vm_offset_t address)
 {
@@ -189,6 +199,7 @@ wr(vm_offset_t address, uint32_t value)
 	__asm__ volatile ("str %w0, [%1]" : : "rZ" (value), "r" (address) : "memory");
 	__asm__ volatile ("dsb sy" ::: "memory");
 }
+#endif
 
 static void
 us(uint32_t n)
@@ -216,6 +227,22 @@ say(const char *format, ...)
 	va_end(list);
 	loader_log_line(line);
 	printf("%s", line);
+}
+
+/*
+ * (2026-12-22) cam8_step=MS: each step that could end the system (an unclocked block, a rail, a bus vote) is said BEFORE it is
+ * taken and MS waited, so that a computer reading the live log once a second has the last one said. 0 (default): said, not
+ * waited for (the last "cam8: step:" line of a log that breaks off names what the system did not come back from).
+ */
+static uint32_t step_ms;
+
+static void
+step(const char *what)
+{
+	say("step: %s\n", what);
+	if (step_ms != 0) {
+		ms(step_ms);
+	}
 }
 
 /* ---- pins ---- */
@@ -298,9 +325,17 @@ level_of(unsigned n)
 	return rd(pin(n) + 4) & 1;
 }
 
+/*
+ * (2026-12-22) A clock line that stays low (a sensor without its supply, a pin that is not what the board says) was waited
+ * for 100 half-bits at every bit, a table's 9400 bytes long: ~17 s of a core spinning. Now 500 half-bits (1 ms) once,
+ * and the transfer is over: its other bits are not sent, every byte of it counts as not acknowledged.
+ */
+static bool i2c_stuck;
+
 static void
 i2c_start(void)
 {
+	i2c_stuck = false;
 	line(sda_pin, true);
 	line(scl_pin, true);
 	half_bit();
@@ -326,10 +361,17 @@ i2c_bit(bool out)
 {
 	bool in;
 
+	if (i2c_stuck) {
+		return true;
+	}
 	line(sda_pin, out);
 	half_bit();
 	line(scl_pin, true);
-	for (unsigned stretched = 0; !level_of(scl_pin) && stretched < 100; stretched++) {
+	for (unsigned stretched = 0; !level_of(scl_pin); stretched++) {
+		if (stretched == 500) {
+			i2c_stuck = true;
+			return true;
+		}
 		half_bit();
 	}
 	half_bit();
@@ -386,6 +428,10 @@ read16(uint8_t address, uint16_t reg, uint16_t *value)
 	hi = i2c_read(true);
 	lo = i2c_read(false);
 	i2c_stop();
+	if (i2c_stuck) {
+		say("I2C 0x%02x: the clock line stays low\n", address);
+		return false;
+	}
 	*value = (uint16_t)(hi << 8 | lo);
 	return true;
 }
@@ -468,12 +514,16 @@ rail(const char *name, uint32_t corner)
 		say("rail %s: not in the command database\n", name);
 		return false;
 	}
+	lck_mtx_lock(&hakios_mm_lock);
+	corner = hakios_mm_vote(&hakios_mm_votes, strcmp(name, "mxc.lvl") == 0 ? HAKIOS_MM_MXC : HAKIOS_MM_MMCX, HAKIOS_MM_CAMERA, corner);
 	for (i = 0; i < n && levels[i] < corner; i++) {
 	}
 	index = i < n ? i : n - 1;
 	if (!rpmh_write(&a, &index, 1)) {
+		lck_mtx_unlock(&hakios_mm_lock);
 		return false;
 	}
+	lck_mtx_unlock(&hakios_mm_lock);
 	say("rail %s (%#x): level index %u = corner %u voted (of %u levels, the highest %u)\n", name, a, index, levels[index], n,
 	    levels[n - 1]);
 	return true;
@@ -529,6 +579,7 @@ bcm_vote_node(const char *name, uint64_t ab_kbps, uint64_t ib_kbps, uint32_t nod
 	const uint8_t *aux = NULL;
 	unsigned n = 0;
 	uint32_t a = rpmh_aux(name, &aux, &n), unit, width, x, y, cmd;
+	bool mm1 = strcmp(name, "MM1") == 0, sent;
 
 	if (a == 0 || n < 6) {
 		say("BCM %s: not in the command database (aux %u bytes)\n", name, n);
@@ -544,8 +595,17 @@ bcm_vote_node(const char *name, uint64_t ab_kbps, uint64_t ib_kbps, uint32_t nod
 	y = (uint32_t)(ib_kbps * (width ? width : node_bytes) / node_bytes * 1000 / unit);
 	x = x > 0x3fff ? 0x3fff : (x ? x : 1);
 	y = y > 0x3fff ? 0x3fff : (y ? y : 1);
+	if (mm1) {
+		lck_mtx_lock(&hakios_mm_lock);
+		x = hakios_mm_vote(&hakios_mm_votes, HAKIOS_MM_MM1_X, HAKIOS_MM_CAMERA, x);
+		y = hakios_mm_vote(&hakios_mm_votes, HAKIOS_MM_MM1_Y, HAKIOS_MM_CAMERA, y);
+	}
 	cmd = 1u << 30 | 1u << 29 | x << 14 | y;
-	if (!rpmh_write(&a, &cmd, 1)) {
+	sent = rpmh_write(&a, &cmd, 1);
+	if (mm1) {
+		lck_mtx_unlock(&hakios_mm_lock);
+	}
+	if (!sent) {
 		return false;
 	}
 	say("BCM %s (%#x, unit %u width %u): x %u y %u voted (%#x)\n", name, a, unit, width, x, y, cmd);
@@ -606,6 +666,9 @@ supply(const struct supply *s, bool on)
 	uint32_t a, addr[3], data[3];
 	unsigned n = 0;
 
+	if (on) {
+		step(s->gpio ? s->what : s->name);
+	}
 	if (s->gpio) {
 		pin_out(s->gpio, on);
 		say("%s (gpio%u) %s\n", s->what, s->gpio, on ? "on" : "off");
@@ -699,18 +762,36 @@ camcc_branch(uint32_t off, const char *name)
 	return !(rd(camcc + off) & (1u << 31));
 }
 
+/* is a GCC branch running? (GCC itself can always be read) */
+static bool
+gcc_runs(uint32_t off)
+{
+	return (rd(gcc + off) & (1u | 1u << 31)) == 1;
+}
+
 static bool
 titan_top(void)
 {
 	uint32_t corner = level >= 5 ? 256 : 128, before, v;   /* level 5: 400 MHz PHY / CSID clocks = Android's "level 4", nominal */
 
+	/*
+	 * (2026-12-22) camcc's own bus clock. Linux's gcc-kaanapali.c switches it on when it starts (camera_ahb 0x26004 and
+	 * camera_xo 0x2603c, "keep clocks always enabled"); here it was only looked at, and camcc read whatever the look said:
+	 * where the boot loader leaves it off, the first read never comes back and takes the system with it.
+	 */
+	if (!gcc_runs(GCC_CAMERA_AHB)) {
+		say("the camera's bus clock (GCC camera_ahb) does not run: its clock controller is not touched\n");
+		return false;
+	}
 	(void)PE_parse_boot_argn("cam8_mm", &corner, sizeof(corner));
+	step("rails mmcx.lvl / mxc.lvl");
 	if (!rail("mmcx.lvl", corner) || !rail("mxc.lvl", corner)) {
 		say("the camera's rails not voted: its clock controller is not touched\n");
 		return false;
 	}
 	ms(1);
 	camcc = ml_io_map(CAMCC_PHYS, CAMCC_SIZE);
+	step("camcc branches, titan_top_gdsc");
 	(void)camcc_branch(0x21398, "drv_ahb");
 	(void)camcc_branch(0x21390, "drv_xo");
 	(void)camcc_branch(0x21364, "gdsc_clk");
@@ -1048,8 +1129,10 @@ struct branch {
 	uint32_t off;
 };
 
+#define CORE_AHB_CBCR 0x21348
+
 static const struct branch path_branches[] = {
-	{ "cam_top_ahb", 0x2137c }, { "cam_top_fast_ahb", 0x2136c }, { "core_ahb", 0x21348 }, { "camnoc_rt_axi", 0x212e4 },
+	{ "cam_top_ahb", 0x2137c }, { "cam_top_fast_ahb", 0x2136c }, { "core_ahb", CORE_AHB_CBCR }, { "camnoc_rt_axi", 0x212e4 },
 	{ "ife_lite_ahb", 0x2119c }, { "ife_lite", 0x2115c }, { "ife_lite_csid", 0x21188 }, { "ife_lite_cphy_rx", 0x21198 },
 	{ "camnoc_rt_ife_lite", 0x2116c }, { "csid_csiphy_rx", 0x20020 },
 };
@@ -1121,6 +1204,7 @@ path_clocks(void)
 {
 	bool ok = true;
 
+	step("path clocks: GCC axi, camcc PLL0, RCGs, branches");
 	ok &= gcc_branch(GCC_CAMERA_HF_AXI, "camera_hf_axi", true);
 	ok &= gcc_branch(GCC_CAMERA_SF_AXI, "camera_sf_axi", true);
 	if (!camcc_pll0()) {
@@ -1135,21 +1219,67 @@ path_clocks(void)
 	return ok;
 }
 
+/*
+ * (2026-12-22) What of the path's power and clocks is off now, NULL when all of it runs. A read of a block without its
+ * clock never comes back -- the core hangs, the others after it, and the watchdog ends the system -- so this is asked
+ * before a run touches the path and before a stalled one is looked into; while frames flow, only the bus clock and the
+ * power domain once a second (`all' false). From the outside in: camcc only with its bus clock, a branch only with camcc.
+ */
+static const char *
+path_off(bool all)
+{
+	if (!gcc_runs(GCC_CAMERA_AHB)) {
+		return "GCC camera_ahb";
+	}
+	if (!(rd(camcc + TITAN_TOP_CFG_GDSCR) & (1u << 16))) {
+		return "titan_top_gdsc";
+	}
+	if (!all) {
+		return NULL;
+	}
+	if (!gcc_runs(GCC_CAMERA_HF_AXI)) {
+		return "GCC camera_hf_axi";
+	}
+	if (!gcc_runs(GCC_CAMERA_SF_AXI)) {
+		return "GCC camera_sf_axi";
+	}
+	if (!(rd(camcc + PLL_MODE) & PLL_LOCK_DET)) {
+		return "camcc PLL0";
+	}
+	for (unsigned i = 0; i < sizeof(path_branches) / sizeof(path_branches[0]); i++) {
+		uint32_t v = rd(camcc + path_branches[i].off);
+
+		/*
+		 * (2026-12-23) core_ahb: its enable bit does not take a write on this phone (0x8000000 before and after), and the
+		 * clock runs all the same -- bit 31, "off", is clear. Asked for the bit as well, no camera ever started.
+		 */
+		if ((v & (1u << 31)) || (!(v & 1u) && path_branches[i].off != CORE_AHB_CBCR)) {
+			return path_branches[i].name;
+		}
+	}
+	return NULL;
+}
+
+/* (the test pattern generator is looked at only by the levels that use it, 3 and 4: `tpg' is 0 at the others) */
 static void
 path_versions(void)
 {
 	cpas = ml_io_map(CPAS_PHYS, 0x1000);
 	lite = ml_io_map(CSID_LITE_PHYS, CSID_LITE_SIZE);
-	tpg = ml_io_map(TPG_PHYS, 0x1000);
+	step("reading the path's version registers");
 	say("versions: CPAS titan %#x cpas %#x; CSID-lite 0 %#x\n", rd(cpas + 0), rd(cpas + 4), rd(lite + CSID_HW_VERSION));
-	say("versions: IFE-lite 0 top %#x bus %#x; TPG 1 %#x status %#x\n", rd(lite + IFE_TOP + 0), rd(lite + IFE_BUS + 0),
-	    rd(tpg + TPG_HW_VERSION), rd(tpg + TPG_HW_STATUS));
+	say("versions: IFE-lite 0 top %#x bus %#x\n", rd(lite + IFE_TOP + 0), rd(lite + IFE_BUS + 0));
+	if (level == 3 || level == 4) {
+		tpg = ml_io_map(TPG_PHYS, 0x1000);
+		say("versions: TPG 1 %#x status %#x\n", rd(tpg + TPG_HW_VERSION), rd(tpg + TPG_HW_STATUS));
+	}
 }
 
 /* ---- the frame's memory behind the SMMU ---- */
 
 static vm_offset_t cam_buf, cam_l3, cam_smmu, cam_cb;
 static uint32_t cam_group = ~0u, cam_bank;
+static bool path_armed;         /* the write master was started and not yet seen off: its mapping stays */
 
 static uint32_t
 cam_smmu_group(uint32_t groups)
@@ -1202,6 +1332,7 @@ cam_memory_on(uint32_t bytes)
 	flush_dcache64((addr64_t)cam_buf, cam_bytes, FALSE);
 	flush_dcache64((addr64_t)cam_l3, 4096u * cam_slots, FALSE);
 	cam_smmu = ml_io_map(CAM_SMMU_PHYS, 0x2000);
+	step("SMMU: touch's bank shared, a stream match group taken");
 	groups = rd(cam_smmu + 0x20) & 0xff;
 	cam_group = cam_smmu_group(groups);
 	if (cam_group == groups) {
@@ -1256,6 +1387,14 @@ cam_memory_off(void)
 {
 	uint32_t bank;
 
+	/*
+	 * (2026-12-22) a write that finds its stream or its page gone hangs the bus on this SMMU (as touch's first ring read
+	 * did: synaptics.c): the mapping is taken back only from a write master that was switched off
+	 */
+	if (path_armed) {
+		say("memory: the write master was not stopped: stream %#x and its slots stay mapped\n", CAM_STREAM);
+		return;
+	}
 	if (cam_group != ~0u) {
 		wr(cam_smmu + 0x800 + 4 * cam_group, 0);
 		wr(cam_smmu + 0xc00 + 4 * cam_group, 2u << 16);         /* back to "fault", as found */
@@ -1275,8 +1414,11 @@ path_status(const char *when)
 {
 	vm_offset_t rdi = lite + CSID_RDI0, wm = lite + IFE_WM0;
 
-	say("%s: TPG status %#x irq %#x | CSID top %#x rx %#x rdi0 %#x\n", when, rd(tpg + TPG_HW_STATUS),
-	    rd(tpg + TPG_TOP_IRQ_STATUS), rd(lite + CSID_TOP_IRQ_STATUS), rd(lite + CSID_RX_IRQ_STATUS),
+	if (tpg) {
+		say("%s: TPG status %#x irq %#x ctrl %#x cmd %#x\n", when, rd(tpg + TPG_HW_STATUS), rd(tpg + TPG_TOP_IRQ_STATUS),
+		    rd(tpg + TPG_CTRL), rd(tpg + TPG_CTRL_CMD));
+	}
+	say("%s: CSID top %#x rx %#x rdi0 %#x\n", when, rd(lite + CSID_TOP_IRQ_STATUS), rd(lite + CSID_RX_IRQ_STATUS),
 	    rd(lite + CSID_RDI0_IRQ_STATUS));
 	say("%s: CSID rx packets %u crc errors %u last long pkt %#x | rdi0 camif0 %#x halt %#x measure %#x\n", when,
 	    rd(lite + CSID_RX_TOTAL_PKTS), rd(lite + CSID_RX_TOTAL_CRC_ERR), rd(lite + CSID_RX_LONG_PKT_0),
@@ -1289,9 +1431,9 @@ path_status(const char *when)
 		    un, un >> 22 & 0x1f, un >> 16 & 0x3f, un & 0xffff, rd(lite + CSID_RX_UNMAP_HDR_0 + 4), cp, cp >> 22 & 0x1f,
 		    cp >> 16 & 0x3f, cp & 0xffff);
 	}
-	say("%s: CSID short pkt %#x %#x | lane MISR %#x %#x %#x %#x | TPG ctrl %#x cmd %#x\n", when, rd(lite + CSID_RX_SHORT_PKT_0),
+	say("%s: CSID short pkt %#x %#x | lane MISR %#x %#x %#x %#x\n", when, rd(lite + CSID_RX_SHORT_PKT_0),
 	    rd(lite + CSID_RX_SHORT_PKT_1), rd(lite + CSID_RX_LANE0_MISR), rd(lite + CSID_RX_LANE0_MISR + 4),
-	    rd(lite + CSID_RX_LANE0_MISR + 8), rd(lite + CSID_RX_LANE0_MISR + 12), rd(tpg + TPG_CTRL), rd(tpg + TPG_CTRL_CMD));
+	    rd(lite + CSID_RX_LANE0_MISR + 8), rd(lite + CSID_RX_LANE0_MISR + 12));
 	say("%s: IFE top irq %#x frames %#x | bus irq %#x viol %#x ovf %#x size %#x\n", when,
 	    rd(lite + IFE_TOP + IFE_TOP_IRQ_STATUS0), rd(lite + IFE_TOP + IFE_TOP_DIAG_FRM_CNT),
 	    rd(lite + IFE_BUS + IFE_BUS_IRQ_STATUS0), rd(lite + IFE_BUS + IFE_BUS_VIOLATION), rd(lite + IFE_BUS + IFE_BUS_OVERFLOW),
@@ -1333,7 +1475,15 @@ path_buffer(void)
 static void
 path_stop(void)
 {
-	wr(tpg + TPG_CTRL_CMD, 0);                              /* test off */
+	const char *off = path_off(true);
+
+	if (off != NULL) {
+		say("path: %s is off: the path cannot be stopped by its registers, they are not touched\n", off);
+		return;
+	}
+	if (tpg) {
+		wr(tpg + TPG_CTRL_CMD, 0);                      /* test off */
+	}
 	wr(lite + IFE_WM0 + WM_CFG, 0);
 	wr(lite + CSID_RDI0 + CSID_PATH_CTRL, 0);
 	wr(lite + CSID_RDI0 + CSID_PATH_CFG0, rd(lite + CSID_RDI0 + CSID_PATH_CFG0) & ~(1u << 31));
@@ -1342,6 +1492,8 @@ path_stop(void)
 	us(100);
 	wr(lite + CSID_RX_CFG0, 0);
 	wr(lite + CSID_RX_CFG1, 0);
+	ms(2);                                                  /* (what it had on its way to memory is there by then) */
+	path_armed = rd(lite + IFE_WM0 + WM_CFG) & 1;
 }
 
 /*
@@ -1410,6 +1562,7 @@ path_run(unsigned v)
 	wr(wm + WM_IMAGE_ADDR, (uint32_t)(CAM_IOVA >> 8));
 	wr(wm + WM_ADDR_CFG, (uint32_t)(CAM_IOVA & 0xff));
 	wr(wm + WM_FRAME_INCR, frame_incr >> 8);
+	path_armed = true;
 	wr(wm + WM_CFG, 1);                                     /* line based, on */
 
 	/* the register update reaches the IFE through the CSID (split RUP / AUP: RDI 0 = 0x100), then RDI 0 resumes */
@@ -1513,6 +1666,7 @@ path_try(void)
 #define PHY_REFGEN_STATUS       0x1184
 #define PHY_IRQ_STATUS0         0x1138
 #define CPAS_AON_CAM_SEL0       0x1e0           /* aon_cam_sel_offset[0]: the front sensor's AON id 0; bit 0 cam, bit 8 mclk */
+#define CPAS_AON_CAM_SEL1       0x1e4           /* aon_cam_sel_offset[1]: the ultra-wide's (dt: csiphy2 aon-camera-id 1) */
 
 /*
  * Each camera as HyperOS streams it (11-13 captures: logs/android-cam/back, tele, phydump; the sensors' "res_info"
@@ -1553,7 +1707,7 @@ struct cam_link {
 	unsigned t43_size;
 };
 
-static const struct cam_link links[] = {
+static struct cam_link links[] = {
 	{ "front OV50M", &sensors[0], ov50m_front_init, sizeof(ov50m_front_init), 2, 4, 0, 4, 42, 0x3210, 0xd5,
 	  { 0x0c, 0x52, 0x60 }, "L3D_E0", 4096, 3072, 0, AE_OV, 0x300b, 0x504d, 5000, 15000, 0x5dc, 0x5c8, 0x100, 0x3fc0, 20, "OV50M", 1 /* (as 16.5; 27's preview was upside down for its missing flip, 11-25) */ },
 	{ "ultra-wide OV50M", &sensors[1], ov50m_ultra_init, sizeof(ov50m_ultra_init), 3, 2, 0, 4, 42, 0x3210, 0xd5,
@@ -1698,14 +1852,20 @@ csiphy_on(void)
 	if ((n == 4 && !supply(&vdd12_old, true)) || !supply(&vdd12, true) || !supply(&vdd09, true)) {
 		return false;
 	}
-	if (n == 4) {
-		/* the PHY to the main path (__csiphy_cpas_configure_for_main_or_aon): cam_sel and mclk_sel bits cleared */
-		uint32_t aon = rd(cpas + CPAS_AON_CAM_SEL0);
+	if (n == 4 || n == 2) {
+		/*
+		 * the PHY to the main path (__csiphy_cpas_configure_for_main_or_aon): cam_sel and mclk_sel bits cleared.
+		 * (2026-12-22) PHY 2 too: the device trees of both phones give csiphy2 the AON id 1, whose select is the next
+		 * register, and Android clears it as it does PHY 4's; until now only PHY 4's was (with it set, the PHY belongs
+		 * to the always-on path and the ultra-wide's frames never reach the CSID).
+		 */
+		uint32_t reg = n == 4 ? CPAS_AON_CAM_SEL0 : CPAS_AON_CAM_SEL1, aon = rd(cpas + reg);
 
-		wr(cpas + CPAS_AON_CAM_SEL0, aon & ~(1u << 0 | 1u << 8));
-		say("CPAS AON select 0 (%#x): %#x -> %#x (Android read 257 = 0x101 before clearing)\n", CPAS_AON_CAM_SEL0, aon,
-		    rd(cpas + CPAS_AON_CAM_SEL0));
+		wr(cpas + reg, aon & ~(1u << 0 | 1u << 8));
+		say("CPAS AON select %u (%#x): %#x -> %#x (Android read 257 = 0x101 on PHY 4's before clearing)\n", n == 4 ? 0 : 1, reg,
+		    aon, rd(cpas + reg));
 	}
+	step("CSIPHY clocks");
 	if (!camcc_rcg(&timer) || !camcc_branch(timer_branch[n], timer_names[n]) || !camcc_branch(phy_branch[n], "csiphy")) {
 		return false;
 	}
@@ -1713,6 +1873,7 @@ csiphy_on(void)
 		mapped[n] = ml_io_map(CSIPHY0_PHYS + 0x2000UL * n, CSIPHY_SIZE);
 	}
 	phy = mapped[n];
+	step("CSIPHY registers");
 	wr(phy + PHY_RESET, 0x01);                              /* reset enter (cam_csiphy_reset) */
 	us(20);
 	for (int i = 0; i < 20 && !(rd(phy + PHY_REFGEN_STATUS) & (1u << 7)); i++) {
@@ -1767,7 +1928,9 @@ static vm_offset_t camnoc;
 static void
 camnoc_rt_on(void)
 {
-	camnoc = ml_io_map(CAMNOC_RT_PHYS, 0x10000);
+	if (camnoc == 0) {              /* (once: a mapping a run was never given back) */
+		camnoc = ml_io_map(CAMNOC_RT_PHYS, 0x10000);
+	}
 	say("CAMNOC RT before: qchannel rt %#x nrt %#x | sbm %#x errvld %#x | RT1 prio %#x %#x urg %#x danger %#x safe %#x\n",
 	    rd(cpas + 0xf0), rd(cpas + 0xf8), rd(camnoc + 0x248), rd(camnoc + 0x10), rd(camnoc + 0x2e30), rd(camnoc + 0x2e34),
 	    rd(camnoc + 0x2e38), rd(camnoc + 0x2e40), rd(camnoc + 0x2e48));
@@ -1869,12 +2032,31 @@ i2c_burst(uint8_t address, uint16_t reg, const uint8_t *data, unsigned n)
 	return ok;
 }
 
-static bool
+/*
+ * TABLE_FAILED: given up -- the first write refused, 8 in a row, the time over, or nobody wants the camera any more
+ * (closed, or another one asked for: cam_unwanted()). (2026-12-22) Until now a table was written to its end whatever became
+ * of it, and the sensor was streamed after a table it never took.
+ */
+enum { TABLE_CLEAN, TABLE_GAPS, TABLE_FAILED };
+static bool cam_unwanted(void);
+
+static int
 sensor_table(uint8_t address, const uint8_t *t, unsigned size)
 {
-	unsigned writes = 0, bytes = 0, failed = 0, paused = 0;
+	unsigned writes = 0, bytes = 0, failed = 0, paused = 0, in_a_row = 0;
+	/* 6 s and twice what its bits take: ~7 s for the wide's 9400 bytes, which need one */
+	uint64_t began = mach_absolute_time(), limit;
 
+	nanoseconds_to_absolutetime(6 * NSEC_PER_SEC + (uint64_t)size * 9 * 8 * i2c_half_us * NSEC_PER_USEC, &limit);
 	for (unsigned o = 0; o + 3 <= size;) {
+		if (cam_unwanted()) {
+			say("sensor: the table left after %u writes: the camera is not wanted any more\n", writes);
+			return TABLE_FAILED;
+		}
+		if (mach_absolute_time() - began > limit) {
+			say("sensor: the table given up after %u writes (%u not acknowledged): out of time\n", writes, failed);
+			return TABLE_FAILED;
+		}
 		if (t[o] == 0xff && t[o + 1] == 0xff) {
 			uint32_t pause = pause_max != 0 && t[o + 2] > pause_max ? pause_max : t[o + 2];
 
@@ -1887,17 +2069,23 @@ sensor_table(uint8_t address, const uint8_t *t, unsigned size)
 			if (failed++ == 0) {
 				say("sensor: write %u (register 0x%04x, %u bytes) NOT acknowledged\n", writes, t[o] << 8 | t[o + 1], t[o + 2]);
 			}
-			if (writes == 0) {
-				return false;
+			if (writes == 0 || ++in_a_row == 8) {
+				say("sensor: the table given up after %u writes: %s\n", writes,
+				    i2c_stuck ? "the bus's clock line stays low" : "nobody acknowledges");
+				return TABLE_FAILED;
 			}
+		} else {
+			in_a_row = 0;
 		}
-		writes++;
+		if (++writes % 64 == 0) {
+			ms(1);                  /* (the bits are spun for: the core let go now and then) */
+		}
 		bytes += t[o + 2];
 		o += 3u + t[o + 2];
 	}
 	say("sensor: table written: %u writes, %u bytes, %u not acknowledged; %u ms of its pauses; I2C half-bit %u us\n", writes,
 	    bytes, failed, paused, i2c_half_us);
-	return failed == 0;
+	return failed == 0 ? TABLE_CLEAN : TABLE_GAPS;
 }
 
 static int
@@ -1975,14 +2163,21 @@ sensor_thumbnail(void)
  * refuse the write master, and would also explain run 5 (touching its registers reset the phone). Done after the
  * clocks CPAS lists and we had left off: camnoc_nrt_axi (0x212f8, from camnoc_rt_axi's root) and qdss_debug_xo (0x21330).
  */
-static void
+/*
+ * (2026-12-22) false: camnoc_nrt_axi does not run or the real-time CAMNOC did not accept -- nothing of the CAMNOC is touched
+ * then (camnoc_rt_on(): run 5's reset of the whole phone) and there is no run. NRT and PDX are only said.
+ */
+static bool
 cpas_qchannels(void)
 {
+	bool rt = false;
 	static const struct { const char *name; uint16_t ctrl, status; } q[] = {
 		{ "RT", 0xec, 0xf0 }, { "NRT", 0xf4, 0xf8 }, { "PDX", 0x130, 0x12c },
 	};
 
-	(void)camcc_branch(0x212f8, "camnoc_nrt_axi");
+	if (!camcc_branch(0x212f8, "camnoc_nrt_axi")) {
+		return false;
+	}
 	(void)camcc_branch(0x21330, "qdss_debug_xo");
 	for (unsigned i = 0; i < sizeof(q) / sizeof(q[0]); i++) {
 		uint32_t before = rd(cpas + q[i].status), ctrl = rd(cpas + q[i].ctrl);
@@ -2001,7 +2196,11 @@ cpas_qchannels(void)
 		say("CAMNOC %s Q-channel: ctrl %#x status %#x -> ctrl %#x status %#x (%s%s)\n", q[i].name, ctrl, before,
 		    rd(cpas + q[i].ctrl), rd(cpas + q[i].status), (rd(cpas + q[i].status) & 1) ? "ACCEPTED" : "NOT ACCEPTED",
 		    forced ? ", forced" : "");
+		if (i == 0) {
+			rt = rd(cpas + q[i].status) & 1;
+		}
 	}
+	return rt;
 }
 
 /*
@@ -2291,18 +2490,73 @@ static int ready_idx = -1;
 static uint64_t ready_seq, reader_seq;
 static struct hakios_camera_frame buf_meta[NBUF];
 static volatile int cam_link_want = -1; /* SENSOR's camera (links[] index; -1: none asked for yet) */
+static bool cam_node_made;
 static uint32_t first_link;             /* boot-arg cam8_cam */
+
+static bool cam_is_pandora;
+static uint32_t cam_opens;              /* counted: an open after a fault asks for another try, whoever else has it open */
+static bool cam_dead;                   /* no camera for the rest of the run: opens and reads say EIO at once */
+static uint32_t run_frames;             /* the last run's frames */
+static bool cam_faulted;                /* the run ended by a fault of the hardware's, not because it was asked to */
+static void *cam_node;
+/*
+ * boot-arg cam8_allow=MASK (default: all): the cameras iOS may have, a bit per camera (1 front, 2 ultra-wide, 4 wide, 8 tele):
+ * another asked for is ENODEV, as one the phone does not have. To try the OV50Ms (3) without the wide, whose CSIPHY and
+ * supplies are the ones pandora has its own way.
+ */
+static uint32_t cam_allow = ~0u;
+
+/* the run going on is not wanted any more: closed, or another camera asked for (only with /dev/hakios-camera) */
+static bool
+cam_unwanted(void)
+{
+	return level >= 7 && (!cam_want || (cam_link_want >= 0 && &links[cam_link_want] != cur));
+}
+
+/* (with cam_mtx held) the last frame let go: a read waits for one of the stream that is starting, not the last one's */
+static void
+ready_none(void)
+{
+	if (ready_idx >= 0 && buf_state[ready_idx] == B_READY) {
+		buf_state[ready_idx] = B_FREE;
+	}
+	ready_idx = -1;
+}
+
+/*
+ * (2026-12-22) No camera any more: until now the thread ended -- after a set-up that failed, or 6 failed runs -- while the
+ * node went on taking opens, and every read waited its second and said EAGAIN for ever: iOS's worker never learnt of it. Now
+ * whoever has it open gets EIO, and the node goes, so that a cameracaptured started later finds no camera, as with cam=0.
+ */
+static void
+cam_give_up(const char *why)
+{
+	if (cam_mtx == NULL || !cam_node_made) {
+		return;
+	}
+	lck_mtx_lock(cam_mtx);
+	cam_dead = cam_fault = true;
+	ready_none();
+	wakeup(&ready_seq);
+	lck_mtx_unlock(cam_mtx);
+	devfs_remove(cam_node);
+	cam_node = NULL;
+	say("ios: NO CAMERA for the rest of the run (%s): opens and reads fail (EIO), /dev/hakios-camera taken away\n", why);
+}
 
 /* hakios.camera.h's sensor numbers -> links[]: 1 wide, 2 front, 3 ultra-wide, 4 tele; 0 (macro) -> the tele too */
 static int
 link_of_ios(uint32_t which)
 {
+	if (cam_is_pandora && (which == 4 || which == 0)) {
+		return -1;              /* pandora tele is S5KJN5 (not S5KGN8): keep on wide/digital zoom */
+	}
 	for (unsigned i = 0; i < NLINKS; i++) {
 		if (links[i].ios == which) {
-			return (int)i;
+			return cam_allow & (1u << i) ? (int)i : -1;
 		}
 	}
-	return which == 0 ? 3 : -1;
+	return which == 0 && (cam_allow & (1u << 3)) ? 3 : -1;
 }
 static uint32_t cam_focus = HAKIOS_CAMERA_NO_FOCUS;
 static uint32_t lens_at = HAKIOS_CAMERA_NO_FOCUS;       /* the lens motor's position last written (0 .. 1023; lens_start) */
@@ -2325,9 +2579,15 @@ static int
 cam_dev_open(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
 {
 	lck_mtx_lock(cam_mtx);
-	if (!cam_want) {
+	if (cam_dead) {
+		lck_mtx_unlock(cam_mtx);
+		return EIO;
+	}
+	cam_opens++;
+	if (!cam_want || cam_fault) {
 		cam_want = true;
 		cam_fault = false;
+		ready_none();
 		wakeup(&cam_want);
 		say("ios: /dev/hakios-camera opened: the stream starts\n");
 	}
@@ -2438,6 +2698,7 @@ cam_dev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 			cam_link_want = l;
 			cam_user_ae = false;            /* its exposure numbers are another sensor's */
 			cam_cmd_exposure.pending = false;
+			ready_none();
 			wakeup(&cam_want);
 		}
 		lck_mtx_unlock(cam_mtx);
@@ -2487,8 +2748,6 @@ static const struct cdevsw cam_dev_cdevsw = {
 	.d_mmap = eno_mmap, .d_strategy = eno_strat, .d_type = 0
 };
 
-static bool cam_node_made;
-
 /*
  * The devices registered once, their nodes made; a node that cannot be made yet (devfs not up this early in the boot) is
  * tried again every 500 ms for up to 30 s.
@@ -2511,7 +2770,8 @@ cam_dev_make(void)
 		return false;
 	}
 	for (int tries = 0; !cam_node_made && tries < 60; tries++) {
-		if (devfs_make_node(makedev(cam_dev_major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-camera") != NULL) {
+		cam_node = devfs_make_node(makedev(cam_dev_major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-camera");
+		if (cam_node != NULL) {
 			cam_node_made = true;
 			if (cam_frame_major >= 0) {     /* the camframe node too, so that KEEP has somewhere to go */
 				(void)devfs_make_node(makedev(cam_frame_major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0600, "hakios-camframe");
@@ -2654,6 +2914,7 @@ sensor_stream(const struct sensor *s)
 	struct ae_state ae = { cur->vts, cur->exp, cur->gain };  /* the table's own starting values */
 	int writing = -1;
 	uint32_t line_ns = 33333333u / cur->vts, intervals = 0;  /* 30 fps until measured */
+	uint32_t smmu_faults = 0;
 
 	(void)PE_parse_boot_argn("cam8_secs", &secs, sizeof(secs));
 	(void)PE_parse_boot_argn("cam8_every", &every, sizeof(every));
@@ -2683,7 +2944,7 @@ sensor_stream(const struct sensor *s)
 		uint64_t now = mach_absolute_time();
 		int c = -1;
 
-		if (level >= 7 ? !cam_want || (cam_link_want >= 0 && &links[cam_link_want] != cur) : now - t0 >= secs * tick) {
+		if (level >= 7 ? cam_unwanted() : now - t0 >= secs * tick) {
 			break;
 		}
 		if (now_ovf) {
@@ -2822,18 +3083,45 @@ sensor_stream(const struct sensor *s)
 			last_change = now;
 		}
 		if (now - last_change > tick) {
+			const char *off = path_off(true);
+
 			say("stream: no new frame for 1 s (frames %u) -- stalled\n", frames);
-			path_status("stall");
-			csiphy_status("stall");
-			if (cam_mtx != NULL) {
-				lck_mtx_lock(cam_mtx);
-				cam_fault = true;
-				wakeup(&ready_seq);
-				lck_mtx_unlock(cam_mtx);
+			if (off != NULL) {
+				say("stall: %s is off: the path's registers are not read\n", off);
+			} else {
+				path_status("stall");
+				csiphy_status("stall");
 			}
+			cam_faulted = true;
 			break;
 		}
 		if (now >= next_sec) {
+			const char *off = path_off(false);
+			uint32_t fsr = rd(cam_cb + 0x58);
+
+			if (off != NULL) {
+				say("stream: %s went off under the stream: it ends here, its registers are not touched\n", off);
+				cam_faulted = true;
+				break;
+			}
+			/*
+			 * (2026-12-22) the bank's fault status, once a second: touch's and the speakers' are in it too, so only one
+			 * at an address of the camera's is the camera's, and cleared here; three of them end the run (a write that
+			 * finds no page is dropped, the next ones with it: nothing but faults comes of going on)
+			 */
+			if (fsr != 0) {
+				uint64_t far = (uint64_t)rd(cam_cb + 0x64) << 32 | rd(cam_cb + 0x60);
+
+				if (far >= CAM_IOVA && far < CAM_IOVA + cam_bytes) {
+					say("stream: SMMU fault %u at the camera's %#llx (FSR %#x FSYNR0 %#x)\n", ++smmu_faults, far, fsr,
+					    rd(cam_cb + 0x68));
+					wr(cam_cb + 0x58, fsr);
+					if (smmu_faults == 3) {
+						cam_faulted = true;
+						break;
+					}
+				}
+			}
 			say("stream: %u frames (%u/s), exposure %u gain %#x vts %u (%s), mean %u, line %u ns, overflows %u\n", frames,
 			    frames_sec, ae.exposure, ae.gain, ae.vts, cam_user_ae ? "userland's" : "ours", mean, line_ns, ovf);
 			frames_sec = 0;
@@ -2841,14 +3129,27 @@ sensor_stream(const struct sensor *s)
 		}
 		us(300);
 	}
+	if (cam_mtx != NULL) {
+		lck_mtx_lock(cam_mtx);
+		ready_none();
+		if (cam_faulted) {
+			cam_fault = true;
+			wakeup(&ready_seq);
+		}
+		lck_mtx_unlock(cam_mtx);
+	}
+	run_frames = frames;
 	lens_stop();
 	say("stream: end -- %u frames, %u overflows\n", frames, ovf);
 }
 
+/* (each return before the stream leaves cam_faulted true, unless the camera was not wanted any more) */
 static void
 sensor_run(void)
 {
 	const struct sensor *s = cur->s;
+	const char *off;
+	int table;
 	vm_offset_t rdi = lite + CSID_RDI0, wm = lite + IFE_WM0;
 	uint32_t frame_incr = (SN_FRAME + 4095u) & ~4095u;
 	int on;
@@ -2857,11 +3158,27 @@ sensor_run(void)
 	run_began = mach_absolute_time();
 	say("==== the %s: CSIPHY %u %s, %u x %u ====\n", cur->name, cur->phy, cur->cphy ? "C-PHY 3 trios" : "D-PHY 4 lanes",
 	    SN_W, SN_H);
-	cpas_qchannels();
+	cam_faulted = true;
+	run_frames = 0;
+	off = path_off(true);
+	if (off != NULL && path_off(false) == NULL && path_clocks()) {
+		say("path: %s was off since the last run: on again\n", off);
+		off = path_off(true);
+	}
+	if (off != NULL) {
+		say("path: %s is off: no run, the path is not touched\n", off);
+		return;
+	}
+	step("CAMNOC Q-channels");
+	if (!cpas_qchannels()) {
+		say("sensor: the CAMNOC does not accept: no run\n");
+		return;
+	}
 	if (!csiphy_on()) {
 		say("sensor: CSIPHY %u not up: no run\n", cur->phy);
 		return;
 	}
+	step("bus votes MM1 / MM0 / SH0 / MC0");
 	/* the camera's NoC port to memory (run 1: write master overflow, nothing written) */
 	(void)bcm_vote("MM1", 1000000, 2000000);
 	/*
@@ -2886,6 +3203,7 @@ sensor_run(void)
 
 		(void)PE_parse_boot_argn("cam8_noc", &noc, sizeof(noc));
 		if (noc) {
+			step("CAMNOC RT registers");
 			camnoc_rt_on();
 		}
 	}
@@ -2893,6 +3211,7 @@ sensor_run(void)
 	 * CSID-lite 0: reset, receiver on the link's PHY (phy_sel = PHY + base index 1), D-PHY 4 lanes 0x3210 or C-PHY
 	 * (phy_type 1) 3 trios 0x210, as path_run otherwise
 	 */
+	step("CSID-lite reset and set-up, IFE-lite armed");
 	wr(lite + CSID_TOP_IRQ_CLEAR, 0xffffffff);
 	wr(lite + CSID_RX_IRQ_CLEAR, 0xfffffff);
 	wr(lite + CSID_RDI0_IRQ_CLEAR, 0x7fff);
@@ -2967,6 +3286,7 @@ sensor_run(void)
 	wr(wm + WM_FRAME_INCR, frame_incr >> 8);
 	wr(wm + 0x7c, 11u << 8);                                /* debug_status_cfg (start_wm: enable_debug_status_1) */
 	wr(lite + IFE_TOP + 0x3dc, 0x3);                        /* top_debug_cfg (resource_start: top_debug_cfg_en) */
+	path_armed = true;
 	wr(wm + WM_CFG, 1);
 	wr(lite + CSID_RUP_CMD, 0x100);
 	wr(lite + CSID_AUP_CMD, 0x100);
@@ -3001,15 +3321,24 @@ sensor_run(void)
 		}
 	}
 	say("timing: %s: chip ID read +%llu ms\n", cur->name, run_ms());
-	if (!sensor_table(s->address, cur->table, cur->table_size)) {
+	step("the sensor's register table");
+	table = sensor_table(s->address, cur->table, cur->table_size);
+	if (table == TABLE_GAPS) {
 		say("sensor: the table did not go through cleanly: streaming anyway, to see what arrives\n");
 	}
 	/* (12-03) the 4:3 photo mode over the table's 16:9 one, as HyperOS changes modes (camera_sm8850_mode43.h) */
-	if (MODE43) {
+	if (table != TABLE_FAILED && MODE43) {
 		say("sensor: the 4:3 mode (4096 x 3072) over the table's\n");
-		if (!sensor_table(s->address, cur->t43, cur->t43_size)) {
+		table = sensor_table(s->address, cur->t43, cur->t43_size);
+		if (table == TABLE_GAPS) {
 			say("sensor: the 4:3 mode did not go through cleanly\n");
 		}
+	}
+	if (table == TABLE_FAILED) {
+		cam_faulted = !cam_unwanted();
+		power_down(s, on);
+		path_stop();
+		return;
 	}
 	say("timing: %s: table written +%llu ms\n", cur->name, run_ms());
 	/*
@@ -3039,6 +3368,7 @@ sensor_run(void)
 	if (level >= 6) {
 		lens_start(LENS_START);
 	}
+	step("stream on");
 	say("sensor: stream on %s\n", i2c_burst(s->address, 0x0100, &one, 1) ? "acknowledged" : "NOT ACKNOWLEDGED");
 	say("timing: %s: stream on +%llu ms\n", cur->name, run_ms());
 	/* (12-03) for iOS (cam8 >= 6) the C-PHY check below costs 300 ms before any frame is handed on: cam8_diag=1 only */
@@ -3055,12 +3385,15 @@ sensor_run(void)
 		csiphy_status("+300 ms");
 		csiphy_dump("+300ms");
 	}
+	cam_faulted = false;
 	if (level >= 6) {
 		sensor_stream(s);
 		(void)i2c_burst(s->address, 0x0100, &zero, 1);        /* stream off */
 		ms(50);
 		path_stop();
-		path_status("stopped");
+		if (path_off(true) == NULL) {
+			path_status("stopped");
+		}
 		power_down(s, on);
 		return;
 	}
@@ -3111,6 +3444,10 @@ camera_thread(void *arg __unused, wait_result_t w __unused)
 	if (first_link >= NLINKS) {
 		first_link = 0;
 	}
+	(void)PE_parse_boot_argn("cam8_allow", &cam_allow, sizeof(cam_allow));
+	for (unsigned i = 0; level >= 7 && !(cam_allow & (1u << first_link)) && i < NLINKS; i++) {
+		first_link = (first_link + 1) % NLINKS;
+	}
 	/*
 	 * cam8=7: the node at once, before the delay (it touches no hardware). 11-13 08:05: made 45 s in, it came after
 	 * mediaserverd had started and found no camera ("no camera, so no device vendor"); the device it built later was
@@ -3121,6 +3458,25 @@ camera_thread(void *arg __unused, wait_result_t w __unused)
 		(void)cam_dev_make();
 	}
 	ms(delay_s * 1000);
+	/*
+	 * (2026-12-22) boot-arg cam8_lazy=1 (cam8=7; default 0): the set-up below -- rails, clocks, the first reads of the camera's
+	 * blocks -- waits for the first open too. Without it the set-up comes by itself after cam8_delay, whether anybody
+	 * opens Camera or not: a phone it ends is ended at every boot, and one that ends as Camera is opened about then does
+	 * not say which of the two it was.
+	 */
+	{
+		uint32_t lazy = 0;
+
+		(void)PE_parse_boot_argn("cam8_lazy", &lazy, sizeof(lazy));
+		if (lazy && level >= 7 && cam_node_made) {
+			lck_mtx_lock(cam_mtx);
+			while (!cam_want) {
+				(void)msleep(&cam_want, cam_mtx, 0, "hakcaml", NULL);
+			}
+			lck_mtx_unlock(cam_mtx);
+			say("ios: cam8_lazy: the first open: the set-up begins\n");
+		}
+	}
 	tlmm = ml_io_map(TLMM_PHYS, TLMM_SIZE);
 	gcc = ml_io_map(GCC_PHYS, GCC_SIZE);
 	cmd_db = ml_io_map(CMD_DB_PHYS, CMD_DB_SIZE);
@@ -3142,8 +3498,9 @@ camera_thread(void *arg __unused, wait_result_t w __unused)
 	}
 	/* the MCLK controller is read only once its bus clock is seen running: an unclocked read would end the system */
 	mclkcc_usable = gcc_branch(GCC_CAM_BIST_MCLK_AHB, "cam_bist_mclk_ahb", level >= 2);
-	(void)gcc_branch(GCC_CAMERA_AHB, "camera_ahb", false);
-	(void)gcc_branch(GCC_CAMERA_XO, "camera_xo", false);
+	step("GCC camera_ahb / camera_xo");
+	(void)gcc_branch(GCC_CAMERA_AHB, "camera_ahb", level >= 2);     /* (looked at again in titan_top()) */
+	(void)gcc_branch(GCC_CAMERA_XO, "camera_xo", level >= 2);
 	if (mclkcc_usable) {
 		mclkcc = ml_io_map(MCLKCC_PHYS, MCLKCC_SIZE);
 		mclkcc_dump();
@@ -3201,10 +3558,13 @@ camera_thread(void *arg __unused, wait_result_t w __unused)
 
 					if (cam_node_made || cam_dev_make()) {
 						while (failed_runs < 6) {
+							uint32_t opens;
+
 							lck_mtx_lock(cam_mtx);
 							while (!cam_want) {
 								(void)msleep(&cam_want, cam_mtx, 0, "hakcamw", NULL);
 							}
+							opens = cam_opens;
 							cur = &links[cam_link_want >= 0 ? cam_link_want : first_link];
 							cam_fault = false;
 							lck_mtx_unlock(cam_mtx);
@@ -3212,19 +3572,28 @@ camera_thread(void *arg __unused, wait_result_t w __unused)
 							/*
 							 * (12-03) a run of 5 s or more streamed: the failed runs before it are forgiven (else 6
 							 * failed starts over a whole boot -- the ultra wide's that send nothing now and then --
-							 * left the camera off until the next boot)
+							 * left the camera off until the next boot). (2026-12-22) By its frames, 5 s of them at 30 a
+							 * second: with cam8_step's waits a start that brings none takes longer than that
 							 */
-							if (run_ms() >= 5000) {
+							if (run_frames >= 150) {
 								failed_runs = 0;
 							}
 							lck_mtx_lock(cam_mtx);
-							if (cam_want && (cam_link_want < 0 || &links[cam_link_want] == cur)) {
+							/*
+							 * (2026-12-22) only a run that failed: one that ended because it was asked to, and was
+							 * asked for again while the sensor went down (60 ms: Camera closed and opened, or the
+							 * other camera and back), was taken for a failed one -- EIO to iOS and one of the 6 gone
+							 */
+							if (cam_faulted) {
 								failed_runs++;
-								say("ios: the %s's stream ended by itself (%u): reads fail until a close or "
+								say("ios: the %s's stream ended by itself (%u of 6): reads fail until a close or "
 								    "another camera\n", cur->name, failed_runs);
-								cam_fault = true;
-								wakeup(&ready_seq);
-								while (cam_want && (cam_link_want < 0 || &links[cam_link_want] == cur)) {
+								if (!cam_unwanted()) {
+									cam_fault = true;
+									wakeup(&ready_seq);
+								}
+								/* (an open meanwhile is another try too: the close before it may not have been seen) */
+								while (failed_runs < 6 && !cam_unwanted() && cam_opens == opens) {
 									(void)msleep(&cam_want, cam_mtx, 0, "hakcamf", NULL);
 								}
 							}
@@ -3238,6 +3607,9 @@ camera_thread(void *arg __unused, wait_result_t w __unused)
 
 					(void)PE_parse_boot_argn("cam8_cams", &mask, sizeof(mask));
 					for (unsigned i = 0; i < NLINKS; i++) {
+						if (cam_is_pandora && i == 3) {
+							continue;
+						}
 						if (mask & (1u << i)) {
 							cur = &links[i];
 							sensor_run();
@@ -3251,6 +3623,9 @@ camera_thread(void *arg __unused, wait_result_t w __unused)
 				cam_memory_off();
 			}
 		}
+	}
+	if (level >= 7) {
+		cam_give_up("see the lines above");
 	}
 	say("done\n");
 }
@@ -3281,8 +3656,25 @@ hakios_cam8_init(void)
 		level = 0;
 		return;
 	}
+	cam_is_pandora = hakios_board_named("pandora");
+	if (cam_is_pandora) {
+		/*
+		 * pandora (Xiaomi 17 Pro, dtbo-01): front OV50M (PHY 4) and ultra-wide OV50M (PHY 2) match popsicle;
+		 * wide STX9500U uses CSIPHY 3 (same L3I_E0 0.9V), VAF = L2B_E0 3304 mV (GPIO 160 is tele_drv_avdd on pandora),
+		 * and VDIG = L1F_E0 952 mV (swapped with tele's L18B_E0). Tele is S5KJN5 (not S5KGN8), so disabled.
+		 */
+		sensors[2].up[1] = (struct supply){ "VAF", "L2B_E0", 3304, true, 10, 0, false };
+		sensors[2].up[4] = (struct supply){ "VDIG", "L1F_E0", 952, true, 1, 0, false };
+		links[2].phy = 3;
+		/* the OV50Ms' lens supply: dtbo-01 says 2.8 V for both here (popsicle's 2.832 V) */
+		sensors[0].up[0].mv = 2800;
+		sensors[1].up[0].mv = 2800;
+		say("pandora cameras: front OV50M (PHY 4), ultra-wide OV50M (PHY 2), wide STX9500U (PHY 3, VAF L2B_E0, VDIG L1F_E0); tele skipped\n");
+	}
 	(void)PE_parse_boot_argn("cam8_i2c_us", &i2c_half_us, sizeof(i2c_half_us));
 	(void)PE_parse_boot_argn("cam8_diag", &cam_diag, sizeof(cam_diag));
+	(void)PE_parse_boot_argn("cam8_step", &step_ms, sizeof(step_ms));
+	step_ms = step_ms > 5000 ? 5000 : step_ms;
 	if (i2c_half_us == 0 || i2c_half_us > 50) {
 		i2c_half_us = 5;
 	}

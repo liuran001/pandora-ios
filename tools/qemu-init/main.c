@@ -306,6 +306,7 @@ static const struct {
 	{ "echo", "WORDS... say them", command_echo },
 	{ "clear", "the screen emptied", command_clear },
 	{ "time", "COMMAND... how long it took, and of the processors' time (getrusage)", command_time },
+	{ "bench", "[WHAT] [COUNT] the kernel's costs: a system call, a switch, a fault, a fork... in ns", command_bench },
 	{ "as", "UID:GID COMMAND... the command as that user and group, in a child", command_as },
 	{ "nice", "N COMMAND... the command in a child of that priority, -20 (first) to 20 (last)", command_nice },
 	{ "cd", "[DIR] where relative paths start from", command_cd },
@@ -366,6 +367,7 @@ static const struct {
 	{ "spawn", "PROGRAM [ARGUMENTS] a process of its own, not waited for", command_spawn },
 	{ "kill", "PID [SIGNAL] a signal to a process (PID !: the one spawned last)", command_kill },
 	{ "wait", "the next of its processes to end", command_wait },
+	{ "workloop", "[plain] a workloop waited for after a hint about its owner, as libdispatch does (plain: without the hint)", command_workloop },
 	{ "sleep", "SECONDS nothing, for that long", command_sleep },
 	{ "fork", "[PROGRAM [ARGUMENTS]] a copy of this process; it may become PROGRAM", command_fork },
 	{ "crash", "KIND this process stopped by a mistake (in a child: run)", command_crash },
@@ -378,6 +380,7 @@ static const struct {
 	{ "shm", "[NAME] memory shared by name with a child (shm_open, mmap MAP_SHARED)", command_shm },
 	{ "dgram", "[signal] datagrams through a socket pair: sizes kept, a peek, one cut, a send after shutdown", command_dgram },
 	{ "unix", "FILE its descriptor sent through a socket pair, and read", command_unix },
+	{ "idle_daemon", "[SECONDS] a daemon above its inactive memory limit: whether it is told on going idle", command_idle_daemon },
 	{ "threads", "[COUNT] threads sharing some work, timed against one", command_threads },
 	{ "locks", "[COUNT] threads adding under one lock (ulock_wait, ulock_wake)", command_locks },
 	{ "mach", "[COUNT] messages to itself through a Mach port, timed", command_mach },
@@ -450,7 +453,8 @@ run(char *text)
  * The kernel starts a static program with the stack holding argc, then argv and its NULL, then the
  * environment: _start hands the stack to the C side.
  */
-__asm__(".globl _start\n_start:\n\tmov x0, sp\n\tb _start_with_stack\n");
+/* (the kernel hands it over aligned to 8 bytes only; the compiler counts on 16, as in &mib[2] made with an orr) */
+__asm__(".globl _start\n_start:\n\tmov x0, sp\n\tand sp, x0, #0xfffffffffffffff0\n\tb _start_with_stack\n");
 
 void start_with_stack(long *stack);
 

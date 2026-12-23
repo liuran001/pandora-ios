@@ -1,0 +1,43 @@
+ios-hyper: a pass may draw into a texture made without MTLTextureUsageRenderTarget where its Vulkan image takes an attachment (upstream
+makes every one-sample 2D colour image so, for resolves), as on Apple's GPUs. MapKit's snapshot service does it: its command buffer was
+refused (AttachmentUsage, BGRA8Unorm_sRGB) and Weather's air quality tile turned for ever. No shader changes.
+
+--- a/crates/metal2vulkan-runtime/src/texture.rs	2026-12-23 13:43:15.820657209 +0800
++++ b/crates/metal2vulkan-runtime/src/texture.rs	2026-12-23 14:01:37.483038454 +0800
+@@ -8221,11 +8221,32 @@
+         plane: Option<u32>,
+         layers: u32,
+     ) -> Result<Attachment, Error> {
+-        let d = &self.object().descriptor;
++        let object = self.object();
++        let d = &object.descriptor;
+         if !d.usage.is_empty() && !d.usage.contains(TextureUsage::RENDER_TARGET) {
+-            return Err(Error::Refused(Refusal::AttachmentUsage {
+-                pixel_format: d.pixel_format,
+-            }));
++            // (ios-hyper) Apple's GPUs render into a texture of a renderable format whatever usage it was
++            // made with, and MapKit's snapshots do. Drawn here too where its image takes an attachment,
++            // as a pass resolves into it (`resolve_attachment`).
++            let renders = vk::ImageUsageFlags::COLOR_ATTACHMENT
++                | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
++            let takes = (object.image_of()).is_some_and(|image| image.usage.intersects(renders));
++            static TOLD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
++            if TOLD.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
++                eprintln!(
++                    "metal2vulkan: a pass draws into a texture made without RenderTarget: {:?} {}x{} \
++                     usage {:?}: {}",
++                    d.pixel_format,
++                    d.width,
++                    d.height,
++                    d.usage,
++                    if takes { "drawn" } else { "refused, its image takes no attachment" }
++                );
++            }
++            if !takes {
++                return Err(Error::Refused(Refusal::AttachmentUsage {
++                    pixel_format: d.pixel_format,
++                }));
++            }
+         }
+         self.attachment_view(level, slice, plane, layers)
+     }

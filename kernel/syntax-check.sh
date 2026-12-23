@@ -72,7 +72,8 @@ focaltech_stub > "$gen/focaltech_fw.h"  # (found only where the tree has none: k
 # (ios-hyper) the audio DSP's graphs, made from the user's own phone at build time (tools/ios-hyper/phone/
 # arrange-phone-files.py) and never in the repository: stand-ins with their names and types, no data (found
 # only where the tree has none, as above)
-for graph in "sm8850_adsp_graph.h spk" "sm8850_adsp_graph_rec.h rec" "sm8850_adsp_voice.h vrx vtx"; do
+for graph in "sm8850_adsp_graph.h spk" "sm8850_adsp_graph_rec.h rec" "sm8850_adsp_voice.h vrx vtx" \
+	"sm8850_adsp_callrec.h icr icr2 icm"; do
 	read -r header names <<< "$graph"
 	for g in $names; do
 		printf 'static const uint32_t adsp_%s_graph_open[1] = { 0 };\n' "$g"

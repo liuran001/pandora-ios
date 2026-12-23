@@ -61,7 +61,7 @@
 #define CARD_TAG 0x7EA5                                          // holds both rows
 #define CHEVRON_TAG 0x7EA6
 #define PORT_ICON @"/hakios/share/port-icon/github@3x.png"       // (darwin/userland/port-icon)
-#define PORT_URL  @"https://github.com/melvincarroz"
+#define PORT_URL  @"https://github.com/liuran001/pandora-ios"
 // a row of Apple's, measured in a screenshot of iOS 27.0's Settings (points)
 #define ICON_X 18
 #define TITLE_X 60                                               // the line between two rows starts here too

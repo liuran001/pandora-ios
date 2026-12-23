@@ -10,6 +10,8 @@
  * SystemStatus (24A437): the data's key is "cellularEntry" (STStatusBarData's property; "mainCellularEntry" throws
  * NSUnknownKeyException and kills SpringBoard); +[STStatusBarDataCellularEntry entryWithType:...]: type 3 Edge-ish GSM,
  * 4 UMTS, 6 LTE, 10 5G; status 3 searching, 5 connected.
+ * (2026-12-22) With two SIMs in use (kern.hakios.cellular_lines 2) the other card goes into "secondaryCellularEntry", iOS's own
+ * place for it (STStatusBarData has the property); the first entry is the card mobile data is on, as its network type is shown.
  * Only with the modem in this boot (cell=1, kern.hakios.cellular_up). Lines on /dev/console: "statusbar: cellular: ...".
  */
 #include <Block.h>
@@ -74,7 +76,37 @@ typedef id (*entry_fn)(Class, SEL, long long, id, id, id, BOOL, BOOL, BOOL, BOOL
     BOOL);
 
 static id publisher;
-static char last_published[200];
+static char last_published[400];
+
+/* one card's entry, retained; nil if none could be made */
+static id
+make_entry(Class entry_cls, SEL make, int second, char *key, size_t key_size)
+{
+	int registered = kint(second ? "kern.hakios.cellular2_registered" : "kern.hakios.cellular_registered");
+	int bars = kint(second ? "kern.hakios.cellular2_bars" : "kern.hakios.cellular_bars");
+	int radio = kint(second ? "kern.hakios.cellular2_radio" : "kern.hakios.cellular_radio");
+	int dbm = kint(second ? "kern.hakios.cellular2_dbm" : "kern.hakios.cellular_dbm");
+	long long type = radio == 12 ? 10 : radio == 8 ? 6 : radio == 5 ? 4 : radio == 4 ? 3 : 6;
+	char op[128];
+	id name = nil, entry;
+
+	kstring(second ? "kern.hakios.cellular2_operator" : "kern.hakios.cellular_operator", op, sizeof(op));
+	bars = bars < 0 ? 0 : bars > 4 ? 4 : bars;
+	snprintf(key, key_size, "SIM %d: %s, %d bars, type %lld, %s", second + 1, registered ? "registered" : "searching", bars, type,
+	    op[0] ? op : "(no name)");
+	if (entry_cls == Nil) {
+		return nil;     /* (only the key was wanted) */
+	}
+	if (registered && op[0] != 0) {
+		name = (id)CFStringCreateWithCString(kCFAllocatorDefault, op, kCFStringEncodingUTF8);
+	}
+	entry = ((entry_fn)objc_msgSend)(entry_cls, make, type, name, nil, nil, NO, NO, NO, NO, NO, registered ? 5 : 3, NO,
+	    (long long)dbm, (long long)bars, NO);
+	if (name != nil) {
+		CFRelease((CFTypeRef)name);
+	}
+	return entry != nil ? ((id (*)(id, SEL))objc_msgSend)(entry, sel_registerName("retain")) : nil;
+}
 
 static void
 cellular_look(void)
@@ -83,8 +115,8 @@ cellular_look(void)
 	Class entry_cls = objc_getClass("STStatusBarDataCellularEntry");
 	SEL make = sel_registerName("entryWithType:stringValue:crossfadeStringValue:badgeStringValue:wifiCalling:callForwarding:"
 	    "showsSOSWhenDisabled:sosAvailable:isBootstrapCellular:status:lowDataMode:rawValue:displayValue:displayRawValue:");
-	char op[128], key[200];
-	id name = nil, entry;
+	char first_key[190], second_key[190] = "", key[400];
+	id first, second = nil;
 
 	if (pub_cls == Nil || entry_cls == Nil || !class_respondsToSelector(object_getClass((id)entry_cls), make)) {
 		static bool told;
@@ -98,14 +130,18 @@ cellular_look(void)
 	if (kint("kern.hakios.cellular_up") == 0) {
 		return;
 	}
-	int registered = kint("kern.hakios.cellular_registered"), bars = kint("kern.hakios.cellular_bars");
-	int radio = kint("kern.hakios.cellular_radio"), dbm = kint("kern.hakios.cellular_dbm");
-	long long type = radio == 12 ? 10 : radio == 8 ? 6 : radio == 5 ? 4 : radio == 4 ? 3 : 6;
-	long long status = registered ? 5 : 3;
+	/* the second place is there only if the data has it (an unknown key throws, and SpringBoard with it) */
+	Class data_cls = objc_getClass("STStatusBarData");
+	bool two = kint("kern.hakios.cellular_lines") > 1 && data_cls != Nil &&
+	    class_getInstanceMethod(data_cls, sel_registerName("secondaryCellularEntry")) != NULL;
+	static bool had_two;            /* (a card taken out: its entry is taken away once more) */
+	int data_sim = two && kint("kern.hakios.cellular_data_line_now") == 1 ? 1 : 0;
 
-	kstring("kern.hakios.cellular_operator", op, sizeof(op));
-	bars = bars < 0 ? 0 : bars > 4 ? 4 : bars;
-	snprintf(key, sizeof(key), "%d %d %lld %s", registered, bars, type, op);
+	make_entry(Nil, make, data_sim, first_key, sizeof(first_key));
+	if (two) {
+		make_entry(Nil, make, !data_sim, second_key, sizeof(second_key));
+	}
+	snprintf(key, sizeof(key), "%s%s%s", first_key, two ? "; " : "", second_key);
 	if (strcmp(key, last_published) == 0) {
 		return;
 	}
@@ -117,31 +153,42 @@ cellular_look(void)
 			return;
 		}
 	}
-	if (registered && op[0] != 0) {
-		name = (id)CFStringCreateWithCString(kCFAllocatorDefault, op, kCFStringEncodingUTF8);
-	}
-	entry = ((entry_fn)objc_msgSend)(entry_cls, make, type, name, nil, nil, NO, NO, NO, NO, NO, status, NO, (long long)dbm,
-	    (long long)bars, NO);
-	if (name != nil) {
-		CFRelease((CFTypeRef)name);
-	}
-	if (entry == nil) {
+	first = make_entry(entry_cls, make, data_sim, first_key, sizeof(first_key));
+	if (first == nil) {
 		sc_say("no entry made");
 		return;
 	}
-	((id (*)(id, SEL))objc_msgSend)(entry, sel_registerName("retain"));      /* (kept until the block has run) */
+	if (two) {
+		second = make_entry(entry_cls, make, !data_sim, second_key, sizeof(second_key));
+	}
+	bool tell_second = two || had_two;
+	had_two = two;
 	strlcpy(last_published, key, sizeof(last_published));
 	void (^update)(id) = Block_copy(^(id data) {
 		SEL set = sel_registerName("setEntry:forKey:");
 
 		if (data != nil && class_respondsToSelector(object_getClass(data), set)) {
-			((void (*)(id, SEL, id, id))objc_msgSend)(data, set, entry, (id)CFSTR("cellularEntry"));
+			((void (*)(id, SEL, id, id))objc_msgSend)(data, set, first, (id)CFSTR("cellularEntry"));
+			if (tell_second) {
+				((void (*)(id, SEL, id, id))objc_msgSend)(data, set, second, (id)CFSTR("secondaryCellularEntry"));
+			}
 		}
-		((void (*)(id, SEL))objc_msgSend)(entry, sel_registerName("release"));
+		/* (each kept until the block has run) */
+		((void (*)(id, SEL))objc_msgSend)(first, sel_registerName("release"));
+		if (second != nil) {
+			((void (*)(id, SEL))objc_msgSend)(second, sel_registerName("release"));
+		}
 	});
 	((void (*)(id, SEL, id))objc_msgSend)(publisher, sel_registerName("updateDataWithBlock:"), (id)(void *)update);
-	sc_say("published %s, %d bars, %s (radio %d, %d dBm)", registered ? "registered" : "searching", bars,
-	    op[0] ? op : "(no name)", radio, dbm);
+	sc_say("published %s", key);
+}
+
+/* published again now, changed or not: libhakios-cellular calls it after mobile data or airplane mode was switched */
+__attribute__((visibility("default"), used)) void
+hakios_sb_cellular_again(void)
+{
+	last_published[0] = 0;
+	cellular_look();
 }
 
 __attribute__((constructor))

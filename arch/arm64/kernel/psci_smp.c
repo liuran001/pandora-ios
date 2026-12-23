@@ -149,6 +149,56 @@ int64_t psci_smp_deep_status;                   /* the firmware's first refusal 
 
 static int64_t psci_call(uint64_t function, uint64_t arg1, uint64_t arg2, uint64_t arg3);
 
+/*
+ * (idle_probe=2, bsd/dev/board/idle_probe.c) The next deeper state of the same device tree, medium-cluster-cl5 and large-cluster-cl5
+ * ("ret-pll-off", power_state 0x01000054, minimum residency 9144 us): the whole group of cores in retention with its PLL off, once every core
+ * of the group waits. Its StateType bit (30) is 0 as well: nothing is lost, CPU_SUSPEND returns as from the core's own state. Each
+ * core asks for it on its own and the firmware takes the shallowest asked for (PSCI's platform-coordinated mode, the one it starts
+ * in; Android switches it to the other one). A refusal ends it and leaves the core's own state on.
+ */
+#define CLUSTER_RETENTION       0x01000054u
+#define CLUSTER_RETENTION_US    10000
+static volatile uint32_t psci_smp_cluster_on;
+static uint64_t psci_smp_cluster_min, psci_smp_cluster_idles;
+static int64_t psci_smp_cluster_status;
+
+bool psci_smp_cluster_retention(bool on);
+bool
+psci_smp_cluster_retention(bool on)
+{
+	extern void loader_log_line(const char *line);
+	char line[120];
+
+	if (on && (!psci_smp_deep_on || psci_smp_deep_min == 0 || psci_smp_cluster_status != 0)) {
+		return false;
+	}
+	if (!on) {
+		snprintf(line, sizeof(line), "hakios: group retention: %llu waits, firmware refusal %lld\n", psci_smp_cluster_idles,
+		    psci_smp_cluster_status);
+		loader_log_line(line);
+	}
+	nanoseconds_to_absolutetime((uint64_t)CLUSTER_RETENTION_US * NSEC_PER_USEC, &psci_smp_cluster_min);
+	os_atomic_store(&psci_smp_cluster_on, on ? 1 : 0, release);
+	return psci_smp_cluster_status == 0;
+}
+
+/* the calling core's wait, in the group's state when it is long enough for that and it is asked for, else its own */
+static int64_t
+psci_smp_suspend(uint64_t wait, uint64_t last)
+{
+	if (os_atomic_load(&psci_smp_cluster_on, acquire) && wait >= psci_smp_cluster_min && last >= psci_smp_cluster_min) {
+		int64_t status = psci_call(PSCI_CPU_SUSPEND, CLUSTER_RETENTION, 0, 0);
+
+		if (status == 0) {
+			os_atomic_inc(&psci_smp_cluster_idles, relaxed);
+			return 0;
+		}
+		psci_smp_cluster_status = status;
+		os_atomic_store(&psci_smp_cluster_on, 0, release);
+	}
+	return psci_call(PSCI_CPU_SUSPEND, psci_smp_deep_state, 0, 0);
+}
+
 void
 psci_smp_idle(uint64_t next_pop)
 {
@@ -157,7 +207,7 @@ psci_smp_idle(uint64_t next_pop)
 
 	if (psci_smp_deep_on && psci_smp_deep_min != 0 && cpu >= 0 && cpu < MAX_CPUS && next_pop > now &&
 	    next_pop - now >= psci_smp_deep_min && psci_smp_idle_len[cpu] >= psci_smp_deep_min) {
-		int64_t status = psci_call(PSCI_CPU_SUSPEND, psci_smp_deep_state, 0, 0);
+		int64_t status = psci_smp_suspend(next_pop - now, psci_smp_idle_len[cpu]);
 
 		if (status == 0) {
 			psci_smp_deep_idles[cpu]++;

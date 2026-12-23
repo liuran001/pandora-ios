@@ -25,14 +25,21 @@
 #import <objc/message.h>
 #import <mach-o/dyld.h>
 #import <sys/socket.h>
+#import <sys/sysctl.h>
 #import <sys/un.h>
 #import <dlfcn.h>
 #import <fcntl.h>
+#import <ifaddrs.h>
+#import <arpa/inet.h>
+#import <netinet/in.h>
+#import <notify.h>
 #import <poll.h>
 #import "hakios_store_ui.h"
 
 #define INSTALLER_SOCKET "/var/run/com.ioshyper.installerd.sock"
-#define LOOKUP_COUNTRY @"ch"
+#include "store_country.h"
+#define LOOKUP_COUNTRY hakios_store_country()
+#define CELLULAR_ASK (200LL * 1000 * 1000)      /* a download as big as this over mobile data is asked about first */
 
 static void install_retry(void);        /* the 429 retry for the catalog (below, before GET) */
 #define ITEMS_KEY @"HakiosStoreItems"      /* App Store defaults: bundle ID -> item ID ("" = not in the store) */
@@ -222,6 +229,7 @@ static NSMutableDictionary<NSString *, id> *our_apps;     /* bundle ID -> our AS
 static NSMutableSet<NSString *> *running;                 /* bundle IDs being fetched now */
 static NSHashTable *live_queries;                         /* every ASDAppQuery seen (weak) */
 static char real_key;                                     /* a query's last answer from appstored */
+static char told_key;                                     /* a query: its last answer had apps of ours in it */
 static char ours_key;                                     /* our ASDApps: "downloading" / "installed" */
 static Class item_class;                                  /* what appstored puts in storeItemID */
 static int state_lines;
@@ -545,6 +553,7 @@ merge(NSArray *real, id q, int *added)
 			(*added)++;
 		}
 	}
+	objc_setAssociatedObject(q, &told_key, *added > 0 ? @YES : nil, OBJC_ASSOCIATION_RETAIN);
 	return out;
 }
 
@@ -687,9 +696,11 @@ push_state(NSString *why)
 			push_step = "merge";
 			NSArray *real = objc_getAssociatedObject(q, &real_key) ?: @[];
 			int added = 0;
+			/* (2026-12-23, "I deleted the app and it still says Open": nothing of ours left in it was never told) */
+			BOOL had = objc_getAssociatedObject(q, &told_key) != nil;
 			NSArray *m = merge(real, q, &added);
 
-			if (added == 0 && ![why isEqualToString:@"get failed"]) {
+			if (added == 0 && !had && ![why isEqualToString:@"get failed"]) {
 				continue;       /* (nothing of ours in this one: appstored's own answer stands) */
 			}
 			push_step = "appQuery:resultsDidChange:";
@@ -1024,6 +1035,15 @@ install_state_hooks(void)
 	    queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
 		sync_installed(@"active");
 	}];
+	/* (2026-12-23) installd's word that an application came or went, also while the store is in front */
+	for (NSString *what in @[ @"com.apple.mobile.application_uninstalled", @"com.apple.mobile.application_installed" ]) {
+		int token;
+
+		notify_register_dispatch(what.UTF8String, &token, dispatch_get_main_queue(), ^(int t) {
+			(void)t;
+			sync_installed(what.pathExtension);
+		});
+	}
 }
 
 /* ======================================================================== "Cannot Connect": 429, retried */
@@ -1249,6 +1269,74 @@ install_retry(void)
 
 /* ======================================================================== GET */
 
+/*
+ * (2026-12-22, a gigabyte of WeChat over the SIM without a word) is mobile data what a download would use now? iOS cannot
+ * say: our modem is an Ethernet interface to it (en1), never "expensive". So the way out is asked for -- the address a
+ * datagram to the outside would leave from (nothing is sent) -- and looked up among the interfaces.
+ */
+static BOOL
+on_cellular(void)
+{
+	struct sockaddr_in to = { .sin_len = sizeof(to), .sin_family = AF_INET, .sin_port = htons(443) }, from = { 0 };
+	socklen_t len = sizeof(from);
+	struct ifaddrs *all = NULL;
+	BOOL yes = NO;
+	int s = socket(AF_INET, SOCK_DGRAM, 0);
+
+	to.sin_addr.s_addr = inet_addr("17.253.144.10");
+	if (s < 0) {
+		return NO;
+	}
+	if (connect(s, (struct sockaddr *)&to, sizeof(to)) == 0 && getsockname(s, (struct sockaddr *)&from, &len) == 0 &&
+	    getifaddrs(&all) == 0) {
+		for (struct ifaddrs *i = all; i != NULL; i = i->ifa_next) {
+			if (i->ifa_addr != NULL && i->ifa_addr->sa_family == AF_INET &&
+			    ((struct sockaddr_in *)i->ifa_addr)->sin_addr.s_addr == from.sin_addr.s_addr) {
+				yes = strcmp(i->ifa_name, "en1") == 0 || strncmp(i->ifa_name, "pdp_ip", 6) == 0;
+			}
+		}
+		freeifaddrs(all);
+	}
+	close(s);
+	return yes;
+}
+
+/* a text in the phone's language: Chinese, or English for everybody else */
+NSString *
+hakios_text(NSString *english, NSString *chinese)
+{
+	return [NSLocale.preferredLanguages.firstObject hasPrefix:@"zh"] ? chinese : english;
+}
+
+/* GO now, or -- a big download over mobile data -- once the owner says so; otherwise NOT */
+static void
+ask_cellular(NSString *label, long long size, void (^go)(void), void (^not)(void))
+{
+	if (size < CELLULAR_ASK || !on_cellular()) {
+		go();
+		return;
+	}
+	say_get(@"%lld bytes over mobile data: asked first", size);
+	dispatch_async(dispatch_get_main_queue(), ^{
+		NSString *mb = [NSString stringWithFormat:@"%.0f MB", size / 1e6];
+		UIAlertController *a = [UIAlertController
+		    alertControllerWithTitle:hakios_text(@"Download over Cellular?", @"使用蜂窝数据下载？")
+		    message:[NSString stringWithFormat:hakios_text(@"“%@” is %@. Wi-Fi is not connected.",
+		    @"“%@”大小为 %@，当前未连接 Wi-Fi。"), label, mb] preferredStyle:UIAlertControllerStyleAlert];
+		UIViewController *top = hakios_top_controller();
+
+		[a addAction:[UIAlertAction actionWithTitle:hakios_text(@"Cancel", @"取消") style:UIAlertActionStyleCancel
+		    handler:^(UIAlertAction *x) { (void)x; not(); }]];
+		[a addAction:[UIAlertAction actionWithTitle:hakios_text(@"Download", @"下载") style:UIAlertActionStyleDefault
+		    handler:^(UIAlertAction *x) { (void)x; go(); }]];
+		if (top == nil) {
+			not();
+			return;
+		}
+		[top presentViewController:a animated:YES completion:nil];
+	});
+}
+
 static void
 run_get(NSString *bid, NSString *item, NSString *name)
 {
@@ -1291,8 +1379,9 @@ run_get(NSString *bid, NSString *item, NSString *name)
 		long long size = [bytes respondsToSelector:@selector(longLongValue)] ? [bytes longLongValue] : 0;
 
 		(void)r;
-		say_get(@"%@ (%@, item %@, %lld bytes%@) -> installerd", bid, label, item ?: @"-", size,
-		    e != nil ? @", size lookup failed" : @"");
+		say_get(@"%@ (%@, item %@, %lld bytes, store %@%@) -> installerd", bid, label, item ?: @"-", size, LOOKUP_COUNTRY,
+		    e != nil ? @", size lookup failed" : first == nil ? @", not in that store" : @"");
+		ask_cellular(label, size, ^{
 		hakios_installer_talk([NSString stringWithFormat:@"GET %@ %lld", bid, size], ^(NSString *line) {
 		if ([line hasPrefix:@"progress "]) {
 			int p = [line substringFromIndex:9].intValue;
@@ -1362,11 +1451,26 @@ run_get(NSString *bid, NSString *item, NSString *name)
 			});
 		}
 		if ([why isEqualToString:@"needlogin"]) {
-			hakios_account_present_signin();
+			hakios_account_present_signin(^{
+				say_get(@"%@: signed in: tried again", bid);
+				run_get(bid, item, name);
+			});
 		} else if (why != nil) {
-			hakios_alert([NSString stringWithFormat:@"Couldn’t get “%@”", label], why);
+			hakios_alert([NSString stringWithFormat:@"Couldn’t get “%@”", label], [why isEqualToString:@"app not found"] ?
+			    [NSString stringWithFormat:hakios_text(@"This app is not in your account’s store (%@).",
+			    @"你的账户所在地区的商店（%@）没有这个 App。"), LOOKUP_COUNTRY.uppercaseString] : why);
 		}
 	});
+		}, ^{
+			@synchronized (running) {
+				[running removeObject:bid];
+			}
+			@synchronized (our_apps) {
+				[our_apps removeObjectForKey:bid];
+			}
+			say_get(@"%@: not over mobile data", bid);
+			push_state(@"get cancelled");
+		});
 	}] resume];
 }
 
@@ -1386,7 +1490,9 @@ get_item(NSString *item, NSString *name)
 		if (![bid isKindOfClass:NSString.class] || bid.length == 0) {
 			say_get(@"item %@: no bundle ID from the lookup (%@)", item, e.localizedDescription ?: @"empty answer");
 			hakios_alert([NSString stringWithFormat:@"Couldn’t get “%@”", name.length ? name : item],
-			    @"This app was not found in the store.");
+			    e != nil ? hakios_text(@"The App Store could not be reached.", @"无法连接 App Store。") :
+			    [NSString stringWithFormat:hakios_text(@"This app is not in your account’s store (%@).",
+			    @"你的账户所在地区的商店（%@）没有这个 App。"), LOOKUP_COUNTRY.uppercaseString]);
 			return;
 		}
 		run_get(bid, item, name.length ? name : first[@"trackName"]);
@@ -1424,11 +1530,31 @@ string_of(id object, NSArray<NSString *> *keys)
 	return nil;
 }
 
+static NSString *
+buy_param_adam_id(id purchase)
+{
+	NSString *bp = string_of(purchase, @[ @"buyParameters" ]);
+
+	if (bp.length == 0) {
+		return nil;
+	}
+	for (NSString *part in [bp componentsSeparatedByString:@"&"]) {
+		if ([part hasPrefix:@"salableAdamId="]) {
+			NSString *v = [part substringFromIndex:14];
+
+			if (v.longLongValue > 0) {
+				return v;
+			}
+		}
+	}
+	return nil;
+}
+
 static void
 take_one(id purchase)
 {
 	NSString *bid = string_of(purchase, @[ @"bundleID", @"bundleIdentifier" ]);
-	NSString *item = string_of(purchase, @[ @"itemID", @"itemIdentifier", @"adamID" ]);
+	NSString *item = string_of(purchase, @[ @"itemID", @"itemIdentifier", @"adamID" ]) ?: buy_param_adam_id(purchase);
 	NSString *name = string_of(purchase, @[ @"itemName", @"name", @"title" ]);
 
 	say_get(@"purchase taken: bundle %@ item %@ name %@ (%@)", bid ?: @"-", item ?: @"-", name ?: @"-",
@@ -1706,6 +1832,368 @@ install_arcade(void)
 	return done;
 }
 
+/* ======================================================================== owned apps -> cloud redownload (store_owned=1) */
+
+#define OWNED_APPS_KEY @"HakiosOwnedApps"
+#define OWNED_DSID_KEY @"HakiosOwnedDSID"
+
+static BOOL
+owned_enabled(void)
+{
+	static int cached = -1;
+
+	if (cached < 0) {
+		char args[1024] = { 0 };
+		size_t len = sizeof(args) - 1;
+
+		cached = 0;
+		if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) == 0) {
+			args[len] = '\0';
+			const char *key = "store_owned";
+			size_t klen = strlen(key);
+
+			for (const char *p = args; (p = strstr(p, key)) != NULL; p += klen) {
+				if ((p == args || p[-1] == ' ' || p[-1] == '\t') && p[klen] == '=' && p[klen + 1] == '1' &&
+				    (p[klen + 2] == '\0' || p[klen + 2] == ' ' || p[klen + 2] == '\t')) {
+					cached = 1;
+					break;
+				}
+			}
+		}
+	}
+	return cached == 1;
+}
+
+static NSArray<NSDictionary *> *owned_entries;   /* @{ @"id": NSNumber, @"bid": NSString, @"date": NSNumber, @"name": NSString } */
+static long long owned_dsid;
+static BOOL owned_fetching;
+static CFAbsoluteTime owned_last_fetch;
+static NSObject *owned_lock;
+
+static void (*old_ph_exec)(id, SEL, id, id);
+static void (*old_ph_upd)(id, SEL, id);
+static void (*old_ph_upd_ctx)(id, SEL, unsigned long long, id);
+static void (*old_ph_upd_acc)(id, SEL, long long, id);
+static void (*old_ph_upd_acc_ctx)(id, SEL, long long, unsigned long long, id);
+
+static void
+push_owned_dsid_to_ams(long long dsid)
+{
+	static void (*set_dsid)(long long);
+
+	if (set_dsid == NULL) {
+		set_dsid = (void (*)(long long))dlsym(RTLD_DEFAULT, "hakios_store_set_owned_dsid");
+	}
+	if (set_dsid != NULL) {
+		set_dsid(dsid);
+	}
+}
+
+static void
+post_purchase_history_changed(void)
+{
+	dispatch_async(dispatch_get_main_queue(), ^{
+		[NSNotificationCenter.defaultCenter postNotificationName:@"ASDPurchaseHistoryDidChangeNotification" object:nil];
+	});
+}
+
+static id
+make_purchase_history_app(NSDictionary *entry, long long dsid)
+{
+	Class cls = objc_getClass("ASDPurchaseHistoryApp");
+	long long itemID = [entry[@"id"] longLongValue];
+
+	if (cls == Nil || itemID <= 0) {
+		return nil;
+	}
+	id a = [[cls alloc] init];
+	NSString *bid = [entry[@"bid"] isKindOfClass:NSString.class] ? entry[@"bid"] : @"";
+	NSString *name = [entry[@"name"] isKindOfClass:NSString.class] ? entry[@"name"] : @"";
+	long long epoch = [entry[@"date"] longLongValue];
+
+	((void (*)(id, SEL, long long))objc_msgSend)(a, sel_registerName("setStoreItemID:"), itemID);
+	((void (*)(id, SEL, long long))objc_msgSend)(a, sel_registerName("setPurchaserDSID:"), dsid);
+	if (bid.length > 0) {
+		((void (*)(id, SEL, id))objc_msgSend)(a, sel_registerName("setBundleID:"), bid);
+	}
+	if (name.length > 0) {
+		((void (*)(id, SEL, id))objc_msgSend)(a, sel_registerName("setTitle:"), name);
+		((void (*)(id, SEL, id))objc_msgSend)(a, sel_registerName("setLongTitle:"), name);
+	}
+	if (epoch > 0) {
+		((void (*)(id, SEL, id))objc_msgSend)(a, sel_registerName("setDatePurchased:"),
+		    [NSDate dateWithTimeIntervalSince1970:(NSTimeInterval)epoch]);
+	}
+	((void (*)(id, SEL, BOOL))objc_msgSend)(a, sel_registerName("setSupportsIPhone:"), YES);
+	((void (*)(id, SEL, BOOL))objc_msgSend)(a, sel_registerName("setHidden:"), NO);
+	((void (*)(id, SEL, BOOL))objc_msgSend)(a, sel_registerName("setHiddenFromSpringboard:"), NO);
+	((void (*)(id, SEL, BOOL))objc_msgSend)(a, sel_registerName("setIsPreorder:"), NO);
+	((void (*)(id, SEL, BOOL))objc_msgSend)(a, sel_registerName("setFirstParty:"), NO);
+	((void (*)(id, SEL, BOOL))objc_msgSend)(a, sel_registerName("setFamilyShared:"), NO);
+	((void (*)(id, SEL, id))objc_msgSend)(a, sel_registerName("setRedownloadParams:"),
+	    [NSString stringWithFormat:@"productType=C&salableAdamId=%lld", itemID]);
+	return a;
+}
+
+static NSArray *
+filter_owned_for_query(id query)
+{
+	NSArray<NSDictionary *> *snap;
+	long long dsid;
+
+	@synchronized (owned_lock) {
+		snap = owned_entries ?: @[];
+		dsid = owned_dsid;
+	}
+	if (snap.count == 0 || dsid <= 0) {
+		return @[];
+	}
+	long long wantHidden = query != nil ? [value_of(query, @"isHidden") longLongValue] : 2;
+	long long wantPreorder = query != nil ? [value_of(query, @"isPreorder") longLongValue] : 2;
+	long long wantFirstParty = query != nil ? [value_of(query, @"isFirstParty") longLongValue] : 2;
+
+	if (wantHidden == 1 || wantPreorder == 1 || wantFirstParty == 1) {
+		return @[];
+	}
+	NSArray *storeIDs = query != nil ? value_of(query, @"storeIDs") : nil;
+	NSArray *bundleIDs = query != nil ? value_of(query, @"bundleIDs") : nil;
+	NSString *search = query != nil ? value_of(query, @"searchTerm") : nil;
+	NSSet *storeSet = [storeIDs isKindOfClass:NSArray.class] && storeIDs.count > 0 ? [NSSet setWithArray:storeIDs] : nil;
+	NSSet *bundleSet = [bundleIDs isKindOfClass:NSArray.class] && bundleIDs.count > 0 ? [NSSet setWithArray:bundleIDs] : nil;
+	NSMutableArray *out = [NSMutableArray arrayWithCapacity:snap.count];
+
+	for (NSDictionary *e in snap) {
+		NSNumber *idNum = e[@"id"];
+		NSString *bid = e[@"bid"];
+		NSString *name = e[@"name"];
+
+		if (storeSet != nil && ![storeSet containsObject:idNum]) {
+			continue;
+		}
+		if (bundleSet != nil && (bid.length == 0 || ![bundleSet containsObject:bid])) {
+			continue;
+		}
+		if ([search isKindOfClass:NSString.class] && search.length > 0 &&
+		    (name.length == 0 || [name rangeOfString:search options:NSCaseInsensitiveSearch].location == NSNotFound)) {
+			continue;
+		}
+		id app = make_purchase_history_app(e, dsid);
+
+		if (app != nil) {
+			[out addObject:app];
+		}
+	}
+	return out;
+}
+
+static void
+refresh_owned_apps(NSString *why, BOOL force)
+{
+	if (!owned_enabled()) {
+		return;
+	}
+	@synchronized (owned_lock) {
+		CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+
+		if (owned_fetching || (!force && owned_last_fetch > 0 && (now - owned_last_fetch) < 120.0)) {
+			return;
+		}
+		owned_fetching = YES;
+	}
+	NSMutableArray<NSDictionary *> *fresh = [NSMutableArray array];
+	__block long long gotDsid = 0;
+	__block BOOL gotDone = NO;
+	__block NSString *gotErr = nil;
+
+	say_get(@"owned: refreshing from Apple (%@)", why);
+	hakios_installer_talk(@"PURCHASES", ^(NSString *line) {
+		if ([line hasPrefix:@"dsid "]) {
+			gotDsid = [line substringFromIndex:5].longLongValue;
+		} else if ([line hasPrefix:@"app "]) {
+			NSArray<NSString *> *parts = [[line substringFromIndex:4] componentsSeparatedByString:@"\t"];
+
+			if (parts.count >= 4 && parts[0].longLongValue > 0) {
+				[fresh addObject:@{
+					@"id": @(parts[0].longLongValue),
+					@"bid": parts[1],
+					@"date": @(parts[2].longLongValue),
+					@"name": parts[3],
+				}];
+			}
+		} else if ([line hasPrefix:@"done "]) {
+			gotDone = YES;
+		} else if ([line hasPrefix:@"error "]) {
+			gotErr = [line substringFromIndex:6];
+		}
+	}, ^(NSString *unreachable) {
+		BOOL notify = NO;
+
+		@synchronized (owned_lock) {
+			owned_fetching = NO;
+			if (gotDone) {
+				owned_last_fetch = CFAbsoluteTimeGetCurrent();
+				owned_entries = [fresh copy];
+				if (gotDsid > 0) {
+					owned_dsid = gotDsid;
+				}
+				[NSUserDefaults.standardUserDefaults setObject:owned_entries forKey:OWNED_APPS_KEY];
+				if (owned_dsid > 0) {
+					[NSUserDefaults.standardUserDefaults setObject:@(owned_dsid) forKey:OWNED_DSID_KEY];
+				}
+				notify = YES;
+			} else if ([gotErr isEqualToString:@"needlogin"]) {
+				owned_entries = @[];
+				owned_dsid = 0;
+				[NSUserDefaults.standardUserDefaults removeObjectForKey:OWNED_APPS_KEY];
+				[NSUserDefaults.standardUserDefaults removeObjectForKey:OWNED_DSID_KEY];
+				notify = YES;
+			}
+		}
+		if (gotDone) {
+			push_owned_dsid_to_ams(owned_dsid);
+			say_get(@"owned: %lu owned iPhone app(s) from Apple%s", (unsigned long)fresh.count, owned_dsid > 0 ? "" : ", but no account number");
+		} else {
+			if ([gotErr isEqualToString:@"needlogin"]) {
+				push_owned_dsid_to_ams(0);
+			}
+			say_get(@"owned: refresh failed (%@)", unreachable ?: gotErr ?: @"no answer");
+		}
+		if (notify) {
+			post_purchase_history_changed();
+		}
+	});
+}
+
+static void
+call_ph_error_handler(id handler)
+{
+	const char *(*sig)(id) = (const char *(*)(id))dlsym(RTLD_DEFAULT, "_Block_signature");
+	const char *s = handler != nil && sig != NULL ? sig(handler) : NULL;
+
+	if (s != NULL && strcmp(s, "v16@?0@\"NSError\"8") == 0) {
+		void (^done)(NSError *) = handler;
+
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			done(nil);
+		});
+	}
+}
+
+static void
+w_ph_exec(id self, SEL cmd, id query, id handler)
+{
+	const char *(*sig)(id) = (const char *(*)(id))dlsym(RTLD_DEFAULT, "_Block_signature");
+	const char *s = handler != nil && sig != NULL ? sig(handler) : NULL;
+
+	if (s != NULL && strcmp(s, "v24@?0@\"NSArray\"8@\"NSError\"16") == 0) {
+		NSArray *results = filter_owned_for_query(query);
+		void (^done)(NSArray *, NSError *) = handler;
+		static int told;
+
+		if (told++ < 10) {
+			say_get(@"owned: ASDPurchaseHistory executeQuery -> %lu app(s)%s",
+			    (unsigned long)results.count, owned_dsid > 0 ? "" : " (no account number)");
+		}
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			done(results, nil);
+		});
+		return;
+	}
+	if (old_ph_exec != NULL) {
+		old_ph_exec(self, cmd, query, handler);
+	}
+}
+
+static void
+w_ph_upd(id self, SEL cmd, id handler)
+{
+	(void)self;
+	(void)cmd;
+	refresh_owned_apps(@"update", NO);
+	call_ph_error_handler(handler);
+}
+
+static void
+w_ph_upd_ctx(id self, SEL cmd, unsigned long long ctx, id handler)
+{
+	(void)self;
+	(void)cmd;
+	(void)ctx;
+	refresh_owned_apps(@"updateWithContext", NO);
+	call_ph_error_handler(handler);
+}
+
+static void
+w_ph_upd_acc(id self, SEL cmd, long long acc, id handler)
+{
+	(void)self;
+	(void)cmd;
+	(void)acc;
+	refresh_owned_apps(@"updateForAccount", NO);
+	call_ph_error_handler(handler);
+}
+
+static void
+w_ph_upd_acc_ctx(id self, SEL cmd, long long acc, unsigned long long ctx, id handler)
+{
+	(void)self;
+	(void)cmd;
+	(void)acc;
+	(void)ctx;
+	refresh_owned_apps(@"updateForAccountWithContext", NO);
+	call_ph_error_handler(handler);
+}
+
+static void
+install_owned_hooks(void)
+{
+	if (!owned_enabled()) {
+		return;
+	}
+	owned_lock = [NSObject new];
+	NSArray *cached = [NSUserDefaults.standardUserDefaults arrayForKey:OWNED_APPS_KEY];
+	NSNumber *cachedDsid = [NSUserDefaults.standardUserDefaults objectForKey:OWNED_DSID_KEY];
+
+	if ([cached isKindOfClass:NSArray.class]) {
+		owned_entries = cached;
+	}
+	if ([cachedDsid isKindOfClass:NSNumber.class] && cachedDsid.longLongValue > 0) {
+		owned_dsid = cachedDsid.longLongValue;
+		push_owned_dsid_to_ams(owned_dsid);
+	}
+	Class ph = objc_getClass("ASDPurchaseHistory");
+	struct { const char *sel; IMP imp; IMP *old; } m[] = {
+		{ "executeQuery:withResultHandler:", (IMP)w_ph_exec, (IMP *)&old_ph_exec },
+		{ "updateWithCompletionHandler:", (IMP)w_ph_upd, (IMP *)&old_ph_upd },
+		{ "updateWithContext:withCompletionHandler:", (IMP)w_ph_upd_ctx, (IMP *)&old_ph_upd_ctx },
+		{ "updateForAccountID:withCompletionHandler:", (IMP)w_ph_upd_acc, (IMP *)&old_ph_upd_acc },
+		{ "updateForAccountID:withContext:withCompletionHandler:", (IMP)w_ph_upd_acc_ctx, (IMP *)&old_ph_upd_acc_ctx },
+	};
+	int done = 0;
+
+	for (size_t i = 0; ph != Nil && i < sizeof(m) / sizeof(m[0]); i++) {
+		Method method = class_getInstanceMethod(ph, sel_registerName(m[i].sel));
+
+		if (method != NULL) {
+			*m[i].old = method_getImplementation(method);
+			method_setImplementation(method, m[i].imp);
+			done++;
+		}
+	}
+	say_get(@"owned: store_owned=1 active (%d of %zu ASDPurchaseHistory hooks, cached %lu apps)",
+	    done, sizeof(m) / sizeof(m[0]), (unsigned long)owned_entries.count);
+	[NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidBecomeActiveNotification object:nil
+	    queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
+		(void)n;
+		refresh_owned_apps(@"active", NO);
+	}];
+	[NSNotificationCenter.defaultCenter addObserverForName:@"HakiosAccountChanged" object:nil
+	    queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
+		(void)n;
+		refresh_owned_apps(@"account changed", YES);
+	}];
+}
+
 static bool installed;
 
 static void
@@ -1727,6 +2215,7 @@ try_install(void)
 	}
 	installed = true;
 	install_state_hooks();
+	install_owned_hooks();
 	say_get(@"Arcade: %d of 4 questions about subscriptions taken", install_arcade());
 	for (size_t i = 0; i < sizeof(m) / sizeof(m[0]); i++) {
 		Method method = class_getInstanceMethod(manager, sel_registerName(m[i].sel));

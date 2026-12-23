@@ -12,10 +12,13 @@
 #include <sys/systm.h>
 #include <sys/proc_internal.h>
 #include <kern/recount.h>
+#include <kern/policy_internal.h>       /* cputop_tame=1: proc_set_task_ruse_cpu */
 #include <kern/thread.h>
 #include <kern/clock.h>
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
+
+#include "cputop_tame_core.h"
 
 #define CPUTOP_PROCS            640
 #define CPUTOP_SHOWN            7               /* (a line of hakios_tl() is 191 characters at most) */
@@ -28,12 +31,26 @@ struct cputop_entry {
 	int             pid;
 	uint64_t        total;          /* user and system, absolute time */
 	uint64_t        took;           /* since the last look */
+	uint8_t         had_prev;       /* seen in the previous window (first sighting is not judged by cputop_tame) */
+	uint8_t         over;           /* cputop_tame: consecutive windows above cputop_tame_pct */
+	uint8_t         held;           /* cputop_tame: throttled via proc_set_task_ruse_cpu */
 	char            name[24];
 };
 
 static struct cputop_entry cputop_was[CPUTOP_PROCS], cputop_now[CPUTOP_PROCS];
 static uint32_t cputop_was_count, cputop_now_count, cputop_new;
 static uint32_t cputop_seconds = 30;
+/*
+ * Boot-arg cputop_tame=1 (default 0: off): throttle runaway non-exempt processes exceeding cputop_tame_pct%
+ * (default 35) of one CPU for cputop_tame_windows consecutive cputop windows (default 4) to cputop_tame_hold%
+ * (default 10) via proc_set_task_ruse_cpu(TASK_POLICY_RESOURCE_ATTRIBUTE_THROTTLE).
+ * Ported from mzakamin-hub/UniXNU-iceland (a059578) drivers/xnu/bsd/dev/hakios_iceland_cpu.c:83-173
+ * (after aTechGeekDev/ios-apollo c0b4400 xnu/patches/0160-apollo-cpu-budget-touch-boost.patch, MIT).
+ */
+static struct cputop_tame_cfg tame_cfg = {
+	false, CPUTOP_TAME_DEFAULT_PCT, CPUTOP_TAME_DEFAULT_WINDOWS, CPUTOP_TAME_DEFAULT_HOLD
+};
+static uint32_t tame_held_total;
 
 extern uint64_t hakios_cpu_idle_mach(int cpu);
 extern bool hakios_cpu_run_on(int cpu);         /* osfmk/arm64/cpu_idle.c */
@@ -113,9 +130,15 @@ cputop_one(proc_t p, void *arg __unused)
 	e->pid = pid;
 	e->total = times.rtm_user + times.rtm_system;
 	e->took = e->total;
+	e->had_prev = 0;
+	e->over = 0;
+	e->held = 0;
 	for (i = 0; i < cputop_was_count; i++) {
 		if (cputop_was[i].pid == pid) {
 			e->took = e->total >= cputop_was[i].total ? e->total - cputop_was[i].total : 0;
+			e->had_prev = 1;
+			e->over = cputop_was[i].over;
+			e->held = cputop_was[i].held;
 			break;
 		}
 	}
@@ -257,20 +280,61 @@ prof_round(void)
 }
 
 static void
+cputop_tame_round(uint64_t span_abs)
+{
+	if (!tame_cfg.enabled || span_abs == 0) {
+		return;
+	}
+	for (uint32_t i = 0; i < cputop_now_count; i++) {
+		struct cputop_entry *e = &cputop_now[i];
+		uint32_t pct = 0;
+		enum cputop_tame_decision act = cputop_tame_step(&tame_cfg, e->name, e->had_prev != 0,
+		    e->took, span_abs, &e->over, &e->held, &pct);
+
+		if (act == TAME_EXEMPT_LOG) {
+			hakios_tl("cputop: tame: %s[%d] above %u%% for %u windows (last %u%%): exempt, not held\n",
+			    e->name, e->pid, tame_cfg.pct, e->over, pct);
+		} else if (act == TAME_THROTTLE) {
+			proc_t p = proc_find(e->pid);
+
+			if (p != PROC_NULL) {
+				task_t task = proc_task(p);
+				int err = task != TASK_NULL ?
+				    proc_set_task_ruse_cpu(task, TASK_POLICY_RESOURCE_ATTRIBUTE_THROTTLE,
+				    (uint8_t)tame_cfg.hold, NSEC_PER_SEC, 0, 1) : ESRCH;
+
+				if (err == 0) {
+					tame_held_total++;
+				} else {
+					e->held = 0;    /* retry if process survives and stays hot */
+				}
+				hakios_tl("cputop: tame: %s[%d] above %u%% for %u windows (last %u%%): held to %u%%: %s (err %d), %u held\n",
+				    e->name, e->pid, tame_cfg.pct, e->over, pct, tame_cfg.hold,
+				    err == 0 ? "done" : "REFUSED", err, tame_held_total);
+				proc_rele(p);
+			}
+		}
+	}
+}
+
+static void
 cputop_thread(void *arg __unused, wait_result_t w __unused)
 {
 	uint64_t then = mach_absolute_time();
 
 	for (;;) {
-		uint64_t all = 0, ns;
+		uint64_t all = 0, ns, now, span;
 		uint32_t gone = 0;
 		char line[640] = "";            /* (said as it is when no process took any time: empty, not whatever was there) */
 		int at = 0;
 
 		delay_for_interval(cputop_seconds * 1000, NSEC_PER_MSEC);
+		now = mach_absolute_time();
+		span = now > then ? now - then : 0;
 		cputop_now_count = 0;
 		cputop_new = 0;
 		proc_iterate(PROC_ALLPROCLIST, cputop_one, NULL, NULL, NULL);
+		cputop_tame_round(span);
 		for (uint32_t i = 0; i < cputop_was_count; i++) {
 			uint32_t j;
 
@@ -319,9 +383,7 @@ cputop_thread(void *arg __unused, wait_result_t w __unused)
 			hakios_tl("cputop: kernel_task's threads, ms:%s\n", threads);
 		}
 		{
-			uint64_t now = mach_absolute_time();
-
-			cputop_cpus(now - then);
+			cputop_cpus(span);
 			then = mach_absolute_time();
 		}
 		if (prof_name[0] != 0) {
@@ -342,8 +404,22 @@ hakios_cputop_start(void)
 	(void)PE_parse_boot_argn("cputop", &cputop_seconds, sizeof(cputop_seconds));
 	(void)PE_parse_boot_argn("prof", prof_name, sizeof(prof_name));      /* (12-10 prof1) */
 	(void)PE_parse_boot_argn("prof_us", &prof_us, sizeof(prof_us));
+	{
+		uint32_t tame_on = 0;
+
+		(void)PE_parse_boot_argn("cputop_tame", &tame_on, sizeof(tame_on));
+		(void)PE_parse_boot_argn("cputop_tame_pct", &tame_cfg.pct, sizeof(tame_cfg.pct));
+		(void)PE_parse_boot_argn("cputop_tame_windows", &tame_cfg.windows, sizeof(tame_cfg.windows));
+		(void)PE_parse_boot_argn("cputop_tame_hold", &tame_cfg.hold, sizeof(tame_cfg.hold));
+		tame_cfg.enabled = tame_on != 0;
+		cputop_tame_cfg_clamp(&tame_cfg);
+	}
 	if (cputop_seconds == 0) {
 		return;
+	}
+	if (tame_cfg.enabled) {
+		hakios_tl("cputop: tame enabled (cputop_tame=1): >%u%% for %u windows (%u s each) -> hold %u%%\n",
+		    tame_cfg.pct, tame_cfg.windows, cputop_seconds, tame_cfg.hold);
 	}
 	/* at most an hour: in milliseconds (the wait's unit) more than 49 days would not fit in 32 bits */
 	cputop_seconds = cputop_seconds > CPUTOP_MAX_SECONDS ? CPUTOP_MAX_SECONDS : cputop_seconds;

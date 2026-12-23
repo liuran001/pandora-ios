@@ -165,7 +165,7 @@ autoboot_from(const char *name, struct payload_info *pi)
 /*
  * (2026-12-12) payload entry "menu" = "TLMM:GPIO:SECONDS" (hex, decimal, decimal): this loader is the phone's boot menu,
  * in the slot HyperOS is not in: slot b when HyperOS runs from slot a, as written below, slot a when it runs from slot b
- * (menu_slot.c finds which, for the same image in both). It shows the choice and waits for the power button (SECONDS 0 = as long as it takes): the
+ * (menu_slot.c finds which, for the same image in both). It shows the choice and waits for the power button (SECONDS 0 = as long as it takes, else HyperOS after that long without a key): the
  * volume keys move the selection (iOS, HyperOS). HyperOS, and a bundle that is missing or wrong, make boot_X unbootable (slot.c) and reset: the
  * bootloader then starts slot a by itself, and HyperOS's ios-hyper service script makes slot b active again, so the
  * next start shows the menu. iOS marks boot_X successful first, so that its retries are not used up by iOS's restarts.
@@ -212,8 +212,9 @@ menu_to_hyperos(const char *why)
 
 /*
  * (12-12, owner: "volume up moves the selection up, volume down down, power selects"; Select3.png adds Restart and Shut
- * Down) the menu waits for the power button, as long as it takes (SECONDS 0; a number > 0 = the selected entry starts
- * after that many seconds). Rows top to bottom: 0 HyperOS, 1 iOS, 2 Restart, 3 Shut Down; the selection starts on the
+ * Down) the menu waits for the power button, as long as it takes (SECONDS 0; a number > 0 = with no key at all in that many
+ * seconds HyperOS starts; owner 2026-12-23: a phone restarted with nobody at it sat in the menu. The first key ends the
+ * countdown for good, so that nothing starts under a finger; the press that switched the phone on is not one). Rows top to bottom: 0 HyperOS, 1 iOS, 2 Restart, 3 Shut Down; the selection starts on the
  * top row (owner 12-12) and stops at the ends. The keys come from the phone's UEFI (Qualcomm's ButtonsDxe): Volume Up /
  * Down = the up / down arrows, power = SCAN_SUSPEND as Qualcomm's own boot menu reads it (Mu's own keypad drivers: Enter,
  * long press Esc -- taken too). Every key seen is logged (the note in boot_b).
@@ -229,6 +230,8 @@ menu_wait(unsigned seconds)
 	int row = 0;                    /* 0 HyperOS, 1 iOS, 2 Restart, 3 Shut Down */
 	int os = 1;                     /* the toggles: 0 iOS on, 1 HyperOS on, -1 both off (Restart / Shut Down selected) */
 	unsigned keys = 0;
+	uint64_t begun, freq = READ_SYSREG(CNTFRQ_EL0);
+	unsigned shown = ~0u;           /* the seconds left that the bar shows */
 
 	if (!menu_screen_choice(os, 0)) {
 		print("ios-hyper: no framebuffer for the menu screen: text only\n");
@@ -237,7 +240,11 @@ menu_wait(unsigned seconds)
 	if (in != NULL && in->reset != NULL) {
 		in->reset(in, 0);       /* (keys pressed before the menu showed are not choices) */
 	}
-	for (uint64_t t = 0; seconds == 0 || t < seconds * 50ULL; t++) {
+	if (seconds != 0) {
+		print("ios-hyper: HyperOS by itself after %d s without a key\n", (uint64_t)seconds);
+	}
+	begun = READ_SYSREG(CNTVCT_EL0);
+	for (uint64_t t = 0;; t++) {
 		while (in != NULL && in->read_key_stroke != NULL && !EFI_ERROR(in->read_key_stroke(in, &key))) {
 			int was = row;
 
@@ -260,15 +267,31 @@ menu_wait(unsigned seconds)
 				}
 				return row + 1;
 			}
+			if (seconds != 0) {
+				print("ios-hyper: a key: no start by itself\n");
+				seconds = 0;
+				menu_screen_count(0, 1);
+			}
 			if (row != was) {
 				os = row == 0 ? 1 : row == 1 ? 0 : -1;
 				menu_screen_select(os, row >= 2 ? row - 1 : 0);
 			}
 		}
+		if (seconds != 0) {
+			uint64_t gone = (READ_SYSREG(CNTVCT_EL0) - begun) / freq;
+
+			if (gone >= seconds) {
+				print("ios-hyper: %d s without a key: HyperOS\n", (uint64_t)seconds);
+				return 1;
+			}
+			if (shown != seconds - (unsigned)gone) {
+				shown = seconds - (unsigned)gone;
+				menu_screen_count(shown, seconds);
+			}
+		}
 		wdt_pet();
 		BS->stall(20000);
 	}
-	return row + 1;
 }
 
 /*
@@ -297,24 +320,44 @@ menu_power(int off)
 	print("ios-hyper: the firmware did not %s: back to the menu\n", off ? "power off" : "restart");
 }
 
+/* a number of the entry "menu", which ends at a colon or at the text's end (number_given ends at a space: 2026-12-23) */
+static int
+menu_number(const char **text, unsigned base, uint64_t most, uint64_t *value)
+{
+	const char *c = *text;
+	uint64_t v = 0;
+
+	if (digit_of(*c) >= base) {
+		return 0;
+	}
+	for (; *c != 0 && digit_of(*c) < base; c++) {
+		v = v * base + digit_of(*c);
+		if (v > most) {
+			return 0;
+		}
+	}
+	if (*c != 0 && *c != ':') {
+		return 0;
+	}
+	*text = *c == ':' ? c + 1 : c;
+	*value = v;
+	return 1;
+}
+
 static void
 menu_parse(const char *m)
 {
-	uint64_t v;
-	const char *c = m;
+	uint64_t gpio = 0, seconds = 0;
 
-	if (!number_given(&c, 16, &menu_tlmm) || *c != ':') {
+	menu_gpio = 0;
+	menu_seconds = 0;
+	if (!menu_number(&m, 16, 0xffffffffULL, &menu_tlmm) || !menu_number(&m, 10, 255, &gpio) || gpio == 0) {
 		menu_tlmm = 0;
 		return;
 	}
-	c++;
-	menu_gpio = number_given(&c, 10, &v) && v < 256 ? (unsigned)v : 0;
-	if (*c == ':') {
-		c++;
-		menu_seconds = number_given(&c, 10, &v) && v <= 30 ? (unsigned)v : 0;
-	}
-	if (menu_gpio == 0) {
-		menu_tlmm = 0;
+	menu_gpio = (unsigned)gpio;
+	if (menu_number(&m, 10, 30, &seconds)) {
+		menu_seconds = (unsigned)seconds;
 	}
 }
 

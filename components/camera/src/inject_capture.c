@@ -306,7 +306,18 @@ vendor_factory(Class self, SEL selector, void *create)
 {
 	static bool said;
 
-	if (create == NULL && camera) {
+	/*
+	 * (2026-12-22: asked of the node again, not only at the daemon's start) the kernel takes it away when its camera's set-up
+	 * fails (camera_sm8850.c, cam_give_up()): Apple's own way then, which finds no camera, as where there never was one
+	 */
+	if (create == NULL && camera && access("/dev/hakios-camera", F_OK) != 0) {
+		static bool gone;
+
+		if (!gone) {
+			gone = true;
+			say("hakios: cameracaptured: /dev/hakios-camera is gone: no camera\n");
+		}
+	} else if (create == NULL && camera) {
 		create = (void *)hakios_camera_device_create;
 		if (!said) {
 			said = true;

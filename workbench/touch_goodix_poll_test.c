@@ -168,6 +168,7 @@ static void
 phone(void)
 {
 	board = "phone-video";
+	goodix_wired = &hakios_board()->touch;
 	spi_transfer = model_transfer;
 	touch_address = REPORT;
 	max_x = 1000;
@@ -533,6 +534,7 @@ static void
 focaltech_phone(bool running)
 {
 	board = "phone-video";
+	goodix_wired = &hakios_board()->touch;
 	fake_delay_divisor = 100;
 	spi_transfer = ft_transfer;
 	reset_io = (vm_offset_t)GPIO_IO(PIN_RESET);
@@ -760,6 +762,7 @@ focaltech_fallen_silent(void)
 	uint64_t start, took;
 
 	board = "phone-video";
+	goodix_wired = &hakios_board()->touch;
 	touch_chip = TOUCH_FOCALTECH;
 	focaltech_max_x = 10000;
 	focaltech_max_y = 20000;

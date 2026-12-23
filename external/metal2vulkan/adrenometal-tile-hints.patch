@@ -1,0 +1,16 @@
+--- a/bridge/NativeMetalObjects.rs
++++ b/bridge/NativeMetalObjects.rs
+@@ -3216,8 +3216,11 @@
+         pass.render_target_height = narrow(d.height)?;
+         pass.render_target_array_length = narrow(d.array_length)?;
+         pass.default_raster_sample_count = narrow(d.samples)?;
+-        if d.tile_width != 0 || d.tile_height != 0 || d.imageblock_sample_length != 0 || d.threadgroup_memory_length != 0 {
+-            return Err("upstream runtime does not implement tile/imageblock render-pass fields".into());
++        // (2026-12-23) tileWidth, tileHeight and imageblockSampleLength only size Apple's tile memory: a pass that sets them
++        // draws the same without (the Astronomy wallpapers: framebuffer fetch, no tile shader). What would need them is refused
++        // where it is asked for: tile pipelines and tile dispatches above. Threadgroup memory is data, and stays refused.
++        if d.threadgroup_memory_length != 0 {
++            return Err("upstream runtime does not implement threadgroup memory in a render pass".into());
+         }
+         if !d.visibility.is_null() {
+             pass.visibility_result_buffer = Some((**get(d.visibility)?.0.live()?).clone());

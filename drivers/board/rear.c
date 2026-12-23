@@ -1,5 +1,5 @@
 /*
- * (popsicle) The rear screen: "xiaomi p2 42 06 0a sec", 596 x 976, command mode with DSC, on DSI controller 1 (0x09ac3000).
+ * (popsicle, and since 2026-12-21 pandora: 572 x 904, below) The rear screen: "xiaomi p2 42 06 0a sec", 596 x 976, command mode with DSC, on DSI controller 1 (0x09ac3000).
  * Port of our iOS 16.5 kernel's bsd/dev/hakios.dsi.c (rear_off, rear_dcs, rear_long_dcs, rear_device_start, rear_thread;
  * 2026-11-16) to the iOS 27 tree's driver layout. Goes to drivers/board/rear.c (-> bsd/dev/board/rear.c, kernel/lib.sh).
  *
@@ -51,13 +51,67 @@
 #include "mmio.h"
 #include "time.h"
 
-/* ---- popsicle's rear panel (constants: one board has it; a board key rear { } can replace them later) ---- */
+/*
+ * ---- the rear panel (per board; a board key rear { } can replace this later) ----
+ * popsicle: "xiaomi p2 42 06 0a sec", 596 x 976, its picture at 0xfd3f0400 (VIG2 rec0 SRC0_ADDR as the bootloader left it).
+ * pandora (2026-12-21): "xiaomi q200 42 06 0a sec", 572 x 904 (Android DT qcom,mdss-dsi-panel-width 0x23c / height 0x388,
+ * DSC slice 572 x 8), same DSI controller 1, the same DCS off / brightness commands. Its picture's address is not known from
+ * a boot of ours: taken from the display pipe whose source is 572 x 904 (rear_find_picture()), else where the main
+ * screen's 1220 x 2656 picture ends -- the layout popsicle's bootloader uses (0xfc800000 + 1220 * 4 * 2656).
+ */
 #define REAR_DSI                0x09ac3000u     /* DSI controller 1 ("qcom,mdss_dsi_ctrl1@9ac3000"; 16.5: DSI_BASE + 0x3000) */
-#define REAR_FB_PHYS            0xfd3f0400ull   /* VIG2 rec0 SRC0_ADDR as the bootloader left it */
-#define REAR_W                  596u
-#define REAR_H                  976u
-#define REAR_STRIDE             2384u
+#define REAR_MDP                0x09801000u     /* the MDP (backlight.c dpu_probe), read only here */
+#define REAR_MDP_SIZE           0x50000u        /* (up to the 4 VIG pipes; the DMA pipes are not the rear's) */
 #define REAR_BRIGHT_DEFAULT     0x300
+
+static uint64_t REAR_FB_PHYS = 0xfd3f0400ull;
+static uint32_t REAR_W = 596u, REAR_H = 976u, REAR_STRIDE = 2384u;
+static const char *rear_picture_from = "popsicle's layout";
+
+static void
+rear_geometry_for_board(void)
+{
+	if (hakios_board_named("pandora")) {
+		REAR_W = 572u;
+		REAR_H = 904u;
+		REAR_STRIDE = 572u * 4;
+		REAR_FB_PHYS = 0xfc800000ull + 1220ull * 4 * 2656;     /* 0xfd45c600 */
+		rear_picture_from = "after the main screen's picture (pandora, not seen yet)";
+	}
+}
+
+/*
+ * The pipe the bootloader feeds the rear panel from: a VIG pipe whose image or source is REAR_W x REAR_H (rec0: 0x10 image
+ * size, 0x14 source size, 0x4c SRC0_ADDR, 0x5c YSTRIDE0 -- backlight.c's offsets). Read only; nothing found leaves the default.
+ */
+static void
+rear_find_picture(void)
+{
+	static const uint32_t pipes[] = { 0x2b000, 0x34000, 0x3d000, 0x46000 };
+	const uint32_t want = REAR_H << 16 | REAR_W;
+	vm_offset_t mdp = ml_io_map(REAR_MDP, REAR_MDP_SIZE);
+
+	if (mdp == 0) {
+		return;
+	}
+	for (unsigned p = 0; p < sizeof(pipes) / sizeof(pipes[0]); p++) {
+		vm_offset_t rec = mdp + pipes[p] + 0x1000;
+		uint32_t image = rd(rec + 0x10), source = rd(rec + 0x14), addr = rd(rec + 0x4c), stride = rd(rec + 0x5c) & 0xffff;
+
+		if ((image != want && source != want) || addr == 0 || stride < REAR_W * 4) {
+			continue;
+		}
+		if ((uint64_t)addr != REAR_FB_PHYS || stride != REAR_STRIDE) {
+			say("rear: vig%u feeds a %u x %u picture at %#x, stride %u (the default was %#llx, %u): taken\n", p, REAR_W, REAR_H,
+			    addr, stride, REAR_FB_PHYS, REAR_STRIDE);
+		}
+		REAR_FB_PHYS = addr;
+		REAR_STRIDE = stride;
+		rear_picture_from = "the display pipe";
+		return;
+	}
+	say("rear: no VIG pipe has a %u x %u picture: %s assumed (%#llx)\n", REAR_W, REAR_H, rear_picture_from, REAR_FB_PHYS);
+}
 
 #define DSI_HW_VERSION          0x000
 #define DSI_CTRL                0x004
@@ -107,6 +161,10 @@ SYSCTL_PROC(_kern_hakios, OID_AUTO, rear_power, CTLTYPE_INT | CTLFLAG_RW | CTLFL
 SYSCTL_PROC(_kern_hakios, OID_AUTO, rear_brightness, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
     &rear_brightness_wanted, 0, sysctl_rear_int, "I", "the rear screen's brightness, 0..4095");
 SYSCTL_UINT(_kern_hakios, OID_AUTO, rear_frames, CTLFLAG_RD | CTLFLAG_LOCKED, &rear_frames, 0, "pictures put on the rear screen");
+/* (2026-12-21) the panel's own size, for reard: popsicle 596 x 976, pandora 572 x 904 (set at boot, before the device exists) */
+static uint32_t rear_width_said, rear_height_said;
+SYSCTL_UINT(_kern_hakios, OID_AUTO, rear_width, CTLFLAG_RD | CTLFLAG_LOCKED, &rear_width_said, 0, "the rear picture's width");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, rear_height, CTLFLAG_RD | CTLFLAG_LOCKED, &rear_height_said, 0, "the rear picture's height");
 /*
  * (12-09) The rear mirror: the main screen's frames, scaled onto the rear screen by MiniIOMobileFramebuffer.cpp (mirrorDraw), which
  * asks hakios_rear_mirror_target() where to draw. 0 off, 1 fit, 2 fill; the turn's bit 0 reverses the long axis, bit 1 the short.
@@ -122,6 +180,22 @@ SYSCTL_PROC(_kern_hakios, OID_AUTO, rear_mirror_x, CTLTYPE_INT | CTLFLAG_RW | CT
     &rear_mirror_x, 0, sysctl_rear_int, "I", "fill: the part shown moved along the long axis, in main-screen pixels (0 = the middle)");
 SYSCTL_UINT(_kern_hakios, OID_AUTO, rear_mirror_frames, CTLFLAG_RD | CTLFLAG_LOCKED, &rear_mirror_frames, 0,
     "frames mirrored onto the rear screen");
+
+/*
+ * (2026-12-22) The rear screen dark but to be woken with a tap: reard sets this before it switches the panel off by itself (an
+ * untouched clock); switched off by hand (rear_power alone) the touch chip sleeps too (goodix.c, hakios_rear_touch_wanted()).
+ */
+static int rear_touch_awake;
+SYSCTL_INT(_kern_hakios, OID_AUTO, rear_touch_awake, CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, &rear_touch_awake, 0,
+    "1: the rear screen's touch goes on while its panel is off");
+
+bool hakios_rear_touch_wanted(void);
+bool
+hakios_rear_touch_wanted(void)
+{
+	return rear_ready && (*(volatile int *)&rear_power_wanted != 0 || *(volatile int *)&rear_mirror_wanted > 0 ||
+	       *(volatile int *)&rear_touch_awake != 0);
+}
 
 /* a write wakes the thread at once (16.5 polled every 100 ms) */
 static int
@@ -139,7 +213,7 @@ sysctl_rear_int SYSCTL_HANDLER_ARGS
 volatile uint8_t *hakios_rear_mirror_target(uint32_t *mode, uint32_t *turn, uint32_t *gen);
 void hakios_rear_mirror_drawn(void);
 
-/* where the rear mirror draws (the picture, 596 x 976, stride 2384), or NULL when it is off */
+/* where the rear mirror draws (the picture, REAR_W x REAR_H at REAR_STRIDE), or NULL when it is off */
 volatile uint8_t *
 hakios_rear_mirror_target(uint32_t *mode, uint32_t *turn, uint32_t *gen)
 {
@@ -152,6 +226,16 @@ hakios_rear_mirror_target(uint32_t *mode, uint32_t *turn, uint32_t *gen)
 	*turn = (uint32_t)*(volatile int *)&rear_mirror_turn & 3;
 	*gen = *(volatile uint32_t *)&rear_mirror_gen;
 	return rear_fb;
+}
+
+/* the rear picture's size, for the mirror (MiniIOMobileFramebuffer.cpp); 0 x 0 before the panel is ready */
+void hakios_rear_geometry(uint32_t *w, uint32_t *h, uint32_t *stride);
+void
+hakios_rear_geometry(uint32_t *w, uint32_t *h, uint32_t *stride)
+{
+	*w = rear_ready ? REAR_W : 0;
+	*h = rear_ready ? REAR_H : 0;
+	*stride = REAR_STRIDE;
 }
 
 int hakios_rear_mirror_x(void);
@@ -419,6 +503,7 @@ rear_start(void *arg, wait_result_t wr_)
 		    control);
 		goto out;
 	}
+	rear_find_picture();
 	packet_phys = low + (uint64_t)mb * 1024 * 1024 - PAGE_SIZE + PACKET_OFFSET;
 	page = (volatile uint8_t *)ml_io_map_wcomb((vm_offset_t)(packet_phys & ~(uint64_t)PAGE_MASK), PAGE_SIZE);
 	rear_fb = (volatile uint8_t *)ml_io_map_wcomb((vm_offset_t)(REAR_FB_PHYS & ~0xfffull),
@@ -470,6 +555,8 @@ rear_start(void *arg, wait_result_t wr_)
 		    rear_mirror_x);
 		thread_wakeup(&rear_event);
 	}
+	rear_width_said = REAR_W;
+	rear_height_said = REAR_H;
 	rear_ready = true;
 	say("rear: /dev/hakios-rear ready (%u x %u); kern.hakios.rear_power / rear_brightness\n", REAR_W, REAR_H);
 out:
@@ -486,6 +573,7 @@ hakios_rear_init(void)
 	if (!hakios_board_has(HAKIOS_HAS_REAR_DISPLAY)) {
 		return;
 	}
+	rear_geometry_for_board();
 	(void)PE_parse_boot_argn("rear", &on, sizeof(on));
 	if (on == 0) {
 		say("rear: rear=0: the rear panel left as the bootloader left it\n");

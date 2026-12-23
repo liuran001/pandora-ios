@@ -38,6 +38,7 @@
 #include <kern/kalloc.h>
 #include <kern/locks.h>
 #include <libkern/libkern.h>
+#include <mach/mach_time.h>
 #include <mach/mach_types.h>
 #include <mach/vm_param.h>
 #include <pexpert/pexpert.h>
@@ -45,6 +46,9 @@
 #include <vm/vm_kern.h>
 #include <vm/vm_kern_xnu.h>  /* xnu-12377: the KMA flags and kmem_alloc moved to the internal header */
 #include <sys/board/ipa.h>
+#include "cache.h"
+#define HAKIOS_MMIO_SYNC                        /* (every register written is followed by a barrier: a ring's elements are out before its doorbell) */
+#include "mmio.h"
 
 /*
  * (11-14) Our lines also go to the loader's log, which is what the USB link fetches (linkhost "log NAME"); plain printf
@@ -126,27 +130,25 @@ static const struct layout *L = &v411;
 static inline uint32_t
 ipa_rd(uint32_t offset)
 {
-	return *(volatile uint32_t *)(ipa_regs + offset);
+	return rd(ipa_regs + offset);
 }
 
 static inline void
 ipa_wr(uint32_t offset, uint32_t value)
 {
-	*(volatile uint32_t *)(ipa_regs + offset) = value;
-	__asm__ volatile ("dsb sy" ::: "memory");
+	wr(ipa_regs + offset, value);
 }
 
 static inline uint32_t
 gsi_rd(uint32_t offset)
 {
-	return *(volatile uint32_t *)(gsi_regs + (offset - GSI_FROM));
+	return rd(gsi_regs + (offset - GSI_FROM));
 }
 
 static inline void
 gsi_wr(uint32_t offset, uint32_t value)
 {
-	*(volatile uint32_t *)(gsi_regs + (offset - GSI_FROM)) = value;
-	__asm__ volatile ("dsb sy" ::: "memory");
+	wr(gsi_regs + (offset - GSI_FROM), value);
 }
 
 /* The GSI's registers for our execution environment (EE 0; another EE's are 0x4000 further) */
@@ -206,6 +208,7 @@ gsi_wr(uint32_t offset, uint32_t value)
 #define ENDP_INIT_RSRC_GRP(ep)  ENDP(ep, 0x38)
 #define ENDP_INIT_SEQ(ep)       ENDP(ep, 0x3c)
 #define ENDP_STATUS(ep)         ENDP(ep, 0x40)
+#define ENDP_INIT_PROD_CFG(ep)  ENDP(ep, 0x6c)          /* 5.x, receiving endpoints: which of the two TX instances (bit 0) feeds it */
 #define IPA_SHARED_MEM_SIZE     (L->shared_mem_size)    /* bits 31:16: the local memory's offset in 8-byte units */
 #define IPA_FILT_ROUT_HASH_FLUSH (L->flush)             /* 5.5: FILT_ROUT_CACHE_FLUSH, router bit 0 + filter bit 4 */
 
@@ -238,7 +241,7 @@ dma_sync(vm_offset_t virt, size_t size)
 	vm_offset_t from = virt & ~63ul;
 
 	FlushPoC_DcacheRegion(from, ((virt + size + 63) & ~63ul) - from);
-	__asm__ volatile ("dsb sy" ::: "memory");
+	hakios_barrier();
 }
 
 /* ---- the channels ------------------------------------------------------------------------------ */
@@ -278,6 +281,7 @@ struct channel {
 	uint32_t        next;           /* the next TRE to fill (counts up; the slot is next % slots) */
 	uint32_t        done;           /* the next TRE whose completion is awaited (transmit) */
 	uint32_t        events;         /* the next event to read (counts up) */
+	uint32_t        rx_reposted;    /* ipa_v55_fix: receive slots posted since last EV_DOORBELL+CH_DOORBELL flush */
 	bool            started;
 	uint64_t        packets, bytes, dropped, errors;
 };
@@ -297,6 +301,24 @@ static struct channel *channels[] = { &command, &lan_rx, &modem_tx, &modem_rx };
 #define AGGR_TIME_TICKS         5               /* ... or after 5 ticks of the first pulse generator: 500 us (TIMERS_PULSE_GRAN_CFG gran 0 = 100 us) */
 
 static bool ready, trace;
+/*
+ * Boot-arg ipa_v55_fix=1 (default 0): enables three IPA 5.5 / GSI 5.0 fixes ported from
+ * GIT-LINCC/nx789j-hakios-ios26 (2399474, patches/xnu-12377/added/bsd/dev/hakios_ipa_v55.c:738-763,5152-5181)
+ * and fangliyan473-svg/hackios-redmi-k80Pro-miro (7c434e2, annibale_ipa_gsi.inc:187-199, annibale_ipa_rx_poll.inc:170-235):
+ *   1) 64-bit GSI 5.0 doorbells (MSB at +4 before LSB at +0);
+ *   2) batched RX replenishment that rings EV_DOORBELL strictly before CH_DOORBELL (every 16 events and at loop end);
+ *   3) per-mux QMAP FLOW_DISABLE/FLOW_ENABLE backpressure in hakios_ipa_transmit() with a 15 s auto-unwedge watchdog.
+ */
+static bool v55_fix;
+#define QMAP_FLOW_MUXES         16u
+#define QMAP_FLOW_UNWEDGE_NS    (15ull * NSEC_PER_SEC)
+#define IPA_EV_DB_BATCH         16u
+static struct {
+	uint32_t        paused_mask;
+	uint64_t        paused_since[QMAP_FLOW_MUXES];
+	uint64_t        disables, enables, paused_drops, unwedges;
+} qmap_flow;
+static bool built;                              /* the channels and the tables were set up once (hakios_ipa_modem_crashed()) */
 static uint32_t mem_offset;                     /* the local memory's offset within the IPA's shared memory */
 static struct dma table, zero;                  /* the tables' page (below) and a page of zeros */
 
@@ -406,11 +428,37 @@ gsi_interrupts_off(void)
 	gsi_wr(CNTXT_GSI_IRQ_EN, 0);
 }
 
-/* As Linux's gsi_evt_ring_program() and gsi_channel_program(), for the GPI protocol. */
+/* As Linux's gsi_channel_program(), for the GPI protocol: an allocated channel's ring and scratch. */
+static void
+channel_program(struct channel *ch)
+{
+	uint32_t e = ch->ring_id, c = ch->id, value;
+
+	if (IS_V55) {
+		/* GSI 5.0: the direction at bit 7, the event ring in context 1 (bits 31:24) */
+		gsi_wr(CH_CNTXT(c, 0), GSI_CHANNEL_TYPE_GPI | (ch->to_ipa ? 1u << 7 : 0) | ELEMENT_SIZE << 24);
+		gsi_wr(CH_CNTXT(c, 1), ch->slots * ELEMENT_SIZE | e << 24);
+	} else {
+		gsi_wr(CH_CNTXT(c, 0), GSI_CHANNEL_TYPE_GPI | (ch->to_ipa ? 1u << 3 : 0) | e << 14 | ELEMENT_SIZE << 24);
+		gsi_wr(CH_CNTXT(c, 1), ch->slots * ELEMENT_SIZE);
+	}
+	gsi_wr(CH_CNTXT(c, 2), (uint32_t)ch->tre_ring.phys);
+	gsi_wr(CH_CNTXT(c, 3), (uint32_t)(ch->tre_ring.phys >> 32));
+	/* QOS: the command channel gets the lowest round-robin weight and no escape buffer; the doorbell counts bytes */
+	value = (ch->command ? 0xf : 0) | (ch->command ? 0 : 1u << 10 /* PREFETCH_MODE: escape buffer only */) | 1u << 24;
+	gsi_wr(CH_QOS(c), value);
+	/* the GPI scratch: the most outstanding TREs (in bytes), the threshold 2 TREs */
+	gsi_wr(CH_SCRATCH(c, 0), (ch->tlv * ELEMENT_SIZE) << 16);
+	gsi_wr(CH_SCRATCH(c, 1), (2 * ELEMENT_SIZE) << 16);
+	gsi_wr(CH_SCRATCH(c, 2), 0);
+	gsi_wr(CH_SCRATCH(c, 3), gsi_rd(CH_SCRATCH(c, 3)) & 0xffff);
+}
+
+/* As Linux's gsi_evt_ring_program(), and the channel after it. */
 static bool
 channel_setup(struct channel *ch)
 {
-	uint32_t e = ch->ring_id, c = ch->id, value;
+	uint32_t e = ch->ring_id;
 
 	if (!gsi_command(ch, true, GSI_EVT_ALLOCATE, EV_STATE_ALLOCATED)) {
 		return false;
@@ -430,24 +478,7 @@ channel_setup(struct channel *ch)
 	if (!gsi_command(ch, false, GSI_CH_ALLOCATE, CH_STATE_ALLOCATED)) {
 		return false;
 	}
-	if (IS_V55) {
-		/* GSI 5.0: the direction at bit 7, the event ring in context 1 (bits 31:24) */
-		gsi_wr(CH_CNTXT(c, 0), GSI_CHANNEL_TYPE_GPI | (ch->to_ipa ? 1u << 7 : 0) | ELEMENT_SIZE << 24);
-		gsi_wr(CH_CNTXT(c, 1), ch->slots * ELEMENT_SIZE | e << 24);
-	} else {
-		gsi_wr(CH_CNTXT(c, 0), GSI_CHANNEL_TYPE_GPI | (ch->to_ipa ? 1u << 3 : 0) | e << 14 | ELEMENT_SIZE << 24);
-		gsi_wr(CH_CNTXT(c, 1), ch->slots * ELEMENT_SIZE);
-	}
-	gsi_wr(CH_CNTXT(c, 2), (uint32_t)ch->tre_ring.phys);
-	gsi_wr(CH_CNTXT(c, 3), (uint32_t)(ch->tre_ring.phys >> 32));
-	/* QOS: the command channel gets the lowest round-robin weight and no escape buffer; the doorbell counts bytes */
-	value = (ch->command ? 0xf : 0) | (ch->command ? 0 : 1u << 10 /* PREFETCH_MODE: escape buffer only */) | 1u << 24;
-	gsi_wr(CH_QOS(c), value);
-	/* the GPI scratch: the most outstanding TREs (in bytes), the threshold 2 TREs */
-	gsi_wr(CH_SCRATCH(c, 0), (ch->tlv * ELEMENT_SIZE) << 16);
-	gsi_wr(CH_SCRATCH(c, 1), (2 * ELEMENT_SIZE) << 16);
-	gsi_wr(CH_SCRATCH(c, 2), 0);
-	gsi_wr(CH_SCRATCH(c, 3), gsi_rd(CH_SCRATCH(c, 3)) & 0xffff);
+	channel_program(ch);
 	return true;
 }
 
@@ -502,6 +533,25 @@ endpoint_program(const struct channel *ch)
 		ipa_wr(ENDP_INIT_SEQ(ep), ch->command ? 0 /* DMA */ : 4 /* 2_PASS_SKIP_LAST_UC */);
 	}
 	ipa_wr(ENDP_STATUS(ep), 0);                     /* no status packets */
+	if (IS_V55 && !ch->to_ipa) {
+		/*
+		 * (2026-12-22, the modem's "IPA Assert" after 970 MB) IPA 5.x has two TX instances, 0 "UL" and 1 "DL", and each
+		 * endpoint that packets leave by names the one it is fed from (PROD_CFG bit 0, TX_SEL; bit 1 TSP_ENABLE and the
+		 * rest 0). Android writes it at every connect (dataipa ipa_utils.c, ipa3_cfg_ep_prod_cfg and the tx_instance
+		 * of [IPA_5_5]): APPS_WAN_CONS, our modem-rx, is DL, APPS_LAN_CONS is UL, as the modem's own three WAN ones
+		 * are. Mainline Linux does not, and neither did we: with the reset value the downlink shares the uplink's instance.
+		 * mpss_ipa_txsel=1: written as Android does. Without it only read and said.
+		 */
+		uint32_t select = 0, before = ipa_rd(ENDP_INIT_PROD_CFG(ep));
+
+		PE_parse_boot_argn("mpss_ipa_txsel", &select, sizeof(select));
+		if (select != 0) {
+			ipa_wr(ENDP_INIT_PROD_CFG(ep), ch->qmap ? 1 : 0);
+		}
+		printf("ipa: %s: endpoint %u: PROD_CFG %#x, now %#x (TX instance %s; Android: %s)%s\n", ch->name, ep, before,
+		    ipa_rd(ENDP_INIT_PROD_CFG(ep)), (ipa_rd(ENDP_INIT_PROD_CFG(ep)) & 1) ? "DL" : "UL", ch->qmap ? "DL" : "UL",
+		    select ? "" : " (mpss_ipa_txsel=1 not given: left as found)");
+	}
 }
 
 /* The TRE at `index` of the channel's ring, filled and written out; the doorbell is rung separately. */
@@ -520,19 +570,37 @@ tre_fill(struct channel *ch, uint32_t index, uint64_t addr, uint16_t len_opcode,
 static inline void
 channel_doorbell(struct channel *ch)
 {
-	gsi_wr(CH_DOORBELL(ch->id), (uint32_t)(ch->tre_ring.phys + (ch->next % ch->slots) * ELEMENT_SIZE));
+	uint64_t db = ch->tre_ring.phys + (uint64_t)(ch->next % ch->slots) * ELEMENT_SIZE;
+
+	if (v55_fix && IS_V55) {
+		gsi_wr(CH_DOORBELL(ch->id) + 4, (uint32_t)(db >> 32));
+	}
+	gsi_wr(CH_DOORBELL(ch->id), (uint32_t)db);
+}
+
+static inline void
+event_doorbell(struct channel *ch)
+{
+	uint64_t db = ch->event_ring.phys + (uint64_t)((ch->events - 1) % ch->slots) * ELEMENT_SIZE;
+
+	if (v55_fix && IS_V55) {
+		gsi_wr(EV_DOORBELL(ch->ring_id) + 4, (uint32_t)(db >> 32));
+	}
+	gsi_wr(EV_DOORBELL(ch->ring_id), (uint32_t)db);
 }
 
 /*
  * The events the hardware has written since last time, each to `each`. The event ring's write
  * pointer is in its context register 4; the doorbell afterwards tells the hardware the last event
- * read, which makes room.
+ * read, which makes room. With ipa_v55_fix=1, EV_DOORBELL is flushed every 16 events and at loop
+ * end strictly BEFORE any deferred RX CH_DOORBELL so GSI cannot refill the event ring before the
+ * driver advances its read pointer.
  */
 static unsigned
 channel_events(struct channel *ch, void (*each)(struct channel *, const struct event *, void *), void *context)
 {
 	uint32_t wp = gsi_rd(EV_CNTXT(ch->ring_id, 4)), base = (uint32_t)ch->event_ring.phys, index;
-	unsigned n = 0;
+	unsigned n = 0, unflushed = 0;
 
 	if (wp < base || wp >= base + ch->slots * ELEMENT_SIZE) {
 		if (ch->errors++ == 0) {
@@ -548,9 +616,22 @@ channel_events(struct channel *ch, void (*each)(struct channel *, const struct e
 		each(ch, e, context);
 		ch->events++;
 		n++;
+		unflushed++;
+		if (v55_fix && unflushed >= IPA_EV_DB_BATCH) {
+			event_doorbell(ch);
+			unflushed = 0;
+			if (ch->rx_reposted != 0) {
+				channel_doorbell(ch);
+				ch->rx_reposted = 0;
+			}
+		}
 	}
-	if (n != 0) {
-		gsi_wr(EV_DOORBELL(ch->ring_id), (uint32_t)(ch->event_ring.phys + ((ch->events - 1) % ch->slots) * ELEMENT_SIZE));
+	if (unflushed != 0) {
+		event_doorbell(ch);
+	}
+	if (v55_fix && ch->rx_reposted != 0) {
+		channel_doorbell(ch);
+		ch->rx_reposted = 0;
 	}
 	return n;
 }
@@ -715,6 +796,7 @@ receive_post(struct channel *ch, uint32_t slot)
 }
 
 static void transmit_event(struct channel *ch, const struct event *e, __unused void *context);
+void hakios_ipa55_watch(const char *when);
 
 /* A frame already in QMAP (its header included) to the modem; with ipa_lock held (the poll's). */
 static bool
@@ -744,6 +826,36 @@ struct receive_context {
 	void            (*receive)(uint8_t mux, const uint8_t *packet, size_t length);
 	unsigned        packets;
 };
+
+static bool
+qmap_flow_paused(uint8_t mux)
+{
+	uint64_t now, ns = 0;
+
+	if (!v55_fix || mux >= QMAP_FLOW_MUXES || (qmap_flow.paused_mask & (1u << mux)) == 0) {
+		return false;
+	}
+	now = mach_absolute_time();
+	if (qmap_flow.paused_since[mux] != 0) {
+		absolutetime_to_nanoseconds(now - qmap_flow.paused_since[mux], &ns);
+		if (ns >= QMAP_FLOW_UNWEDGE_NS) {
+			qmap_flow.paused_mask &= ~(1u << mux);
+			qmap_flow.paused_since[mux] = 0;
+			qmap_flow.unwedges++;
+			printf("ipa: qmap: mux %u flow-control auto-unwedged after %llu ms (unwedges %llu)\n", mux,
+			    ns / NSEC_PER_MSEC, qmap_flow.unwedges);
+			return false;
+		}
+	}
+	return true;
+}
+
+static void
+qmap_flow_reset(void)
+{
+	qmap_flow.paused_mask = 0;
+	bzero(qmap_flow.paused_since, sizeof(qmap_flow.paused_since));
+}
 
 /* A receive buffer is full (or closed): the QMAP packets in it, one by one; then the slot is posted again. */
 static void
@@ -807,6 +919,19 @@ receive_event(struct channel *ch, const struct event *e, void *context)
 				if (packet >= 2 && (c[1] & 3) == 0 && packet + 4 <= 256) {
 					uint8_t ack[256];
 
+					if (v55_fix && mux < QMAP_FLOW_MUXES) {
+						if (c[0] == 1) {
+							qmap_flow.paused_mask |= (1u << mux);
+							qmap_flow.paused_since[mux] = mach_absolute_time();
+							qmap_flow.disables++;
+							printf("ipa: qmap: mux %u TX paused (FLOW_DISABLE, count %llu)\n", mux, qmap_flow.disables);
+						} else if (c[0] == 2) {
+							qmap_flow.paused_mask &= ~(1u << mux);
+							qmap_flow.paused_since[mux] = 0;
+							qmap_flow.enables++;
+							printf("ipa: qmap: mux %u TX resumed (FLOW_ENABLE, count %llu)\n", mux, qmap_flow.enables);
+						}
+					}
 					memcpy(ack, buffer + at, 4 + packet);
 					ack[4 + 1] = (uint8_t)((ack[4 + 1] & ~3u) | 1u);
 					printf("ipa: %s: QMAP command %u acknowledged: %s\n", ch->name, c[0], transmit_raw(ack, 4 + packet) ? "sent" : "NOT SENT");
@@ -819,7 +944,11 @@ receive_event(struct channel *ch, const struct event *e, void *context)
 	}
 	/* the slot posted again -- the one at the ring's next TRE, which is this one while the hardware finishes in order */
 	receive_post(ch, ch->next % ch->slots);
-	channel_doorbell(ch);
+	if (v55_fix) {
+		ch->rx_reposted++;
+	} else {
+		channel_doorbell(ch);
+	}
 }
 
 static void
@@ -849,6 +978,11 @@ hakios_ipa_transmit(uint8_t mux, const void *packet, size_t length)
 		lck_mtx_unlock(&ipa_lock);      /* (stopped while this waited for the lock) */
 		return false;
 	}
+	if (qmap_flow_paused(mux)) {
+		qmap_flow.paused_drops++;
+		lck_mtx_unlock(&ipa_lock);
+		return false;
+	}
 	channel_events(ch, transmit_event, NULL);
 	if (ch->next - ch->done >= ch->slots - 1) {     /* one slot always left free: write==read means empty */
 		ch->dropped++;
@@ -875,6 +1009,62 @@ hakios_ipa_transmit(uint8_t mux, const void *packet, size_t length)
 	return true;
 }
 
+static void ring_lines(char *to, size_t size);
+
+/*
+ * (2026-12-22) Uplink packets the IPA has had for a second without finishing one: said once per stall, with the rings and
+ * the IPA's state, and again when it moves. At the 970 MB crash 53 were stuck, and nothing in the log told whether that came
+ * before the modem's assert or from it. With ipa_lock held; said at most 16 times a run.
+ */
+#define STALL_NS                (1ull * NSEC_PER_SEC)
+static struct {
+	uint32_t        done;
+	uint64_t        since;                  /* 0: nothing outstanding */
+	bool            said;
+	unsigned        count;
+} stall;
+
+static void
+stall_watch(const struct channel *ch)
+{
+	uint64_t now, ns = 0;
+	char line[360];
+
+	if (ch->next == ch->done) {
+		if (!stall.said) {
+			stall.since = 0;
+			return;
+		}
+	} else if (stall.since == 0) {
+		stall.since = mach_absolute_time();
+		stall.done = ch->done;
+		return;
+	}
+	now = mach_absolute_time();
+	absolutetime_to_nanoseconds(now - stall.since, &ns);
+	if (ch->done != stall.done) {
+		if (stall.said) {
+			printf("ipa: %s: MOVES AGAIN after %llu ms (%u outstanding)\n", ch->name, ns / NSEC_PER_MSEC, ch->next - ch->done);
+		}
+		stall.said = false;
+		stall.since = ch->next == ch->done ? 0 : now;
+		stall.done = ch->done;
+		return;
+	}
+	if (stall.said || ns < STALL_NS || stall.count >= 16) {
+		return;
+	}
+	stall.said = true;
+	stall.count++;
+	ring_lines(line, sizeof(line));
+	printf("ipa: %s: STALLED: %u packets outstanding, none finished for %llu ms, after %llu bytes to the modem and %llu from it\n",
+	    ch->name, ch->next - ch->done, ns / NSEC_PER_MSEC, modem_tx.bytes, modem_rx.bytes);
+	printf("ipa: stalled: %s\n", line);
+	if (IS_V55) {
+		hakios_ipa55_watch("stalled");
+	}
+}
+
 unsigned
 hakios_ipa_poll(void (*receive)(uint8_t mux, const uint8_t *packet, size_t length))
 {
@@ -891,6 +1081,7 @@ hakios_ipa_poll(void (*receive)(uint8_t mux, const uint8_t *packet, size_t lengt
 	channel_events(&modem_rx, receive_event, &rc);
 	channel_events(&lan_rx, receive_event, &rc);
 	channel_events(&modem_tx, transmit_event, NULL);
+	stall_watch(&modem_tx);
 	lck_mtx_unlock(&ipa_lock);
 	return rc.packets;
 }
@@ -920,6 +1111,7 @@ hakios_ipa_data_stop(bool leaving)
 	}
 	lck_mtx_lock(&ipa_lock);        /* (a poll or a send under way finishes first) */
 	ready = false;
+	qmap_flow_reset();
 	lck_mtx_unlock(&ipa_lock);
 	printf("ipa: the data path is stopped: nothing more is sent or looked for\n");
 }
@@ -990,18 +1182,12 @@ ring_line(char *to, size_t size, struct channel *ch)
 	return at < size ? at : size;
 }
 
-void
-hakios_ipa_rings(char *to, size_t size)
+/* (with ipa_lock held) */
+static void
+ring_lines(char *to, size_t size)
 {
-	size_t at;
+	size_t at = ring_line(to, size, &modem_rx);
 
-	lck_mtx_lock(&ipa_lock);
-	if (!ready) {
-		lck_mtx_unlock(&ipa_lock);
-		snprintf(to, size, "the data path is stopped");
-		return;
-	}
-	at = ring_line(to, size, &modem_rx);
 	if (at + 4 < size) {
 		snprintf(to + at, size - at, " | ");
 		at += 3;
@@ -1010,7 +1196,35 @@ hakios_ipa_rings(char *to, size_t size)
 	if (at < size) {
 		snprintf(to + at, size - at, " | GSI status %#x", gsi_rd(GSI_STATUS));
 	}
+}
+
+void
+hakios_ipa_rings(char *to, size_t size)
+{
+	lck_mtx_lock(&ipa_lock);
+	if (ready) {
+		ring_lines(to, size);
+	} else {
+		snprintf(to, size, "the data path is stopped");
+	}
 	lck_mtx_unlock(&ipa_lock);
+}
+
+/* (2026-12-22) From the link's thread when the modem says FATAL: where both rings stood, and the IPA's state, in the log. */
+void hakios_ipa55_crash_rings(void);
+
+void
+hakios_ipa55_crash_rings(void)
+{
+	char line[360];
+
+	if (!ready || !IS_V55) {
+		return;
+	}
+	hakios_ipa_rings(line, sizeof(line));
+	printf("ipa: when the modem gave up: %llu bytes to it, %llu from it, uplink %s; %s\n", modem_tx.bytes, modem_rx.bytes,
+	    stall.said ? "STALLED BEFORE" : "not stalled before", line);
+	hakios_ipa55_watch("when the modem gave up");
 }
 
 /* ---- setting up ---------------------------------------------------------------------------------- */
@@ -1055,7 +1269,7 @@ hakios_ipa55_fix_bitmap(void)
 		sram[tables[i] / 4] = (uint32_t)FILTERED_ENDPOINTS_V55;
 		sram[tables[i] / 4 + 1] = (uint32_t)(FILTERED_ENDPOINTS_V55 >> 32);
 	}
-	__asm__ volatile ("dsb sy" ::: "memory");
+	hakios_barrier();
 	ipa_wr(IPA_FILT_ROUT_HASH_FLUSH, L->flush_all);
 	printf("ipa55: the filter tables' bitmap written again (%#llx) and the caches flushed\n", (unsigned long long)FILTERED_ENDPOINTS_V55);
 }
@@ -1176,7 +1390,7 @@ hakios_ipa_data_setup(void)
 		return true;
 	}
 	{
-		uint32_t off = 0;
+		uint32_t off = 0, fix = 0;
 
 		if (PE_parse_boot_argn("modem_ipa_data_off", &off, sizeof(off)) && off != 0) {
 			printf("ipa: no data path (modem_ipa_data_off)\n");
@@ -1184,6 +1398,13 @@ hakios_ipa_data_setup(void)
 		}
 		PE_parse_boot_argn("modem_ipa_data_trace", &off, sizeof(off));
 		trace = off != 0;
+		PE_parse_boot_argn("ipa_v55_fix", &fix, sizeof(fix));
+		v55_fix = fix != 0;
+		qmap_flow_reset();
+		if (v55_fix) {
+			printf("ipa: ipa_v55_fix=1: 64-bit doorbells, EV_DOORBELL-before-CH_DOORBELL batching (%u), QMAP flow control (15 s unwedge)\n",
+			    IPA_EV_DB_BATCH);
+		}
 	}
 	if (PAGE_SIZE != RECEIVE_BUFFER) {
 		printf("ipa: pages of %lu bytes, not %u: no data path\n", (unsigned long)PAGE_SIZE, RECEIVE_BUFFER);
@@ -1249,6 +1470,7 @@ hakios_ipa_data_setup(void)
 		printf("ipa: the IPA does not take its tables: no data path (the channels stay)\n");
 		return false;
 	}
+	built = true;
 	ready = true;
 	if (IS_V55) {
 		hakios_ipa55_dump_tables("right after our table setup");
@@ -1257,4 +1479,213 @@ hakios_ipa_data_setup(void)
 	printf("ipa: THE DATA PATH IS UP: endpoints %u (commands), %u (LAN in), %u (to the modem), %u (from the modem); the tables set; %s\n",
 	    command.endpoint, lan_rx.endpoint, modem_tx.endpoint, modem_rx.endpoint, line);
 	return true;
+}
+
+/* ---- a modem that crashed ------------------------------------------------------------------------- */
+
+/*
+ * (2026-12-22) What the IPA is owed when the modem has crashed, before TrustZone shuts the modem down: Linux's
+ * ipa_modem_crashed() (drivers/net/ipa/ipa_modem.c) and Android's ipa3_q6_pre_shutdown_cleanup() with, from IPA 4.0 on,
+ * ipa3_q6_post_shutdown_cleanup() still before the shutdown (dataipa ipa.c, rmnet_ipa.c):
+ *   - flow control on the channels the modem sends into, so that nothing more of it enters the IPA;
+ *   - head-of-line drops on the endpoints it receives from, so that what waits for a modem that takes nothing goes away
+ *     (written twice, as from 4.0 on), and with it the uplink packets of ours that are stuck behind;
+ *   - the filter, route and header tables back to the zero rule (the modem's pointed into its own memory), the caches
+ *     flushed, its regions of the local memory zeroed, no status on its endpoints;
+ *   - flow control off, and its channels halted: the next modem's IPA driver resets and allocates them anew.
+ * A modem's channel belongs to another execution environment (EE 1): the GSI is asked through its generic command,
+ * whose result comes back in scratch 0. Anything that gets no answer means the IPA itself is stuck: false, the data path
+ * stays stopped, and the modem is not to be started on it. (There is no lock over it: `ready` is false meanwhile, under the
+ * lock, and nobody else touches the IPA then.)
+ */
+#define GSI_GENERIC_CMD         0x25018         /* GSI 5.0, EE 0: opcode 4:0, channel 9:5, EE 13:10 */
+#define GSI_SCRATCH_0           0x25400         /* the result in bits 7:5 */
+#define GSI_CNTXT_GLOB_IRQ_CLR  0x25208
+#define GSI_GP_INT1             (1u << 1)
+#define GSI_GENERIC_HALT        1
+#define GSI_GENERIC_FLOW_ON     3
+#define GSI_GENERIC_FLOW_OFF    4
+#define GENERIC_SUCCESS         1
+#define GENERIC_WRONG_STATE     2               /* (the channel does not run: as good, says Linux) */
+#define GENERIC_RETRY           6
+#define EE_MODEM                1
+
+/* The modem's endpoints and channels of 5.5 (dataipa ipa_utils.c, [IPA_5_5], the Q6 clients of EE 1). */
+static const struct { uint8_t endpoint, channel; bool to_ipa; } modem_ends[] = {
+	{ 12, 0, true }, { 13, 1, true }, { 15, 2, true }, { 5, 8, true },
+	{ 18, 3, false }, { 19, 4, false }, { 20, 5, false }, { 21, 6, false }, { 22, 7, false },
+};
+#define MODEM_ENDS              (sizeof(modem_ends) / sizeof(modem_ends[0]))
+
+/* Its regions of the local memory (Android's ipa_5_5_mem_part: modem_proc_ctx and modem; its headers are the tables' doing) */
+static const struct { uint16_t offset, size; const char *name; } modem_regions[] = {
+	{ 0x0cc0, 0x0b20, "the modem's processing contexts" }, { 0x2e78, 0x0d48, "the modem's local memory" },
+};
+
+/* The generic command's result; 0: no answer in half a second. */
+static uint32_t
+generic_command(uint32_t opcode, uint32_t channel)
+{
+	uint32_t result = 0;
+
+	gsi_wr(GSI_SCRATCH_0, gsi_rd(GSI_SCRATCH_0) & ~(7u << 5));
+	gsi_wr(GSI_GENERIC_CMD, opcode | channel << 5 | EE_MODEM << 10);
+	for (unsigned us = 0; us < 500000 && result == 0; us += 100) {
+		delay_for_interval(100, NSEC_PER_USEC);
+		result = (gsi_rd(GSI_SCRATCH_0) >> 5) & 7;
+	}
+	gsi_wr(GSI_CNTXT_GLOB_IRQ_CLR, GSI_GP_INT1);
+	return result;
+}
+
+/* The same, for all the modem's channels (or those it sends into); false once one gets no answer. */
+static bool
+modem_channels(const char *what, uint32_t opcode, bool all)
+{
+	char line[160];
+	int at = 0;
+
+	line[0] = 0;
+	for (unsigned i = 0; i < MODEM_ENDS; i++) {
+		uint32_t result = GENERIC_RETRY;
+
+		if (!all && !modem_ends[i].to_ipa) {
+			continue;
+		}
+		for (unsigned tries = 0; tries < 11 && result == GENERIC_RETRY; tries++) {
+			if (tries != 0) {
+				delay_for_interval(5, NSEC_PER_MSEC);
+			}
+			result = generic_command(opcode, modem_ends[i].channel);
+		}
+		if (at >= 0 && at < (int)sizeof(line)) {
+			at += snprintf(line + at, sizeof(line) - (size_t)at, " %u:%u", modem_ends[i].channel, result);
+		}
+		if (result == 0) {
+			printf("ipa: %s: NO ANSWER for the modem's channel %u (channel:result%s)\n", what, modem_ends[i].channel, line);
+			gsi_error(what);
+			return false;
+		}
+	}
+	printf("ipa: %s: the modem's channels (channel:result, 1 done, 2 it did not run)%s\n", what, line);
+	return true;
+}
+
+static bool
+region_zero(const char *name, uint32_t offset, uint32_t size)
+{
+	struct {
+		uint16_t clear_after_read, size, local_addr, flags;
+		uint64_t system_addr;
+	} payload = { 0, (uint16_t)size, (uint16_t)(mem_offset + offset), 0 /* to the IPA */, zero.phys };
+
+	if (size > PAGE_SIZE || mem_offset + offset + size > 0x10000) {
+		printf("ipa: %s: %#x bytes at %#x cannot be named to the IPA\n", name, size, mem_offset + offset);
+		return false;
+	}
+	return ipa_command(name, IPA_CMD_DMA_SHARED_MEM, &payload, sizeof(payload));
+}
+
+/*
+ * A transmit channel whose packets do not come back even so: stopped, reset, programmed and started again, its ring from
+ * the beginning (Linux's gsi_channel_reset()); the packets in it are lost. Its event ring goes on where it is.
+ */
+static bool
+channel_again(struct channel *ch)
+{
+	uint32_t lost = ch->next - ch->done;
+
+	if (!gsi_command(ch, false, GSI_CH_STOP, CH_STATE_STOPPED) || !gsi_command(ch, false, GSI_CH_RESET, CH_STATE_ALLOCATED)) {
+		return false;
+	}
+	channel_program(ch);
+	ch->next = ch->done = 0;
+	if (!gsi_command(ch, false, GSI_CH_START, CH_STATE_STARTED)) {
+		return false;
+	}
+	printf("ipa: %s: the channel reset and started again; %u packets in it lost\n", ch->name, lost);
+	return true;
+}
+
+/* The packets that stand in the way of a restart, finished or dropped: a second at most, then the channel anew. */
+static bool
+transmit_drained(void)
+{
+	struct receive_context nobody = { NULL, 0 };
+
+	for (unsigned ms = 0; ms < 1000 && modem_tx.next != modem_tx.done; ms++) {
+		channel_events(&modem_tx, transmit_event, NULL);
+		channel_events(&modem_rx, receive_event, &nobody);
+		channel_events(&lan_rx, receive_event, &nobody);
+		delay_for_interval(1, NSEC_PER_MSEC);
+	}
+	return modem_tx.next == modem_tx.done || channel_again(&modem_tx);
+}
+
+bool
+hakios_ipa_modem_crashed(void)
+{
+	uint32_t stuck;
+
+	if (!IS_V55 || !built) {
+		printf("ipa: the modem crashed, and there is no data path of ours on an IPA 5.5 to clean up with\n");
+		return false;
+	}
+	lck_mtx_lock(&ipa_lock);        /* (a poll or a send under way finishes first) */
+	ready = false;
+	qmap_flow_reset();
+	lck_mtx_unlock(&ipa_lock);
+	stuck = modem_tx.next - modem_tx.done;
+	if ((gsi_rd(GSI_STATUS) & 1) == 0) {
+		printf("ipa: the modem crashed, and the GSI is not enabled any more (status %#x)\n", gsi_rd(GSI_STATUS));
+		return false;
+	}
+	if (!modem_channels("flow control on", GSI_GENERIC_FLOW_ON, false)) {
+		return false;
+	}
+	for (unsigned i = 0; i < MODEM_ENDS; i++) {
+		if (!modem_ends[i].to_ipa) {
+			ipa_wr(ENDP_INIT_HOL_BLOCK_EN(modem_ends[i].endpoint), 1);
+			ipa_wr(ENDP_INIT_HOL_BLOCK_EN(modem_ends[i].endpoint), 1);
+		}
+	}
+	if (!tables_setup()) {
+		printf("ipa: the IPA does not take its tables after the modem's crash: IT IS STUCK ITSELF\n");
+		return false;
+	}
+	for (unsigned i = 0; i < sizeof(modem_regions) / sizeof(modem_regions[0]); i++) {
+		if (!region_zero(modem_regions[i].name, modem_regions[i].offset, modem_regions[i].size)) {
+			return false;
+		}
+	}
+	for (unsigned i = 0; i < MODEM_ENDS; i++) {
+		if (modem_ends[i].to_ipa) {
+			ipa_wr(ENDP_STATUS(modem_ends[i].endpoint), 0);
+		}
+	}
+	if (!modem_channels("flow control off", GSI_GENERIC_FLOW_OFF, false) || !modem_channels("halt", GSI_GENERIC_HALT, true)) {
+		return false;
+	}
+	if (!transmit_drained()) {
+		printf("ipa: %s: its %u packets do not come back and the channel does not reset: IT IS STUCK\n", modem_tx.name, stuck);
+		return false;
+	}
+	printf("ipa: cleaned up after the modem: %u uplink packets had been stuck; its rules, contexts and channels are gone\n", stuck);
+	return true;
+}
+
+/* The restarted modem is up: packets may pass again (en1's link comes with the next data session). */
+void
+hakios_ipa_modem_started(void)
+{
+	if (!built) {
+		return;
+	}
+	lck_mtx_lock(&ipa_lock);
+	stall.since = 0;
+	stall.said = false;
+	qmap_flow_reset();
+	ready = true;
+	lck_mtx_unlock(&ipa_lock);
+	printf("ipa: the data path is open again for the restarted modem\n");
 }

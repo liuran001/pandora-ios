@@ -6,7 +6,7 @@
 #define PEACH_WMI_MEMORY_REQUESTS 16u
 #define PEACH_WMI_REG_RULES 64u
 #define PEACH_WMI_SCAN_CHANNELS 64u
-#define PEACH_WMI_BSS_ENTRIES 32u
+#define PEACH_WMI_BSS_ENTRIES 128u
 #define PEACH_WMI_PEERS 8u
 #define PEACH_WMI_MGMT_BYTES 1024u
 /* (HakiOS) what one management TX carries: AWDL's data frames go that way too, a full one is 1540 bytes */
@@ -42,6 +42,7 @@ typedef struct {
     int rssi;
     unsigned char bssid[6], ssid[32], ies[1024]; /* Apple80211 scan IE capacity */
     uint16_t capability, beacon_interval;
+    unsigned leaked; /* only heard beside its own channel: rssi is far too low */
 } PeachWmiBss;
 
 typedef struct {
@@ -77,6 +78,17 @@ typedef struct {
     uint64_t rsc;
     unsigned char bytes[16];
 } PeachWmiKey;
+/* (Personal Hotspot) an access point with clients of its own: made and used through the peach_wmi_ap_ functions only */
+#define PEACH_WMI_AP_FRAMES 16u
+typedef struct {
+    unsigned vdev, created, running, frequency, pdev;
+    unsigned stopped, peer_gone, assoc_done, assoc_status, key_wait, key_done, key_status, key_index;
+    unsigned char mac[6], peer[6];
+    unsigned head, count, dropped;          /* management frames for it, for the caller's loop */
+    PeachWmiMgmt frames[PEACH_WMI_AP_FRAMES];
+    unsigned lost_count;                    /* clients the firmware gave up */
+    unsigned char lost[8][6];
+} PeachWmiAp;
 typedef struct {
     PeachHtc *htc;
     PeachWmiOps ops;
@@ -90,6 +102,9 @@ typedef struct {
     unsigned vdev_sent, scan_active, scan_sent, scan_started, scan_done, scan_finished;
     unsigned scan_id, scan_requestor, scan_reason, scan_event, channel_count, bss_count;
     unsigned bss_dropped;
+    unsigned rx_mgmt_5g, rx_mgmt_other_pdev, rx_mgmt_bad_status, rx_mgmt_no_chan, rx_mgmt_not_beacon;
+    unsigned scan_stat_count;
+    struct { uint16_t frequency; uint32_t rx_frames, clear; } scan_stats[PEACH_WMI_SCAN_CHANNELS];
     unsigned scan_reg_generation;
     PeachWmiScanChannel channels[PEACH_WMI_SCAN_CHANNELS];
     PeachWmiBss bss[PEACH_WMI_BSS_ENTRIES];
@@ -128,11 +143,14 @@ typedef struct {
     unsigned vdev_he; /* (HakiOS 2026-12-06) set by the station before vdev start: the channel in HE20 mode */
     /* (HakiOS 2026-12-06) the last peer stats answer: RSSI (dB over noise), TX/RX rate kb/s, answers so far */
     uint32_t peer_rssi, peer_tx_kbps, peer_rx_kbps, peer_stats, peer_stats_asked, peer_stats_raw;
+    unsigned dual_lmac; /* the other MAC's, for its TX descriptors */
+    PeachWmiAp ap;
 } PeachWmi;
 /* (HakiOS 2026-12-06) WMI_SET_CURRENT_COUNTRY before the first scan; waits for the new rules (5 s). On a refusal the
  * previous country is asked back. 0 = the rules are now this country's. */
 int peach_wmi_set_country(PeachWmi *, const char alpha2[2]);
 extern unsigned peach_wmi_chain_mask;
+extern unsigned peach_wmi_split_scan;
 int peach_wmi_init(PeachWmi *, PeachHtc *, const PeachWmiOps *);
 /* HTC service callback: validates/copies capabilities, never allocates/waits. */
 void peach_wmi_receive(PeachWmi *, const void *, size_t);
@@ -204,6 +222,34 @@ int peach_wmi_extra_ack(PeachWmi *, unsigned vdev, const unsigned char mac[6], u
 int peach_wmi_extra_queue(PeachWmi *, const void *, size_t, unsigned vdev, unsigned frequency, unsigned rate, unsigned *slot);
 /* the firmware's word on SLOT: -1 not yet; else the slot is free again: 0 acknowledged, 1 discarded, 2 inspect, 3 no ACK */
 int peach_wmi_extra_done(PeachWmi *, unsigned slot);
+/*
+ * (Personal Hotspot, boot-arg hotspot) the access point, vdev VDEV, beside a station that is not joined. All of them wait for
+ * the firmware, so only the worker's top loop calls them; a time-out or a refusal is returned, not kept as the station's error.
+ * Its commands are ath12k's (Linux: wmi.c, mac.c -- the order and the layouts, no code).
+ */
+extern unsigned peach_wmi_ap_wanted;    /* INIT leaves room for it and its clients */
+typedef struct {
+    unsigned frequency, streams, ht, hidden, secured, ssid_bytes;
+    unsigned char ssid[32];
+} PeachWmiApSetup;
+/* may an access point be on FREQUENCY: scanned, and not one where only a radar watch or another network may speak first */
+int peach_wmi_ap_channel(const PeachWmi *, unsigned frequency);
+int peach_wmi_ap_start(PeachWmi *, unsigned vdev, const unsigned char mac[6], const PeachWmiApSetup *);
+/* the beacon the firmware sends from now on (it keeps the time, the number and the TIM at TIM bytes), then on the air */
+int peach_wmi_ap_beacon(PeachWmi *, const void *frame, size_t bytes, unsigned tim);
+int peach_wmi_ap_up(PeachWmi *);
+/* silent again; the vdev is kept for the next start. Its clients must be gone */
+int peach_wmi_ap_stop(PeachWmi *);
+/* a client: its peer, once the radio's peer map has it its receive queues (17 of 512 bytes, fresh), then what it can do.
+ * On an error the peer is taken away again */
+int peach_wmi_ap_client(PeachWmi *, const PeachHtt *, const unsigned char mac[6], const PeachWmiAssociation *, unsigned listen,
+                        PeachMhiDma queues);
+/* its pairwise key (or, with MAC the access point's own, a group key), AES-CCMP; then its data may pass */
+int peach_wmi_ap_key(PeachWmi *, const unsigned char mac[6], unsigned group, unsigned index, const unsigned char key[16]);
+int peach_wmi_ap_authorize(PeachWmi *, const unsigned char mac[6], unsigned secured);
+int peach_wmi_ap_client_gone(PeachWmi *, const PeachHtt *, const unsigned char mac[6]);
+/* the next management frame for it, or PeachWmiNoFrame */
+int peach_wmi_ap_frame(PeachWmi *, PeachWmiMgmt *);
 int peach_wmi_mgmt_rx(PeachWmi *, PeachWmiMgmt *);
 /* Caller has already validated the AP's successful on-air association
  * response. WMI ASSOC_CONF only acknowledges the firmware configuration.

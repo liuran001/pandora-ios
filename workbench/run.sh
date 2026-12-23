@@ -133,13 +133,24 @@ echo "== qmi (drivers/board/qmi.c under the sanitizers)"
 "$HERE/qmi/run.sh" 2>&1 | grep -v "said once" || failed=1
 
 run apn_test "$HERE/apn_test.c"
+run apple_auth_test "$HERE/apple_auth_test.c"
+run services_port_test "$HERE/services_port_test.c"
+run storepriv_test "$HERE/storepriv_test.c"
+run mms_notice_test "$HERE/mms_notice_test.c"
+run callrec_pcm_test "$HERE/callrec_pcm_test.c" -lm
+run data_line_test "$HERE/data_line_test.c"
 run backlight_test -I"$SRC" "$HERE/backlight_test.c"
 run colour_test -I"$SRC" "$HERE/colour_test.c" -lm
+run half_test -I"$SRC" "$HERE/half_test.c" -lm
 run haptic_feel_test -I"$SRC/board" "$HERE/haptic_feel_test.c" -lm
 run light_colour_test -I"$HERE/../userland/userland/src" "$HERE/light_colour_test.c" -lm
 run awdl_send_test -I"$SRC/board" "$HERE/awdl_send_test.c" "$SRC/board/awdl_wire.c"
+run hotspot_core_test -std=gnu11 "$HERE/hotspot_core_test.c"
+run hotspot_radio_test -std=gnu11 -I"$HERE" "$HERE/hotspot_radio_test.c"
 run awdl_watch_test -I"$SRC/board" "$HERE/awdl_watch_test.c" "$SRC"/board/awdl_{apple80211,core,data,radio,schedule,services,tx,wire}.c
 run thermal_test -I"$SRC" "$HERE/thermal_test.c"
+run shutdown_guard_test -I"$SRC" "$HERE/shutdown_guard_test.c"
+run cputop_tame_test -I"$SRC" "$HERE/cputop_tame_test.c"
 run synaptics_report_test -I"$SRC" "$HERE/synaptics_report_test.c"
 # the data volume's store (init/var_store.c), against libmini's header as on the phone, over a sparse file for the partition
 run var_store_test -I"$HERE/../lib/libmini" "$HERE/var_store_test.c"
@@ -172,7 +183,7 @@ scenarios() {
 		timeout 120 $runner "$binary" "$scenario" || failed=1
 	done
 }
-for test in hid_keys_test bt_uart_test bt_hci_test bt_qca_test bt_queue_test bt_host_test loader_test loader_window_test loader_download_test loader_dsu_test loader_log_partition_test loader_own_partition_test loader_menu_slot_test board_test drivers_list_test touch_goodix_wiring_test touch_fts_wiring_test touch_fts_read_test touch_goodix_poll_test touch_reports_test touch_fts_reports_test touch_fts_thread_test touch_ft5x06_test geni_spi_test spmi_test cmd_db_test rpmh_test tlmm_test i2c_gpio_test smem_test glink_queue_test qrtr_frame_test mdt_test ipc_test backlight_driver_test thermal_driver_test cpufreq_driver_test ddr_driver_test buttons_driver_test rtc_driver_test torch_driver_test battery_driver_test vbat_driver_test plug_watch_test haptic_driver_test imu_driver_test adreno_driver_test cell_driver_test mpss_driver_test nas_test speaker_driver_test scmi_perf_test audio_device_test station_test apple80211_test lx_test camera_wiring_test camera_driver_test sound_driver_test wifi_driver_test mic_driver_test adsp_driver_test sparse_driver_test ufs_driver_test ufs_whitelist_test ufs_native_read_test ufs_native_write_test input_queue_test guard_test gic_v3_irq_test psci_smp_test a64emu_test user_exception_trace_test memory_floor_test sandbox_blastdoor_test drivers_kconfig_test orientation_test sensor_axes_test sensors_test lsm6dso_test bmi160_test example_led_test; do
+for test in hid_keys_test bt_uart_test bt_hci_test bt_qca_test bt_queue_test bt_host_test loader_test loader_window_test loader_download_test loader_dsu_test loader_log_partition_test loader_own_partition_test loader_menu_slot_test board_test drivers_list_test touch_goodix_wiring_test touch_fts_wiring_test touch_fts_read_test touch_goodix_poll_test touch_rear_thp_test touch_reports_test touch_fts_reports_test touch_fts_thread_test touch_ft5x06_test geni_spi_test spmi_test cmd_db_test rpmh_test tlmm_test i2c_gpio_test smem_test glink_queue_test qrtr_frame_test mdt_test ipc_test backlight_driver_test thermal_driver_test cpufreq_driver_test ddr_driver_test buttons_driver_test rtc_driver_test torch_driver_test haptic_pmih_driver_test battery_driver_test vbat_driver_test idle_probe_test cx_idle_test gov_ease_test soccp_battery_test plug_watch_test haptic_driver_test imu_driver_test adreno_driver_test cell_driver_test mpss_driver_test mpss_power_test ipa_driver_test nas_test voice_rec_test speaker_driver_test scmi_perf_test audio_device_test station_test apple80211_test lx_test camera_wiring_test camera_driver_test camera_sm8850_test iris_sm8850_test sound_driver_test wifi_driver_test wifi_scan_test store_country_test mic_driver_test adsp_driver_test sparse_driver_test ufs_driver_test ufs_whitelist_test ufs_native_read_test ufs_native_write_test input_queue_test guard_test gic_v3_irq_test psci_smp_test a64emu_test user_exception_trace_test memory_floor_test sandbox_blastdoor_test drivers_kconfig_test orientation_test sensor_axes_test sensors_test lsm6dso_test bmi160_test example_led_test; do
 	outdated "$test" && continue
 	source=$HERE/$test.c
 	[ -f "$source" ] || source=$EXAMPLES/$test.c

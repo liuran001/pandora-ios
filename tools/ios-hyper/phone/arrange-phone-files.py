@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
 """arrange-phone-files.py PULLED OUT: what pull-phone.sh copied off the phone (a tree with the phone's own paths) laid out
-the way the build reads it. Reads PULLED only; writes only OUT:
+the way the build reads it. Reads PULLED only; writes only OUT. BOARD=NAME (environment): the phone, popsicle (the
+default) or pandora; BOARD below is that name.
 
-  OUT/fw/              the small image's firmware (repository's firmware/popsicle/fw): Wi-Fi + its TME-L patch, the
+  OUT/fw/              the small image's firmware (repository's firmware/BOARD/fw): Wi-Fi + its TME-L patch, the
                        Wi-Fi address, the GPU's, Bluetooth's patch files and its settings made for this port (bt-make-nvm.py)
   OUT/fw-system/       the system image's /fw (darwin/tools/mkimage26.py MODEM_FW): the modem with its file systems,
                        the audio DSP, the IPA, Wi-Fi
   OUT/sensors/         the sensor hub's files (components/sensors/mkpack.py SRC) and OUT/sensors.pack
-  OUT/uefi/Binaries/popsicle/  the phone's UEFI drivers (uefi-extract.py) with this port's patches (uefi-port-patches.py,
+  OUT/uefi/Binaries/BOARD/     the phone's UEFI drivers (uefi-extract.py) with this port's patches (uefi-port-patches.py,
                        uefi-patch-pmic.py, uefi-patch-tz.py; needs BINARIES=Mu-Silicium's Binaries, for OnePlus' patches)
-  OUT/uefi/popsicle.dtb        the phone's device tree (uefi/popsiclePkg/FdtBlob)
+  OUT/uefi/BOARD.dtb           the phone's device tree (uefi/BOARDPkg/FdtBlob)
   OUT/boot_a-vbmeta.bin        HyperOS boot partition's verification block (tools/ios-hyper/mkavbfooter.py --stock-vbmeta)
-  OUT/audio/           the audio DSP's graphs for the kernel (drivers/board/sm8850_adsp_{graph,graph_rec,voice}.h) and
+  OUT/audio/           the audio DSP's graphs for the kernel (drivers/board/sm8850_adsp_{graph,graph_rec,voice,callrec}.h) and
                        the call's voice calibration (voice-cal.bin: root26-darwin.sh VOICE_CAL)
 
 Everything here is Xiaomi's and Qualcomm's, and some of it is this phone's own (calibration, Wi-Fi address, modem file
@@ -26,6 +27,18 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, '../../..'))
+BOARD = os.environ.get('BOARD') or 'popsicle'
+if BOARD not in ('popsicle', 'pandora'):
+    sys.exit(f'arrange-phone-files: BOARD={BOARD}: popsicle or pandora')
+
+
+def check_device(root):
+    """pull-phone.sh writes the phone's ro.product.device into ROOT/device: the build's BOARD must be that phone"""
+    f = os.path.join(root, 'device')
+    if os.path.isfile(f):
+        device = open(f).read().strip()
+        if device != BOARD:
+            sys.exit(f'arrange-phone-files: {root} is from a {device}, the build is for BOARD={BOARD}')
 
 
 def die(msg):
@@ -84,6 +97,7 @@ def main():
     if len(sys.argv) != 3:
         die('usage: arrange-phone-files.py PULLED OUT')
     p, out = Pulled(sys.argv[1]), sys.argv[2]
+    check_device(p.root)
     if os.path.exists(out):
         die(f'{out} exists: give a new folder')
     image = p.path('vendor/firmware_mnt/image')
@@ -93,7 +107,10 @@ def main():
         if not os.path.isdir(d):
             die(f'no {os.path.relpath(d, p.root)} in {p.root} (pull-phone.sh copies it)')
     peach = p.peach()
-    wifi = ['amss20.bin', 'aux_ucode20.elf', 'bd_p2.elf', 'bdwlan.elf', 'phy_ucode20.elf', 'qdss_trace_config_v2.cfg',
+    # the radio's board data by Xiaomi's project: popsicle P2, pandora Q200 (the kernel asks for the same name: board.c
+    # hakios_peach_board_file)
+    board_data = {'popsicle': 'bd_p2.elf', 'pandora': 'bd_q200.elf'}[BOARD]
+    wifi = ['amss20.bin', 'aux_ucode20.elf', board_data, 'bdwlan.elf', 'phy_ucode20.elf', 'qdss_trace_config_v2.cfg',
             'regdb_xiaomi.bin']
     wlan_mac = p.find('wlan_mac.bin', under=('mnt/vendor/persist',))
 
@@ -107,10 +124,18 @@ def main():
         copy(p.need('vendor/firmware/' + n), os.path.join(fw, n))
     # (Xiaomi's signed zap in /odm: /vendor's gen80900_zap.mbn is refused by TrustZone)
     copy(p.need('odm/firmware/gen80200_zap.mbn'), os.path.join(fw, 'gen80200_zap.mbn'))
+    # the video decoder's (drivers/board/iris_sm8850.c, boot-arg iris=N); a copy of the phone made before it was asked for has none
+    if os.path.exists(p.path('odm/firmware/vpu40_2v.mbn')):
+        copy(p.path('odm/firmware/vpu40_2v.mbn'), os.path.join(fw, 'vpu40_2v.mbn'))
     for n in ('gngbtfw20.tlv', 'gngperifw20.tlv', 'gngperinv20.bin'):
         copy(os.path.join(bt, n), os.path.join(fw, n))
     nvm = os.path.join(out, 'bt-nvm')
-    copy(os.path.join(bt, 'gngbtnv20.b3e'), os.path.join(nvm, 'gngbtnv20.b3e'))
+    # (popsicle's NVM is board 0x3e; pandora's Android pick is not known yet -- both phones ship the same set, b3e among
+    # them. BT_NVM=gngbtnv20.bNN picks another; it is put where bt-make-nvm.py reads it)
+    bt_nvm = os.environ.get('BT_NVM') or 'gngbtnv20.b3e'
+    if BOARD != 'popsicle' and 'BT_NVM' not in os.environ:
+        print(f'arrange: {BOARD}: Bluetooth NVM {bt_nvm} (popsicle\'s; BT_NVM=... for another)')
+    copy(os.path.join(bt, bt_nvm), os.path.join(nvm, 'gngbtnv20.b3e'))
     copy(os.path.join(bt, 'gngbcscal20.bin'), os.path.join(nvm, 'gngbcscal20.bin'))
     copy(p.need('data/vendor/bluetooth/calibration.bin'), os.path.join(nvm, 'bt_calibration.bin'))
     subprocess.run([sys.executable, '-I', os.path.join(HERE, 'bt-make-nvm.py'), nvm, os.path.join(fw, 'gngbtnv20.p3e')],
@@ -177,6 +202,23 @@ def main():
         for name in ('vrx', 'vtx'):
             f.write(open(os.path.join(aud, name + '.h')).read())
             os.unlink(os.path.join(aud, name + '.h'))
+    # what iOS's call recording needs beside a call's graphs (voice_rec=N, drivers/board/voice_rec.h): HyperOS's own call record
+    # subgraph (either instance) and the playback into the uplink. A phone without them goes without the recording only.
+    made = []
+    for name, gkv in (('icr', 'AB000000=1,B1000000=B100000C'), ('icr2', 'AB000000=2,B1000000=B100000C'), ('icm', 'A1000000=A1000013')):
+        r = subprocess.run([sys.executable, '-I', os.path.join(tools, 'acdbopen.py'), p.root, os.path.join(aud, name + '.h')],
+                           env=dict(os.environ, HAKIOS_GRAPH=name, HAKIOS_GKV=gkv), capture_output=True, text=True)
+        if r.returncode:
+            print(f'arrange: no {name} graph in this phone\'s calibration database: calls cannot be recorded (voice_rec)')
+            break
+        made.append(open(os.path.join(aud, name + '.h')).read())
+    if len(made) == 3:
+        with open(os.path.join(aud, 'sm8850_adsp_callrec.h'), 'w') as f:
+            f.write('/* the graphs beside a call\'s for recording it, generated by arrange-phone-files.py (acdbopen.py) -- do not edit */\n')
+            f.write(''.join(made))
+    for name in ('icr', 'icr2', 'icm'):
+        if os.path.exists(os.path.join(aud, name + '.h')):
+            os.unlink(os.path.join(aud, name + '.h'))
     subprocess.run([sys.executable, '-I', os.path.join(tools, 'vcpmpack.py'), p.root, os.path.join(aud, 'voice-cal.bin')],
                    check=True, stdout=subprocess.DEVNULL)
 
@@ -184,7 +226,7 @@ def main():
     binaries = os.environ.get('BINARIES')
     if not binaries or not os.path.isdir(os.path.join(binaries, 'infiniti')):
         die('BINARIES=Mu-Silicium\'s Binaries folder (with infiniti/: the OnePlus 15 drivers whose patches are ported)')
-    dev = os.path.join(out, 'uefi/Binaries/popsicle')
+    dev = os.path.join(out, f'uefi/Binaries/{BOARD}')
     env = dict(os.environ, BINARIES=binaries, DEVICE=dev)
     subprocess.run([sys.executable, '-I', os.path.join(HERE, 'uefi-extract.py'), p.slot('uefi'), dev],
                    check=True, env=env)
@@ -193,7 +235,7 @@ def main():
         r = subprocess.run([sys.executable, '-I', os.path.join(HERE, cmd[0])] + cmd[1:], env=env, capture_output=True, text=True)
         if r.returncode:
             die(f'{cmd[0]} did not patch this phone\'s drivers:\n{r.stdout}{r.stderr}')
-    copy(p.need('sys/firmware/fdt'), os.path.join(out, 'uefi/popsicle.dtb'))
+    copy(p.need('sys/firmware/fdt'), os.path.join(out, f'uefi/{BOARD}.dtb'))
 
     # --- the boot partition's verification block: at the offset its footer (the last 64 bytes, "AVBf") names
     # (the result keeps its name, boot_a-vbmeta.bin, for a phone whose HyperOS is in slot b too)
@@ -206,7 +248,7 @@ def main():
         die(f'{name}: no vbmeta where its footer says')
     open(os.path.join(out, 'boot_a-vbmeta.bin'), 'wb').write(boot[offset:offset + 4096])
     print(f'arrange-phone-files: {out}: fw/ ({len(os.listdir(fw))} files), fw-system/, sensors.pack, '
-          f'uefi/Binaries/popsicle, uefi/popsicle.dtb, boot_a-vbmeta.bin')
+          f'uefi/Binaries/{BOARD}, uefi/{BOARD}.dtb, boot_a-vbmeta.bin')
 
 
 if __name__ == '__main__':

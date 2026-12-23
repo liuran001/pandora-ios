@@ -590,6 +590,7 @@ struct stream {
 	/* (running and worker_started change only under run_lock, in the starts and stops: see stream_begin()) */
 	bool            running;        /* the worker is to go on: false asks it to end */
 	bool            worker_started; /* there is a worker to be joined */
+	bool            absent;         /* the kernel has no such camera (ENODEV): set by the worker, no other is made */
 	bool            worker_done;    /* the worker has ended, by itself or asked to: set by the worker alone, as it ends */
 	volatile bool   graph_running;  /* the capture graph has started this stream: frames may be given out */
 	int             torch;
@@ -1694,10 +1695,13 @@ worker(void *context)
 
 	pthread_setname_np("hakios-camera");
 	if (device < 0) {
-		if (errno == EIO) {
+		int error = errno;
+
+		/* (2026-12-22: ... and a node the kernel took away: its camera's set-up failed, or the camera did six times) */
+		if (error == EIO || error == ENOENT || error == ENXIO || error == ENODEV) {
 			__atomic_store_n(&kernel_fault, true, __ATOMIC_RELEASE);
 		}
-		say("no %s (%s): no frames", HAKIOS_CAMERA_DEVICE, strerror(errno));
+		say("no %s (%s): no frames", HAKIOS_CAMERA_DEVICE, strerror(error));
 		/* (the next start takes this one back and makes a worker anew: not taken for one still running) */
 		__atomic_store_n(&s->worker_done, true, __ATOMIC_RELEASE);
 		return NULL;
@@ -1767,8 +1771,21 @@ worker(void *context)
 
 					switched = true;
 					say("the kernel's frames are camera %u's: to %u, the %s", head.sensor, c.a, s->camera->name);
-					(void)write(device, &c, sizeof(c));
+					/*
+					 * (2026-12-22) one the kernel does not have (or is told not to give: cam8_allow): its frames
+					 * never come, and the other camera's were read and thrown away here for ever
+					 */
+					if (write(device, &c, sizeof(c)) < 0 && errno == ENODEV && c.a == sensor_of(s->camera, &head)) {
+						say("the kernel has no camera %u: no frames of the %s", c.a, s->camera->name);
+						__atomic_store_n(&s->absent, true, __ATOMIC_RELEASE);
+						break;
+					}
 				}
+				/*
+				 * (2026-12-22: a frame's time) a header is given at once while there is any frame: without it this went
+				 * round as fast as a core can, and the 60 above were over in a millisecond instead of two seconds
+				 */
+				usleep(33000);
 				continue;
 			}
 			/*
@@ -1851,12 +1868,16 @@ worker(void *context)
 			if (want != s->alt) {
 				struct hakios_camera_command sw = { .command = HAKIOS_CAMERA_SENSOR, .a = want ? want : f->darwin_back, .b = ~0u };
 
-				s->alt = want;
-				s->alt_asked = want ? mach_absolute_time() : 0;
-				switched = true;
-				stale = 0;
 				say("zoom %.2fx: to the %s (kernel sensor %u)", s->zoom, alt_name(want), sw.a);
-				(void)write(device, &sw, sizeof(sw));
+				if (write(device, &sw, sizeof(sw)) < 0 && errno == ENODEV && want != 0) {
+					alt_failed |= 1u << want;
+					say("the %s is not present on this phone (ENODEV): staying on wide", alt_name(want));
+				} else {
+					s->alt = want;
+					s->alt_asked = want ? mach_absolute_time() : 0;
+					switched = true;
+					stale = 0;
+				}
 			}
 		}
 #endif
@@ -2021,7 +2042,7 @@ stream_begin(CMBaseObjectRef o, bool graph)
 		pthread_mutex_unlock(&run_lock);
 		return 0;               /* (its frames are coming) */
 	}
-	if (__atomic_load_n(&kernel_fault, __ATOMIC_ACQUIRE)) {
+	if (__atomic_load_n(&kernel_fault, __ATOMIC_ACQUIRE) || __atomic_load_n(&s->absent, __ATOMIC_ACQUIRE)) {
 		static bool said;
 
 		if (s->worker_started) {
@@ -2030,7 +2051,8 @@ stream_begin(CMBaseObjectRef o, bool graph)
 		}
 		if (!said) {
 			said = true;
-			say("stream: the kernel's camera has had a fault: no frames for the rest of the run");
+			say("stream: the kernel %s: no frames for the rest of the run",
+			    s->absent ? "has no such camera" : "'s camera has had a fault");
 		}
 		pthread_mutex_unlock(&run_lock);
 		return ERR_NOT_AVAILABLE;

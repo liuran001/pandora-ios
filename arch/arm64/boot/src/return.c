@@ -16,6 +16,8 @@ reboot(void)
  * the phone is switched off instead of restarted. If the firmware does not, the reset as before.
  */
 static int kernel_power_off;
+/* ... and reason 4, iOS's Restart: started over USB, a run ended so is not waited on for its log (commands.c) */
+static int kernel_restart;
 
 static void
 power_off(void)

@@ -358,7 +358,8 @@ watch(const char *name, const char *selector, IMP ours, void *theirs)
  * with island=2868 on the kernel's command line.
  */
 #define MODEL_REAL_ID   "iPhone12,1"
-#define MODEL_SHOWN_ID  "iPhone19,3"
+static const char *model_shown_id = "iPhone19,3";
+static const char *model_shown_name = "iPhone 18 Pro Max";
 
 static int (*real_sysctlbyname)(const char *, void *, size_t *, void *, size_t);
 static int (*real_uname)(struct utsname *);
@@ -368,16 +369,17 @@ static int
 model_sysctlbyname(const char *name, void *old, size_t *oldlen, void *new, size_t newlen)
 {
 	if (name != NULL && strcmp(name, "hw.machine") == 0 && new == NULL && oldlen != NULL) {
+		size_t need = strlen(model_shown_id) + 1;
 		if (old == NULL) {
-			*oldlen = sizeof(MODEL_SHOWN_ID);
+			*oldlen = need;
 			return 0;
 		}
-		if (*oldlen < sizeof(MODEL_SHOWN_ID)) {
+		if (*oldlen < need) {
 			errno = ENOMEM;
 			return -1;
 		}
-		memcpy(old, MODEL_SHOWN_ID, sizeof(MODEL_SHOWN_ID));
-		*oldlen = sizeof(MODEL_SHOWN_ID);
+		memcpy(old, model_shown_id, need);
+		*oldlen = need;
 		return 0;
 	}
 	return real_sysctlbyname(name, old, oldlen, new, newlen);
@@ -389,7 +391,7 @@ model_uname(struct utsname *u)
 	int r = real_uname(u);
 
 	if (r == 0 && u != NULL && strcmp(u->machine, MODEL_REAL_ID) == 0) {
-		strlcpy(u->machine, MODEL_SHOWN_ID, sizeof(u->machine));
+		strlcpy(u->machine, model_shown_id, sizeof(u->machine));
 	}
 	return r;
 }
@@ -402,9 +404,9 @@ model_MGCopyAnswer(CFStringRef key, CFDictionaryRef options)
 
 	if (answer != NULL && CFGetTypeID(answer) == CFStringGetTypeID()) {
 		if (CFStringCompare((CFStringRef)answer, CFSTR(MODEL_REAL_ID), 0) == kCFCompareEqualTo) {
-			shown = CFSTR(MODEL_SHOWN_ID);
+			shown = strcmp(model_shown_id, "iPhone19,2") == 0 ? CFSTR("iPhone19,2") : CFSTR("iPhone19,3");
 		} else if (CFStringCompare((CFStringRef)answer, CFSTR("iPhone 11"), 0) == kCFCompareEqualTo) {
-			shown = CFSTR("iPhone 18 Pro Max");
+			shown = strcmp(model_shown_id, "iPhone19,2") == 0 ? CFSTR("iPhone 18 Pro") : CFSTR("iPhone 18 Pro Max");
 		}
 	}
 	if (shown != NULL) {
@@ -424,7 +426,13 @@ model_for_sileo(void)
 	char line[200];
 	int n;
 
-	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0 || strstr(args, "island=2868") == NULL) {
+	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
+		return;
+	}
+	if (strstr(args, "island=2622") != NULL) {
+		model_shown_id = "iPhone19,2";
+		model_shown_name = "iPhone 18 Pro";
+	} else if (strstr(args, "island=2868") == NULL) {
 		return;
 	}
 	ellekit = dlopen("/var/jb/usr/lib/libellekit.dylib", RTLD_NOW);
@@ -440,7 +448,7 @@ model_for_sileo(void)
 	if (mg != NULL && dlsym(mg, "MGCopyAnswer") != NULL) {
 		hook(dlsym(mg, "MGCopyAnswer"), (void *)model_MGCopyAnswer, (void **)&real_MGCopyAnswer);
 	}
-	n = snprintf(line, sizeof(line), "hakios: Sileo: the model is the iPhone 18 Pro Max (" MODEL_SHOWN_ID ") here%s\n",
+	n = snprintf(line, sizeof(line), "hakios: Sileo: the model is the %s (%s) here%s\n", model_shown_name, model_shown_id,
 	    real_MGCopyAnswer != NULL ? "" : " (hw.machine and uname only)");
 	say(line, (size_t)(n > 0 ? n : 0));
 }

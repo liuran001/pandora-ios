@@ -10,7 +10,8 @@
  * tools/qemu-root.sh with clang and ld64.lld.
  *
  * Its parts: main.c (the start and the shell), text.c (the console, numbers, the time), and the
- * commands by what of the kernel they try: kernel.c, files.c, net.c, processes.c, devices.c, iokit.c.
+ * commands by what of the kernel they try: kernel.c, files.c, net.c, processes.c, devices.c, iokit.c; and
+ * bench.c, the kernel's costs timed.
  */
 #ifndef QEMU_INIT_H
 #define QEMU_INIT_H
@@ -131,6 +132,7 @@ int sysctl_number(const char *name, uint64_t *value);
 /* the commands: argc words, the command's name first (main.c lists them for the shell) */
 void command_about(int argc, char **argv);
 void command_alarm(int argc, char **argv);
+void command_bench(int argc, char **argv);
 void command_cat(int argc, char **argv);
 void command_crash(int argc, char **argv);
 void command_date(int argc, char **argv);
@@ -140,6 +142,7 @@ void command_echo(int argc, char **argv);
 void command_fork(int argc, char **argv);
 void command_get(int argc, char **argv);
 void command_help(int argc, char **argv);
+void command_idle_daemon(int argc, char **argv);
 void command_ifconfig(int argc, char **argv);
 void command_hash(int argc, char **argv);
 void command_input(int argc, char **argv);
@@ -209,6 +212,7 @@ void command_udp(int argc, char **argv);
 void command_unix(int argc, char **argv);
 void command_uptime(int argc, char **argv);
 void command_wait(int argc, char **argv);
+void command_workloop(int argc, char **argv);
 void command_write(int argc, char **argv);
 
 #endif

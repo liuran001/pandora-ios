@@ -267,7 +267,9 @@ vbat_look(struct vbat_looks *v, unsigned tick)
 	s.present = 1;
 	s.external = cable != 0;                /* (not known: on the cable, as before) */
 	s.status = vbat_status(s.external, charging, v->shown);
-	hakios_battery_report(&s);
+	if (!hakios_soccp_battery_speaks()) {   /* (soccp=2: the fuel gauge's own readings, when there are any) */
+		hakios_battery_report(&s);
+	}
 	if (tick < 3 || tick % 30 == 0 || changed) {
 		int vph = adc_convert(VPH_SID, VPH_CHANNEL);
 

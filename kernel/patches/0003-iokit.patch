@@ -1,7 +1,25 @@
+diff --git a/iokit/Kernel/IOKitDebug.cpp b/iokit/Kernel/IOKitDebug.cpp
+--- a/iokit/Kernel/IOKitDebug.cpp
++++ b/iokit/Kernel/IOKitDebug.cpp
+@@ -1226,6 +1226,14 @@ SkipName(uint32_t options, const char * name, size_t namesLen, const char * name
+ 	return !(exclude ^ found);
+ }
+ 
++#elif DEBUG || DEVELOPMENT      /* hakios: a KERNEL_LEAN kernel: zalloc.c's zone_leaks() finds no leak */
++
++extern "C" void
++zone_leaks_scan(__unused uintptr_t * instances, __unused uint32_t count, __unused uint32_t zoneSize, uint32_t * found)
++{
++	*found = 0;
++}
++
+ #endif /* IOTRACKING */
+ 
+ /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
 diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
 --- a/iokit/Kernel/IOPMrootDomain.cpp
 +++ b/iokit/Kernel/IOPMrootDomain.cpp
-@@ -564,7 +564,16 @@ static uint32_t         gDarkWakeFlags = kDarkWakeFlagPromotionEarly;
+@@ -564,7 +564,22 @@ static uint32_t         gDarkWakeFlags = kDarkWakeFlagPromotionEarly;
  #endif /* !defined(XNU_TARGET_OS_OSX) */
  
  static uint32_t         gNoIdleFlag = 0;
@@ -16,10 +34,38 @@ diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
 + * Boot-arg syssleep=1 gives the old behaviour back.
 + */
 +static uint32_t         gSleepDisabledFlag = 1;
++/* shutdown_guard=1 (drivers/board/shutdown_guard.c; default 0: off) */
++extern "C" {
++bool hakios_shutdown_guard_enabled(void);
++void hakios_shutdown_willshutdown_arm(void);
++void hakios_shutdown_log(const char *stage, int value);
++}
  static uint32_t         gSwdPanic = 1;
  static uint32_t         gSwdSleepTimeout = 0;
  static uint32_t         gSwdWakeTimeout = 0;
-@@ -1762,6 +1771,13 @@ IOPMrootDomain::start( IOService * nub )
+@@ -1058,7 +1073,7 @@ IOSystemShutdownNotification(int howto, int stage)
+ #if defined(XNU_TARGET_OS_OSX)
+ 		uint64_t nano, millis;
+ 		startTime = mach_absolute_time();
+-		IOService::getPlatform()->waitQuiet(30 * NSEC_PER_SEC);
++		IOService::getPlatform()->waitQuiet((hakios_shutdown_guard_enabled() ? 3 : 30) * NSEC_PER_SEC);
+ 		absolutetime_to_nanoseconds(mach_absolute_time() - startTime, &nano);
+ 		millis = nano / NSEC_PER_MSEC;
+ 		if (gHaltTimeMaxLog && (millis >= gHaltTimeMaxLog)) {
+@@ -1304,6 +1319,12 @@ sysctl_willshutdown SYSCTL_HANDLER_ARGS
+ 	error = sysctl_io_number(req, gWillShutdown, sizeof(int), &new_value, &changed);
+ 	if (changed) {
+ 		if (!gWillShutdown && (new_value == 1)) {
++#if defined(__arm64__)
++			/* zhangxucheng018/UniXNU-iceland (ed9dc17) iceland-shutdown-watchdog.patch */
++			if (hakios_shutdown_guard_enabled()) {
++				hakios_shutdown_willshutdown_arm();
++			}
++#endif
+ 			IOPMRootDomainWillShutdown();
+ 		} else {
+ 			error = EINVAL;
+@@ -1762,6 +1783,13 @@ IOPMrootDomain::start( IOService * nub )
  #endif /* DEVELOPMENT || DEBUG */
  
  	PE_parse_boot_argn("noidle", &gNoIdleFlag, sizeof(gNoIdleFlag));
@@ -33,6 +79,30 @@ diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
  	PE_parse_boot_argn("swd_sleeptimeout", &gSwdSleepTimeout, sizeof(gSwdSleepTimeout));
  	PE_parse_boot_argn("swd_waketimeout", &gSwdWakeTimeout, sizeof(gSwdWakeTimeout));
  	PE_parse_boot_argn("swd_timeout", &gSwdSleepWakeTimeout, sizeof(gSwdSleepWakeTimeout));
+@@ -6145,8 +6173,22 @@ IOPMrootDomain::handlePlatformHaltRestart( UInt32 pe_type )
+ 		gPMQuiesced = false;
+ 		if (quiescePowerTree(this, &quiescePowerTreeCallback, &gPMQuiesced) ==
+ 		    kIOReturnSuccess) {
++			/* GIT-LINCC/nx789j-hakios-ios26 (2399474) shutdown-fast-t111/t112.patch: bound PM quiesce */
++			AbsoluteTime quiesceDeadline = 0;
++			bool guarded = hakios_shutdown_guard_enabled();
++			if (guarded) {
++				clock_interval_to_deadline(2000, kMillisecondScale, &quiesceDeadline);
++			}
+ 			while (!gPMQuiesced) {
+-				IOLockSleep(gPMHaltLock, &gPMQuiesced, THREAD_UNINT);
++				if (guarded) {
++					if (IOLockSleepDeadline(gPMHaltLock, &gPMQuiesced, quiesceDeadline,
++					    THREAD_UNINT) == THREAD_TIMED_OUT) {
++						hakios_shutdown_log("PM quiesce timed out (2000 ms)", (int)pe_type);
++						break;
++					}
++				} else {
++					IOLockSleep(gPMHaltLock, &gPMQuiesced, THREAD_UNINT);
++				}
+ 			}
+ 		}
+ 		IOLockUnlock(gPMHaltLock);
 diff --git a/iokit/Kernel/IOPlatformExpert.cpp b/iokit/Kernel/IOPlatformExpert.cpp
 --- a/iokit/Kernel/IOPlatformExpert.cpp
 +++ b/iokit/Kernel/IOPlatformExpert.cpp

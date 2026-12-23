@@ -71,6 +71,8 @@ void hakios_gen8_init(void);            /* gpu=1 / gpu8=N: the Adreno 840v2 (fea
 void hakios_synaptics_init(void);       /* syna=N or touchscreen=1: Synaptics S3910P (feature touch-s3910, popsicle) */
 #include <stdbool.h>
 bool hakios_touch_smmu_share(uint64_t iova, uint64_t l3, uint32_t *bank);   /* (board/synaptics.c) */
+bool hakios_touch_smmu_share_gigabyte(uint32_t gigabyte, uint64_t l2, uint32_t *bank); /* (the same: the video decoder's) */
+void hakios_touch_smmu_flush(void);
 void hakios_fts_init(void);             /* touchscreen=1: FocalTech FT3658U (feature touch-ft3658u) */
 void hakios_ft5x06_init(void);          /* touchscreen=1: a FocalTech FT5x06-family controller on I2C (feature touch-ft5x06) */
 void hakios_ft5x06_quiesce(void);       /* its polling stopped, the chip powered off: at the run's end and on a panic's way out */
@@ -117,6 +119,9 @@ struct hakios_battery_state {
 };
 void hakios_battery_report(const struct hakios_battery_state *state);
 void hakios_vbat_init(void);           /* boot-arg vbat=1: popsicle's battery level from its voltage (bsd/dev/board/vbat.c) */
+void hakios_soccp_battery_init(void);  /* boot-arg soccp=N: an SM8850's battery from the charger's processor (bsd/dev/board/soccp_battery.c) */
+void hakios_idle_probe_init(void);     /* boot-arg idle_probe=N: what each thing left on costs with the screen off (bsd/dev/board/idle_probe.c) */
+bool hakios_soccp_battery_speaks(void); /* its readings are the ones iOS gets now */
 void hakios_net_init(void);            /* en0, if there is something to carry its frames: sys/board/net.h */
 void hakios_cpufreq_init(void);        /* boot-arg cpufreq=1: the phone's processor at full speed */
 void hakios_ddr_init(bool with_cpufreq); /* boot-arg ddr=: the memory's bandwidth, asked of RPMh (bsd/dev/board/ddr.c) */

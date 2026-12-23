@@ -92,13 +92,17 @@ int peach_tx_unbind(PeachTx *t)
     t->peer_generation = 0; memset(t->peer_mac, 0, sizeof(t->peer_mac));
     return 0; /* retain cookie generations and all DMA storage */
 }
-static int send_packet(PeachTx *t, const void *packet, size_t bytes, unsigned tid, unsigned control)
+static int send_packet(PeachTx *t, const void *packet, size_t bytes, unsigned tid, unsigned control,
+                       const PeachHttPeer *client, unsigned lmac, unsigned pdev)
 {
-    if (!t || !t->started || !t->bound || (!t->authorized && !control) || !packet ||
+    if (!t || !t->started || (!client && (!t->bound || (!t->authorized && !control))) || !packet ||
         bytes < 14 || bytes > 1518 || tid > 15 ||
         !t->ring->started || !t->completion->started) return PeachMhiInvalid;
     if (t->error) return t->error;
-    if (!mapping_live(t)) { t->authorized = 0; return PeachMhiInvalid; }
+    if (!client && !mapping_live(t)) { t->authorized = 0; return PeachMhiInvalid; }
+    /* the station's one peer, or (Personal Hotspot) a client's: the same descriptor, on bank 1 */
+    const unsigned vdev = client ? client->vdev : t->vdev, ast = client ? client->ast : t->ast;
+    const unsigned hash = client ? client->hash : t->hash, bank = client ? 1 : 0;
     if (t->ring->error || t->completion->error)
         return t->error = t->ring->error ? t->ring->error : t->completion->error;
     unsigned i = t->next;
@@ -121,36 +125,58 @@ static int send_packet(PeachTx *t, const void *packet, size_t bytes, unsigned ti
     unsigned cookie = generation << PEACH_TX_SLOT_BITS | i;
     t->cookies[i] = cookie;
     /* V1 metadata: vdev-based type 1, no optional HTT extension. */
-    uint32_t metadata = 1u | t->vdev << 2 | t->pdev << 10;
+    uint32_t metadata = 1u | vdev << 2 | pdev << 10;
     uint32_t entry[8] = {
         (uint32_t)(t->memory.iova + i * PEACH_TX_BUFFER_BYTES + 2), TX_RBM << 8 | cookie << 12,
         /* Captured native M2/M4: semi-hard notify, voice TID override and
          * critical-frame classifier; TO_FW is clear for these frames. */
-        control ? 3u << 8 : 0, metadata << 16, (uint32_t)length,
-        1u | (control && t->qos ? 6u : tid) << 4 | (control ? 6u : 0) |
-            t->lmac << 9 | t->vdev << 24,
-        t->ast | (t->hash & 15) << 20, 0};
-    if (control && t->htt->htc->ops.log) {
+        (control ? 3u << 8 : 0) | bank << 2, metadata << 16, (uint32_t)length,
+        1u | (control && !client && t->qos ? 6u : tid) << 4 | (control ? 6u : 0) |
+            lmac << 9 | vdev << 24,
+        ast | (hash & 15) << 20, 0};
+    if (control && !client && t->htt->htc->ops.log) {
         t->htt->htc->ops.log(t->htt->htc->ops.context, "TX EAPOL native notify/classifier", entry[2], entry[5]);
         t->htt->htc->ops.log(t->htt->htc->ops.context, "TX EAPOL DMA/cookie", entry[0], entry[1]);
         t->htt->htc->ops.log(t->htt->htc->ops.context, "TX EAPOL metadata/length", entry[3], entry[4]);
         t->htt->htc->ops.log(t->htt->htc->ops.context, "TX EAPOL search/hash", entry[6], 0);
     }
-    t->owned[i] = 1; t->in_flight++; t->submitted_at[i] = now(t);
+    t->owned[i] = client ? 2 : 1; t->owner[i] = (unsigned short)(client ? client->peer : t->peer);
+    t->in_flight++; t->submitted_at[i] = now(t);
     int err = peach_srng_push(t->ring, entry, sizeof(entry));
     if (err == PeachCeFull) {
         t->owned[i] = 0; t->in_flight--; t->cookies[i] = previous; return err;
     }
     if (err) return t->error = err; /* ownership is ambiguous: retain buffer */
     t->next = (i + 1) % PEACH_TX_BUFFERS; t->submitted++;
-    if (control) {
+    if (client) t->ap_in_flight++;
+    else if (control) {
         t->control_cookie = cookie; t->control_pending = 1;
         t->control_done = t->control_acked = 0;
     }
     return 0;
 }
 int peach_tx_send(PeachTx *t, const void *packet, size_t bytes, unsigned tid)
-{ return send_packet(t, packet, bytes, tid, 0); }
+{ return send_packet(t, packet, bytes, tid, 0, NULL, t ? t->lmac : 0, t ? t->pdev : 0); }
+int peach_tx_client(PeachTx *t, const PeachHttPeer *p, unsigned lmac, unsigned pdev, const void *packet, size_t bytes,
+                    unsigned tid, unsigned notify)
+{
+    if (!t || !p || !t->started || !p->mapped || !p->vdev || !p->ast_valid || !p->hash_valid || lmac > 3 || pdev > 3)
+        return PeachMhiInvalid;
+    if (t->error) return t->error;
+    if (t->ap_in_flight >= PEACH_TX_AP_MOST) return PeachCeFull;
+    if (t->ap_bank_lmac != lmac + 1) {
+        /* bank 1: bank 0's (peach_tx_start) for the MAC the access point is on */
+        PeachSrngOps *ops = &t->ring->ops;
+        uint32_t config = 2u << 1 | 1u << 9 | lmac << 15, check;
+        if (t->ap_in_flight) return PeachCeFull;
+        TTRY(t, ops->health(ops->context));
+        TTRY(t, ops->write32(ops->context, 0x00a44090, config));
+        TTRY(t, ops->read32(ops->context, 0x00a44090, &check));
+        if (check != config) return PeachMhiDeviceError;
+        t->ap_bank_lmac = lmac + 1;
+    }
+    return send_packet(t, packet, bytes, tid, !!notify, p, lmac, pdev);
+}
 int peach_tx_eapol(PeachTx *t, const unsigned char local[6], const void *packet, size_t bytes)
 {
     const unsigned char *p = packet;
@@ -159,7 +185,7 @@ int peach_tx_eapol(PeachTx *t, const unsigned char local[6], const void *packet,
         p[12] != 0x88 || p[13] != 0x8e || p[15] != 3 ||
         (size_t)(p[16] * 256u + p[17]) + 18 != bytes) return PeachMhiInvalid;
     if (t->control_pending) return PeachCeFull;
-    return send_packet(t, packet, bytes, 0, 1);
+    return send_packet(t, packet, bytes, 0, 1, NULL, t->lmac, t->pdev);
 }
 int peach_tx_poll(PeachTx *t)
 {
@@ -209,14 +235,20 @@ int peach_tx_poll(PeachTx *t)
          * MEC=5 was handled above and never transfers ownership. */
         if (source == 3 && status > 6) return invalid(t);
         unsigned i = cookie & (PEACH_TX_BUFFERS - 1);
-        if (!t->bound || !t->owned[i] || cookie != t->cookies[i] ||
-            ((source == 0 || (status < 3 && (d[5] & (1u << 21)))) && peer != t->peer)) return invalid(t);
+        unsigned client = t->owned[i] == 2;     /* (Personal Hotspot; the station need not be bound) */
+        if ((!t->bound && !client) || !t->owned[i] || cookie != t->cookies[i] ||
+            (!client && (source == 0 || (status < 3 && (d[5] & (1u << 21)))) && peer != t->owner[i])) return invalid(t);
         if (!converted && (d[0] | (uint64_t)(d[1] & 255) << 32) !=
             t->memory.iova + i * PEACH_TX_BUFFER_BYTES + 2) return invalid(t);
         /* A source TP advance did not release this buffer. Only this
          * validated completion permits reuse, including failed TX. */
         t->owned[i] = 0; t->in_flight--;
         unsigned acked = status == 0;
+        if (client) {       /* (a client gone in between: its packets come back as another peer's) */
+            t->ap_in_flight--;
+            if (acked) t->ap_acked++; else t->ap_dropped++;
+            continue;
+        }
         if (t->control_pending && cookie == t->control_cookie) {
             t->control_pending = 0; t->control_done = 1; t->control_acked = acked;
         }
@@ -226,7 +258,8 @@ int peach_tx_poll(PeachTx *t)
     if (t->in_flight) {
         uint64_t current = now(t);
         for (unsigned i = 0; i < PEACH_TX_BUFFERS; i++)
-            if (t->owned[i] && current - t->submitted_at[i] > 10000000)
+            /* (a client asleep may leave its packets with the firmware for longer) */
+            if (t->owned[i] == 1 && current - t->submitted_at[i] > 10000000)
                 return t->error = PeachMhiTimeout;
     }
     return 0;

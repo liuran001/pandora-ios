@@ -1,0 +1,28 @@
+MTLGPUFamilyApple4 for NanoUniverse.framework alone (boot-arg m2v_aegir=1: NMB_NANOUNIVERSE_APPLE4): the Astronomy wallpapers' glow.
+Applied after adrenometal-tile-hints.patch. The family by calling image: lenzhang/UniXNU-xiaomipad8pro,
+tooling/metal/c179/adapter/NativeBridgeMetalFrontend.mm.
+
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index bded9ee..5f9b629 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -7736,6 +7736,19 @@ static BOOL familyForCaller(id self,SEL _cmd,NSUInteger family) {
+  if(family>=1003 && family<2000) {   // MTLGPUFamilyApple3 and up
+   if(callerIsRenderBox(__builtin_return_address(0)))return NO;
+  }
++ // NMB_NANOUNIVERSE_APPLE4=1 (boot-arg m2v_aegir=1): MTLGPUFamilyApple4 is YES to NanoUniverse.framework alone. Its renderer
++ // (the Astronomy wallpapers) asks it once and leaves out the whole glow on a NO: a pass to a quarter, compute passes over a mip
++ // chain and a blended pass, none of which needs a tile shader (external/metal2vulkan/test/calliope_bloom_test.c runs them). The answer by the
++ // calling image is lenzhang/UniXNU-xiaomipad8pro's (tooling/metal/c179/adapter/NativeBridgeMetalFrontend.mm).
++ static const bool nanoUniverse=[]{const char *v=getenv("NMB_NANOUNIVERSE_APPLE4");return v && *v=='1';}();
++ if(nanoUniverse && family==1004) {
++  Dl_info caller;
++  if(dladdr(ptrauth_strip(__builtin_return_address(0),ptrauth_key_return_address),&caller) && caller.dli_fname &&
++     strstr(caller.dli_fname,"/NanoUniverse.framework/")) {
++   NBLOG(@"native-metal: MTLGPUFamilyApple4 is YES to NanoUniverse (m2v_aegir): the wallpaper draws its glow");
++   return YES;
++  }
++ }
+  return gFamilyAnswer(self,_cmd,family);
+ }
+ static BOOL (*gSampleCountAnswer)(id,SEL,NSUInteger);

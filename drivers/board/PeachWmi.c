@@ -31,6 +31,8 @@ enum { TAG_U32 = 16, TAG_ARRAY = 18, TAG_SERVICE = 32, TAG_MEMORY = 34,
 #define TAG_RX_FILTER_STATUS 0x26a
 unsigned peach_wmi_vdevs = 1;
 #define VDEVS (peach_wmi_vdevs)
+unsigned peach_wmi_ap_wanted;       /* (Personal Hotspot) */
+#define PEERS_ASKED (peach_wmi_ap_wanted ? 16u : (unsigned)PEERS)
 enum { MGMT_RX_ENTRIES = 128, MGMT_RX_BYTES = 3520, MGMT_RX_BUFFERS = 1152,
        MGMT_RX_STORAGE = MGMT_RX_BUFFERS + MGMT_RX_ENTRIES * MGMT_RX_BYTES };
 static const uint32_t host_abi[6] = {0x01000000, 1822, 0x5f414351, 0x4c4d, 0, 0};
@@ -41,6 +43,7 @@ static void p32(void *p, uint32_t v) { memcpy(p, &v, 4); }
 static void tlv(unsigned char *p, unsigned tag, unsigned bytes) { p32(p, tag << 16 | bytes); }
 static int bad(PeachWmi *w) { return w->error = PeachCeProtocol; }
 unsigned peach_wmi_chain_mask; /* (HakiOS) 0: the firmware's chains; else only these (nw_pk_chains) */
+unsigned peach_wmi_split_scan = 1; /* (HakiOS) 1: scan 2.4 GHz then 5 GHz separately (avoids single-MAC DBS deaf 5 GHz) */
 static PeachWmiPeer *peer_find(PeachWmi *w, const unsigned char mac[6])
 {
     for (unsigned i = 0; i < PEACH_WMI_PEERS; i++)
@@ -174,6 +177,7 @@ static int radio_capabilities(PeachWmi *w, const unsigned char *p, size_t n)
                     if (type < 16 && rank[type] && (modes[i].phys & (modes[i].phys - 1)) && pdev > 1 && pdev < 4 &&
                         (!w->dual_valid || rank[type] > rank[w->dual_type])) {
                         w->dual_valid = 1; w->dual_mode = id; w->dual_type = type; w->dual_pdev = pdev;
+                        w->dual_lmac = u32(v + 200);
                     }
                 }
                 /* Explicit single-PHY mode, advertised by this firmware.
@@ -311,6 +315,63 @@ static int scan_event(PeachWmi *w, const unsigned char *p)
     else report(w, "WMI real scan event/reason", event, reason);
     return 0;
 }
+/*
+ * (HakiOS 2026-12-22) the channel a beacon says its network is on: the HT operation's primary channel, else the DS set's.
+ * A strong AP is heard on the channels next to its own as well, 50-60 dB weaker. 0: the beacon does not say.
+ */
+static unsigned beacon_home(const unsigned char *frame, unsigned bytes, unsigned frequency)
+{
+    unsigned ds = 0, ht = 0;
+    for (size_t pos = 36; pos + 2 <= bytes && pos + 2 + frame[pos + 1] <= bytes; pos += 2 + frame[pos + 1]) {
+        if (frame[pos] == 3 && frame[pos + 1] == 1) ds = frame[pos + 2];
+        if (frame[pos] == 61 && frame[pos + 1] >= 1) ht = frame[pos + 2];
+    }
+    unsigned channel = ht ? ht : ds;
+    if (frequency < 3000) return !channel || channel > 14 ? 0 : channel == 14 ? 2484 : 2407 + 5 * channel;
+    if (frequency < 5945) return channel < 32 || channel > 177 ? 0 : 5000 + 5 * channel;
+    return 0; /* 6 GHz says it elsewhere */
+}
+/* (Personal Hotspot) a frame for our access point -- to its address, or a probe request to everybody -- is kept for its loop */
+static int ap_wants(PeachWmi *w, const unsigned char *frame, unsigned fc, unsigned bytes)
+{
+    PeachWmiAp *a = &w->ap;
+    unsigned probe = (fc & 0xfc) == 0x40;
+    if ((fc & 0x4400) || bytes > PEACH_WMI_MGMT_BYTES || (u16(frame + 22) & 15)) return 0;
+    if (memcmp(frame + 4, a->mac, 6) && !(probe && (frame[4] & 1))) return 0;
+    /* probe requests leave room for the frames of those who join */
+    if (a->count >= (probe ? PEACH_WMI_AP_FRAMES / 2 : PEACH_WMI_AP_FRAMES)) { a->dropped++; return 1; }
+    PeachWmiMgmt *m = &a->frames[(a->head + a->count++) % PEACH_WMI_AP_FRAMES];
+    m->bytes = bytes; m->frequency = a->frequency; m->rssi = 0;
+    memcpy(m->frame, frame, bytes);
+    return 1;
+}
+/* (Personal Hotspot) the firmware's word on our access point's vdev: 1 it was */
+static int ap_event(PeachWmi *w, unsigned id, const unsigned char *p, unsigned len)
+{
+    PeachWmiAp *a = &w->ap;
+    if (!a->vdev) return 0;
+    if (id == 0x6001) {     /* WMI_PEER_STA_KICKOUT_EVENTID: the MAC, the reason */
+        if (len >= 12 && a->lost_count < 8) memcpy(a->lost[a->lost_count++], p + 4, 6);
+        return 1;
+    }
+    if (len < 4) return 0;
+    if (id == 0x6006 || id == 0x6007) {     /* the MAC, and in the first a status */
+        if (len < 12 || u32(p + 4) != a->vdev) return 0;
+        if (memcmp(p + 8, a->peer, 6)) return 1;    /* one waited for no longer */
+        if (id == 0x6006) { a->assoc_status = len >= 16 ? u32(p + 16) : 0; a->assoc_done = 1; }
+        else a->peer_gone = 1;
+        return 1;
+    }
+    if (u32(p + 4) != a->vdev) return 0;
+    if (id == 0x5002) { a->stopped = 1; return 1; }
+    if (id == 0x5003) {
+        if (len >= 24 && a->key_wait && !memcmp(p + 8, a->peer, 6) && u32(p + 16) == a->key_index) {
+            a->key_status = u32(p + 24); a->key_done = 1;
+        }
+        return 1;
+    }
+    return 0;
+}
 static void management_event(PeachWmi *w, const unsigned char *p, size_t n)
 {
     unsigned len = u32(p) & 0xffff;
@@ -319,17 +380,28 @@ static void management_event(PeachWmi *w, const unsigned char *p, size_t n)
     unsigned bytes = u32(p + 20), frequency = u32(p + 68);
     if (n - off < 4 || u32(p + off) >> 16 != 17 ||
         bytes > (u32(p + off) & 0xffff)) { bad(w); return; }
-    static unsigned reported;
+    static unsigned reported, other_pdev_reported;
+    unsigned rx_status = u32(p + 24), rx_pdev = u32(p + 64);
     if (reported < 3) {
         reported++;
-        report(w, "WMI RX mgmt status/pdev", u32(p + 24), u32(p + 64));
+        report(w, "WMI RX mgmt status/pdev", rx_status, rx_pdev);
         report(w, "WMI RX mgmt frequency/bytes", frequency, bytes);
     }
-    if (u32(p + 24) || u32(p + 64) != w->radio.pdev || bytes < 24) return;
+    if (frequency >= 4900) w->rx_mgmt_5g++;
+    if (rx_status) { w->rx_mgmt_bad_status++; return; }
+    if (bytes < 24) return;
+    if (rx_pdev != w->radio.pdev) {
+        w->rx_mgmt_other_pdev++;
+        if (other_pdev_reported < 4) {
+            other_pdev_reported++;
+            report(w, "WMI RX mgmt other pdev/MHz", rx_pdev, frequency);
+        }
+    }
     const unsigned char *frame = p + off + 4;
     unsigned fc = u16(frame);
     if (fc & 0x030f) return;
-    if (w->vdev_started && !w->vdev_stop_sent && frequency == w->vdev_frequency &&
+    if (w->ap.running && frequency == w->ap.frequency && ap_wants(w, frame, fc, bytes)) return;
+    if (rx_pdev == w->radio.pdev && w->vdev_started && !w->vdev_stop_sent && frequency == w->vdev_frequency &&
         !memcmp(frame + 16, w->vdev_bssid, 6) && !memcmp(frame + 10, w->vdev_bssid, 6) &&
         (!memcmp(frame + 4, w->mac, 6) || (frame[4] & 1))) {
         unsigned subtype = fc & 0xfc;
@@ -353,11 +425,15 @@ static void management_event(PeachWmi *w, const unsigned char *p, size_t n)
         }
     }
     if (!w->scan_active || !w->scan_sent || w->scan_finished || bytes < 36) return;
+    if (rx_pdev > 3) return;
     unsigned i;
     for (i = 0; i < w->channel_count && w->channels[i].frequency != frequency; i++) {}
-    if (i == w->channel_count) return;
+    if (i == w->channel_count) { w->rx_mgmt_no_chan++; return; }
     if ((fc & 3) || ((fc & 0xfc) != 0x80 && (fc & 0xfc) != 0x50) ||
-        (frame[16] & 1) || !memcmp(frame + 16, "\0\0\0\0\0\0", 6)) return;
+        (frame[16] & 1) || !memcmp(frame + 16, "\0\0\0\0\0\0", 6)) {
+        if (frequency >= 4900) w->rx_mgmt_not_beacon++;
+        return;
+    }
     const unsigned char *ssid = NULL;
     unsigned ssid_bytes = 0, dtim_period = 0;
     for (size_t pos = 36; pos < bytes;) {
@@ -376,7 +452,15 @@ static void management_event(PeachWmi *w, const unsigned char *p, size_t n)
         (w->scan_target_bssid_valid && memcmp(frame + 16, w->scan_target_bssid, 6)))) return;
     int rssi = (int32_t)u32(p + 48);
     if (rssi < -127 || rssi > 0) rssi = -128;
+    unsigned heard = frequency, home = beacon_home(frame, bytes, frequency), leaked = home && home != heard;
+    if (leaked) {
+        /* heard beside its own channel: a join on this one is never answered (3@305_5G: on 5180, taken for 5240) */
+        for (i = 0; i < w->channel_count && w->channels[i].frequency != home; i++) {}
+        if (i == w->channel_count) return; /* its own channel is not ours to use */
+        frequency = home;
+    }
     for (i = 0; i < w->bss_count && memcmp(w->bss[i].bssid, frame + 16, 6); i++) {}
+    if (i < w->bss_count && leaked && !w->bss[i].leaked) return; /* what its own channel said stands */
     if (i == w->bss_count) {
         if (i == PEACH_WMI_BSS_ENTRIES) {
             /* A full cache must not retain only the first scanned
@@ -392,7 +476,7 @@ static void management_event(PeachWmi *w, const unsigned char *p, size_t n)
     }
     PeachWmiBss *b = &w->bss[i];
     b->seen_us = w->htc->ops.now_us(w->htc->ops.context);
-    b->frequency = frequency; b->rssi = rssi;
+    b->frequency = frequency; b->rssi = rssi; b->leaked = leaked;
     memcpy(b->bssid, frame + 16, 6);
     if (ssid_bytes || !b->ssid_bytes) {
         b->ssid_bytes = ssid_bytes; memcpy(b->ssid, ssid, ssid_bytes);
@@ -422,10 +506,17 @@ void peach_wmi_receive(PeachWmi *w, const void *packet, size_t n)
     p += 4; n -= 4;
     unsigned tag = u32(p) >> 16, len = u32(p) & 0xffff;
     w->last_event = id; w->last_tag = tag;
+    if (ap_event(w, id, p, len)) return;
     switch (id) {
     case 0x4002: /* WMI_CHAN_INFO_EVENTID: initial scan RF evidence */
         if (tag != 38 || len < 56) { bad(w); return; }
-        if (w->scan_id == 0xa001) {
+        if (w->scan_stat_count < PEACH_WMI_SCAN_CHANNELS) {
+            w->scan_stats[w->scan_stat_count].frequency = (uint16_t)u32(p + 8);
+            w->scan_stats[w->scan_stat_count].rx_frames = u32(p + 36);
+            w->scan_stats[w->scan_stat_count].clear = u32(p + 20);
+            w->scan_stat_count++;
+        }
+        if (!peach_wmi_split_scan && w->scan_id == 0xa001) {
             report(w, "WMI channel MHz/error", u32(p + 8), u32(p + 4));
             report(w, "WMI channel RX frames/clear", u32(p + 36), u32(p + 20));
             report(w, "WMI channel cycles/noise", u32(p + 24), u32(p + 16));
@@ -679,7 +770,7 @@ static int allocate_memory(PeachWmi *w)
         PeachWmiMemory *m = &w->memory[i];
         unsigned units = m->units;
         if (m->flags & 1) units = VDEVS;
-        if (m->flags & 6) units = PEERS + 1; /* vendor includes target self peer */
+        if (m->flags & 6) units = PEERS_ASKED + 1; /* vendor includes target self peer */
         uint64_t unit = ((uint64_t)m->unit_size + 3) & ~3ull;
         uint64_t bytes = unit * units;
         if (!bytes || bytes > 0x2000000 || bytes > w->ops.iova_bytes) return bad(w);
@@ -713,8 +804,8 @@ static size_t build_init(PeachWmi *w)
     /* Indices include the TLV header. Appended optional fields stay zero;
      * no MLO, NAN, TDLS, IPA, monitor or accelerator features are enabled. */
 #define R(word, value) p32(p + 4 * (word), (value))
-    R(1, VDEVS); R(2, PEERS); R(3, VDEVS + 1); R(4, 1); R(5, 2);
-    R(6, 2 * (PEERS + VDEVS + 2)); R(7, 16);
+    R(1, VDEVS); R(2, PEERS_ASKED); R(3, VDEVS + 1); R(4, 1); R(5, 2);
+    R(6, 2 * (PEERS_ASKED + VDEVS + 2)); R(7, 16);
     R(8, w->radio.tx_chains); R(9, w->radio.rx_chains);
     R(10, 100); R(11, 100); R(12, 100); R(13, 40);
     R(14, 2); R(15, 1); R(16, 1); /* Ethernet decap, one scan, beacon miss */
@@ -726,6 +817,8 @@ static size_t build_init(PeachWmi *w)
          * beacon_tx_offload_max_vdev: with 0 there an access point's VDEV_CREATE makes the firmware assert */
         R(63, 2); R(73, 2); R(74, 1); R(81, 4); R(33, 3);
     }
+    /* (Personal Hotspot) its access point: beacons sent by the firmware, and active together with the station's vdev */
+    if (peach_wmi_ap_wanted) { R(33, 4); R(81, 4); }
     /* Native EAPOL uses TCL TX_NOTIFY=3. Its firmware path must first be
      * enabled by NOTIFY_FRAME_CONFIG_ENABLE (flags2 bit14), as in the
      * captured native INIT (0x013040e0) and wmi_copy_resource_config.
@@ -904,7 +997,9 @@ static int scan_channel(PeachWmi *w, unsigned frequency, unsigned band)
         const PeachWmiRegRule *rule = &r->rules[i];
         if (frequency - 10 < (rule->frequencies & 0xffff) || frequency + 10 > rule->frequencies >> 16)
             continue;
-        if ((rule->bandwidth_power & 0xffff) < 20 || (rule->flags & 0xffff) & ~15u) return 0;
+        /* Allow informational regulatory flag bits (>= bit 4, e.g. AUTO_BW / NO_160MHZ / INDOOR)
+         * since we configure 20 MHz passive scan channels and still enforce NO_OFDM / DFS below. */
+        if ((rule->bandwidth_power & 0xffff) < 20) return 0;
         unsigned p = (rule->bandwidth_power >> 16) & 255, a = rule->bandwidth_power >> 24;
         if (p > 127 || a > 127) return 0;
         if (p < power) power = p;
@@ -974,6 +1069,58 @@ static int create_scan_vdev(PeachWmi *w)
     report(w, "WMI vdev TX/RX Ethernet encapsulation submitted", 2, 2);
     return 0;
 }
+static int run_scan_pass(PeachWmi *w, const PeachWmiRegDomain *r, unsigned band_filter, unsigned want_stats)
+{
+    uint32_t freqs[PEACH_WMI_SCAN_CHANNELS];
+    unsigned count = 0;
+    for (unsigned i = 0; i < w->channel_count; i++) {
+        unsigned f = w->channels[i].frequency;
+        if (band_filter == 1 && f >= 4000) continue;
+        if (band_filter == 2 && f < 4000) continue;
+        freqs[count++] = f;
+    }
+    if (!count) return 0;
+    memset(w->command, 0, sizeof(w->command));
+    unsigned char *p = w->command + 4;
+    tlv(p, TAG_SCAN, 168); /* 43-word current vendor fixed struct, including header */
+    unsigned sequence = (w->scan_id + 1) & 0xfff;
+    w->scan_id = 0xa000 | (sequence ? sequence : 1); w->scan_requestor = 0xa001;
+    p32(p + 4, w->scan_id); p32(p + 8, w->scan_requestor);
+    p32(p + 16, 1); p32(p + 20, 0x7b); /* low priority, channel/start/completion/failures */
+    unsigned dwell = band_filter == 2 ? 180u : 130u;
+    p32(p + 24, dwell); p32(p + 28, dwell); /* passive dwell in ms */
+    p32(p + 48, 25); p32(p + 52, 15000);
+    p32(p + 60, 0x21 | (want_stats ? 0x10 : 0));
+    /* PASSIVE + FILTER_PROBE_REQ; request channel counters when asked. */
+    p32(p + 68, count);
+    p32(p + 72, 1); /* broadcast BSSID, as in ath12k_wmi_start_scan_init */
+    p += 172; tlv(p, TAG_U32, count * 4); p += 4;
+    for (unsigned i = 0; i < count; i++, p += 4) p32(p, freqs[i]);
+    tlv(p, 19, 0); p += 4; /* no SSID filter */
+    tlv(p, 19, 8); p += 4;
+    memset(p, 255, 6); p += 8; /* wmi_mac_addr broadcast; reserved bits zero */
+    const unsigned empty_tags[] = {17,18,17,19,19};
+    for (unsigned i = 0; i < sizeof(empty_tags) / sizeof(empty_tags[0]); i++, p += 4)
+        tlv(p, empty_tags[i], 0);
+    w->scan_active = 1; w->scan_sent = w->scan_started = w->scan_done = w->scan_finished = 0;
+    w->scan_reason = 0xff; w->scan_event = 0;
+    int err = send_command(w, 0x3001, (size_t)(p - w->command));
+    if (!err) w->scan_sent = 1;
+    uint64_t end = w->htc->ops.now_us(w->htc->ops.context) + 20000000;
+    while (!err && !w->scan_finished) {
+        err = progress(w);
+        if (!err && (!r->valid || r->generation != w->scan_reg_generation)) err = bad(w);
+        if (!err && !w->scan_finished && w->htc->ops.now_us(w->htc->ops.context) >= end)
+            err = w->error = PeachMhiTimeout;
+        if (!err && !w->scan_finished) w->htc->ops.sleep_us(w->htc->ops.context, 1000);
+    }
+    w->scan_active = w->scan_sent = 0;
+    if (err || !w->scan_done) {
+        w->scan_done = 0;
+        return err ? err : PeachWmiScanFailed;
+    }
+    return 0;
+}
 int peach_wmi_passive_scan(PeachWmi *w)
 {
     if (!w || w->phase != 2 || !w->ready || !w->radio.valid || w->radio.phy >= 3 ||
@@ -993,46 +1140,34 @@ int peach_wmi_passive_scan(PeachWmi *w)
     WTRY(w, configure_scan_channels(w));
     WTRY(w, create_scan_vdev(w));
     if (!r->valid || r->generation != w->scan_reg_generation) return bad(w);
-    memset(w->command, 0, sizeof(w->command));
     memset(w->bss, 0, sizeof(w->bss)); w->bss_count = w->bss_dropped = 0;
-    unsigned char *p = w->command + 4;
-    tlv(p, TAG_SCAN, 168); /* 43-word current vendor fixed struct, including header */
-    unsigned sequence = (w->scan_id + 1) & 0xfff;
-    w->scan_id = 0xa000 | (sequence ? sequence : 1); w->scan_requestor = 0xa001;
-    p32(p + 4, w->scan_id); p32(p + 8, w->scan_requestor);
-    p32(p + 16, 1); p32(p + 20, 0x7b); /* low priority, channel/start/completion/failures */
-    p32(p + 24, 120); p32(p + 28, 120); /* passive dwell in ms */
-    p32(p + 48, 25); p32(p + 52, 15000);
-    p32(p + 60, 0x21 | (w->scan_id == 0xa001 ? 0x10 : 0));
-    /* PASSIVE + FILTER_PROBE_REQ; request channel counters on the first scan. */
-    p32(p + 68, w->channel_count);
-    p32(p + 72, 1); /* broadcast BSSID, as in ath12k_wmi_start_scan_init */
-    p += 172; tlv(p, TAG_U32, w->channel_count * 4); p += 4;
-    for (unsigned i = 0; i < w->channel_count; i++, p += 4) p32(p, w->channels[i].frequency);
-    tlv(p, 19, 0); p += 4; /* no SSID filter */
-    tlv(p, 19, 8); p += 4;
-    memset(p, 255, 6); p += 8; /* wmi_mac_addr broadcast; reserved bits zero */
-    const unsigned empty_tags[] = {17,18,17,19,19};
-    for (unsigned i = 0; i < sizeof(empty_tags) / sizeof(empty_tags[0]); i++, p += 4)
-        tlv(p, empty_tags[i], 0);
-    w->scan_active = 1; w->scan_sent = w->scan_started = w->scan_done = 0;
-    w->scan_reason = 0xff; w->scan_event = 0;
-    int err = send_command(w, 0x3001, (size_t)(p - w->command));
-    if (!err) w->scan_sent = 1;
-    end = w->htc->ops.now_us(w->htc->ops.context) + 20000000;
-    while (!err && !w->scan_finished) {
-        err = progress(w);
-        if (!err && (!r->valid || r->generation != w->scan_reg_generation)) err = bad(w);
-        if (!err && !w->scan_finished && w->htc->ops.now_us(w->htc->ops.context) >= end)
-            err = w->error = PeachMhiTimeout;
-        if (!err && !w->scan_finished) w->htc->ops.sleep_us(w->htc->ops.context, 1000);
+    w->rx_mgmt_5g = w->rx_mgmt_other_pdev = w->rx_mgmt_bad_status = 0;
+    w->rx_mgmt_no_chan = w->rx_mgmt_not_beacon = 0;
+    unsigned want_stats = (w->scan_id == 0);
+    if (want_stats) w->scan_stat_count = 0;
+    int err;
+    if (peach_wmi_split_scan) {
+        err = run_scan_pass(w, r, 1, want_stats);
+        if (!err) err = run_scan_pass(w, r, 2, want_stats);
+    } else {
+        err = run_scan_pass(w, r, 0, want_stats);
     }
-    w->scan_active = w->scan_sent = 0;
-    if (err || !w->scan_done) {
+    if (err) {
         w->scan_done = 0; w->bss_count = 0;
-        return err ? err : PeachWmiScanFailed;
+        return err;
     }
     report(w, "WMI passive scan actual BSS/dropped", w->bss_count, w->bss_dropped);
+    {
+        unsigned n2g = 0, n5g = 0;
+        for (unsigned j = 0; j < w->bss_count; j++) {
+            if (w->bss[j].frequency < 4000) n2g++; else n5g++;
+        }
+        report(w, "WMI scan bands 2.4G/5G", n2g, n5g);
+        report(w, "WMI scan 5G mgmt/other_pdev", w->rx_mgmt_5g, w->rx_mgmt_other_pdev);
+        if (w->rx_mgmt_no_chan || w->rx_mgmt_bad_status || w->rx_mgmt_not_beacon)
+            report(w, "WMI scan drop no_chan/status_nonb", w->rx_mgmt_no_chan,
+                (w->rx_mgmt_bad_status << 16) | (w->rx_mgmt_not_beacon & 0xffff));
+    }
     return 0;
 }
 int peach_wmi_passive_scan_target(PeachWmi *w, const unsigned char *ssid, unsigned bytes,
@@ -1593,11 +1728,14 @@ int peach_wmi_extra_queue(PeachWmi *w, const void *packet, size_t bytes, unsigne
 {
     const unsigned char *frame = packet;
     const size_t all = PEACH_WMI_EXTRA_TX * PEACH_WMI_MGMT_TX_BYTES;
-    if (!w || !frame || !slot || vdev < 1 || vdev > 31 || !(w->pt_created & (1u << vdev)) || !w->vdev_started ||
-        w->vdev_stop_sent || bytes < 24 || bytes > PEACH_WMI_MGMT_TX_BYTES || (u16(frame) & 0x4300)) return PeachMhiInvalid;
+    if (!w || !frame || !slot || vdev < 1 || vdev > 31) return PeachMhiInvalid;
+    unsigned ap = w->ap.running && vdev == w->ap.vdev;      /* (it needs no station) */
+    if ((!ap && (!(w->pt_created & (1u << vdev)) || !w->vdev_started || w->vdev_stop_sent)) ||
+        bytes < 24 || bytes > PEACH_WMI_MGMT_TX_BYTES || (u16(frame) & 0x4300)) return PeachMhiInvalid;
     if (w->error) return w->error;
     const PeachWmiRegDomain *r = &w->regulatory[w->radio.phy];
-    if (!r->valid || r->generation != w->vdev_reg_generation) return bad(w);
+    if (ap && !r->valid) return PeachMhiInvalid;
+    if (!ap && (!r->valid || r->generation != w->vdev_reg_generation)) return bad(w);
     if (!w->extra_dma.bytes) {
         WTRY(w, w->ops.allocate(w->ops.context, all, &w->extra_dma));
         PeachMhiDma d = w->extra_dma;
@@ -1625,6 +1763,234 @@ int peach_wmi_extra_done(PeachWmi *w, unsigned slot)
     if (!w || slot >= PEACH_WMI_EXTRA_TX || w->extra_tx[slot].state != 2) return -1;
     w->extra_tx[slot].state = 0;
     return (int)w->extra_tx[slot].status;
+}
+/*
+ * (Personal Hotspot) the access point: vdev create, its own peer, start on the channel, a beacon template, up -- then a peer, its
+ * receive queues, its association, its key and its authorization for each client. Layouts and order as ath12k's (wmi.c, mac.c).
+ */
+int peach_wmi_ap_channel(const PeachWmi *w, unsigned frequency)
+{
+    for (unsigned i = 0; w && i < w->channel_count; i++)
+        if (w->channels[i].frequency == frequency)
+            /* the rule's flags (scan_channel): off, passive only, no OFDM, radar: none of them where we speak first */
+            return !(w->channels[i].flags & 15);
+    return 0;
+}
+static int ap_param(PeachWmi *w, unsigned param, unsigned value)
+{
+    memset(w->command, 0, 20); tlv(w->command + 4, 95, 12);
+    p32(w->command + 8, w->ap.vdev); p32(w->command + 12, param); p32(w->command + 16, value);
+    WTRY(w, send_command(w, 0x5008, 20));
+    return 0;
+}
+static int ap_peer_create(PeachWmi *w, const unsigned char mac[6])
+{
+    memset(w->command, 0, 40); tlv(w->command + 4, TAG_PEER_CREATE, 28);
+    p32(w->command + 8, w->ap.vdev); peer_mac(w->command + 12, mac); tlv(w->command + 36, TAG_ARRAY, 0);
+    w->pt_peer = 0;
+    WTRY(w, send_command(w, 0x6001, 40));
+    int said = service(w, 234) ? extra_wait(w, 1000000, &w->pt_peer, 0) : 0;
+    return said == PeachMhiTimeout ? 0 : said;      /* (some firmwares never confirm it: its peer map says it) */
+}
+int peach_wmi_ap_start(PeachWmi *w, unsigned vdev, const unsigned char mac[6], const PeachWmiApSetup *s)
+{
+    PeachWmiAp *a = w ? &w->ap : NULL;
+    if (!w || !mac || !s || !peach_wmi_ap_wanted || vdev < 1 || vdev >= peach_wmi_vdevs || a->running || !w->vdev_sent ||
+        w->scan_active || w->vdev_started || (w->pt_created & (1u << vdev) && !a->created) || (mac[0] & 1) || !s->ssid_bytes ||
+        s->ssid_bytes > 32 || !peach_wmi_ap_channel(w, s->frequency) || (a->created && memcmp(a->mac, mac, 6)))
+        return PeachMhiInvalid;
+    if (w->error) return w->error;
+    const PeachWmiScanChannel *c = NULL;
+    for (unsigned i = 0; i < w->channel_count; i++)
+        if (w->channels[i].frequency == s->frequency) { c = &w->channels[i]; break; }
+    if (!c) return PeachMhiInvalid;
+    if (!a->created) {
+        memset(a, 0, sizeof(*a)); a->vdev = vdev; memcpy(a->mac, mac, 6);
+        /* the station's create (create_scan_vdev), type access point */
+        memset(w->command, 0, sizeof(w->command));
+        unsigned char *p = w->command + 4;
+        tlv(p, TAG_VDEV, 48); p32(p + 4, vdev); p32(p + 8, PeachWmiAccessPoint);
+        peer_mac(p + 16, mac); p32(p + 24, 2);
+        p += 52; tlv(p, TAG_ARRAY, 32); p += 4;
+        for (unsigned band = 1; band <= 2; band++, p += 16) {
+            unsigned streams = !!(w->radio.bands & band);
+            if (streams && s->streams == 2) streams = 2;
+            tlv(p, TAG_STREAMS, 12); p32(p + 4, band - 1); p32(p + 8, streams); p32(p + 12, streams);
+        }
+        tlv(p, TAG_ARRAY, 0); p += 4;
+        WTRY(w, send_command(w, 0x5001, (size_t)(p - w->command)));
+        a->created = 1; w->pt_created |= 1u << vdev; w->pt_step = 1;
+        ETRY(extra_wait(w, 100000, NULL, 0));
+        ETRY(ap_param(w, 0x30, 2)); ETRY(ap_param(w, 0x5b, 2));     /* Ethernet both ways, as the station's */
+        /* a client heard nothing from: asked after 4 minutes, given up after 5 */
+        ETRY(ap_param(w, 40, 240)); ETRY(ap_param(w, 41, 270)); ETRY(ap_param(w, 42, 300));
+        w->pt_step = 3;
+        ETRY(ap_peer_create(w, mac));
+    }
+    memset(w->command, 0, sizeof(w->command));
+    unsigned char *p = w->command + 4;
+    unsigned streams = s->streams == 2 ? 2 : 1;
+    tlv(p, TAG_START, 136); p32(p + 4, vdev);
+    p32(p + 12, 100); p32(p + 16, 1);
+    p32(p + 20, s->hidden ? 1 : 0);
+    p32(p + 24, s->ssid_bytes); memcpy(p + 28, s->ssid, s->ssid_bytes);
+    p32(p + 76, streams); p32(p + 80, streams); p32(p + 132, 1); p32(p + 136, 1);
+    p += 140; tlv(p, TAG_CHANNEL, 24); p32(p + 4, c->frequency); p32(p + 8, c->frequency);
+    /* 11NG_HT20 5, 11NA_HT20 4, 11G 1, 11A 0; bit 11: HT allowed */
+    p32(p + 16, s->ht ? (c->frequency < 2500 ? 5u : 4u) | 1u << 11 : c->frequency < 2500 ? 1u : 0u);
+    p32(p + 20, c->power << 8 | c->power << 16);
+    p32(p + 24, c->antenna | c->power << 8); p += 28;
+    for (unsigned i = 0; i < 3; i++, p += 4) tlv(p, TAG_ARRAY, 0);
+    w->pt_answered = 0; w->pt_status = 0xffffffffu; w->pt_step = 4;
+    WTRY(w, send_command(w, 0x5003, (size_t)(p - w->command)));
+    ETRY(extra_wait(w, 3000000, &w->pt_answered, 0));
+    if (w->pt_status) return PeachMhiDeviceError;
+    a->frequency = c->frequency; a->pdev = w->pt_pdev; a->head = a->count = a->lost_count = 0; a->running = 1; w->pt_step = 5;
+    report(w, "WMI access point started MHz/pdev", c->frequency, w->pt_pdev);
+    return 0;
+}
+int peach_wmi_ap_beacon(PeachWmi *w, const void *frame, size_t bytes, unsigned tim)
+{
+    if (!w || !frame || !w->ap.running || bytes < 36 || bytes > 1024 || tim >= bytes) return PeachMhiInvalid;
+    if (w->error) return w->error;
+    unsigned padded = (unsigned)(bytes + 3) & ~3u;
+    memset(w->command, 0, sizeof(w->command));
+    unsigned char *p = w->command + 4;
+    /* wmi_bcn_tmpl_cmd (14 words), wmi_bcn_prb_info (capabilities, ERP), the frame */
+    tlv(p, 103, 52); p32(p + 4, w->ap.vdev); p32(p + 8, tim); p32(p + 12, (uint32_t)bytes); p += 56;
+    tlv(p, 105, 8); p += 12;
+    tlv(p, 17, padded); memcpy(p + 4, frame, bytes); p += 4 + padded;
+    WTRY(w, send_command(w, 0x7003, (size_t)(p - w->command)));
+    return 0;
+}
+int peach_wmi_ap_up(PeachWmi *w)
+{
+    if (!w || !w->ap.running) return PeachMhiInvalid;
+    if (w->error) return w->error;
+    return extra_vdev_up(w, w->ap.vdev, w->ap.mac);
+}
+int peach_wmi_ap_stop(PeachWmi *w)
+{
+    if (!w || !w->ap.running) return PeachMhiInvalid;
+    if (w->error) return w->error;
+    w->ap.running = 0; w->ap.stopped = 0;
+    memset(w->command, 0, 12); tlv(w->command + 4, TAG_STOP, 4); p32(w->command + 8, w->ap.vdev);
+    WTRY(w, send_command(w, 0x5006, 12));
+    ETRY(extra_wait(w, 3000000, &w->ap.stopped, 0));
+    memset(w->command, 0, 12); tlv(w->command + 4, 94, 4); p32(w->command + 8, w->ap.vdev);
+    WTRY(w, send_command(w, 0x5007, 12));
+    return 0;
+}
+static int ap_mapped(PeachWmi *w, const PeachHtt *h, const unsigned char mac[6], unsigned wanted)
+{
+    uint64_t end = w->htc->ops.now_us(w->htc->ops.context) + 3000000;
+    while (!!peach_htt_peer(h, w->ap.vdev, mac) != wanted) {
+        WTRY(w, progress(w));
+        if (w->htc->ops.now_us(w->htc->ops.context) >= end) return PeachMhiTimeout;
+        w->htc->ops.sleep_us(w->htc->ops.context, 1000);
+    }
+    return 0;
+}
+static int ap_client(PeachWmi *w, const PeachHtt *h, const unsigned char mac[6], const PeachWmiAssociation *a, unsigned listen,
+                     PeachMhiDma queues)
+{
+    ETRY(ap_peer_create(w, mac));
+    ETRY(ap_mapped(w, h, mac, 1));
+    w->ops.barrier(w->ops.context);
+    for (unsigned tid = 0; tid <= 16; tid++) {
+        if (!a->qos && tid && tid != 16) continue;
+        uint64_t at = queues.iova + tid * 512u;
+        memset(w->command, 0, 44); tlv(w->command + 4, TAG_PEER_QUEUE, 36);
+        p32(w->command + 8, w->ap.vdev); peer_mac(w->command + 12, mac); p32(w->command + 20, tid);
+        p32(w->command + 24, (uint32_t)at); p32(w->command + 28, (uint32_t)(at >> 32));
+        p32(w->command + 32, tid); p32(w->command + 36, 1); p32(w->command + 40, 1);
+        WTRY(w, send_command(w, 0x6013, 44));
+        if (tid == 7) tid = 15;     /* (the management TIDs are not ours) */
+    }
+    /* peach_wmi_peer_assoc's layout, for a client of ours: legacy, or HT20 */
+    memset(w->command, 0, sizeof(w->command));
+    unsigned char *p = w->command + 4;
+    unsigned two = w->ap.frequency < 2500, ht = a->ht && a->qos && a->ht_rate_count;
+    tlv(p, TAG_ASSOC, 276); peer_mac(p + 4, mac); p32(p + 12, w->ap.vdev);
+    p32(p + 16, 1); p32(p + 20, a->aid);
+    p32(p + 24, (a->protected_network ? 0x14 : 1) | (a->qos ? 2u : 0) | (ht ? 0x1000u : 0));
+    p32(p + 28, a->capabilities); p32(p + 32, listen); p32(p + 52, ht && a->ht_nss == 2 ? 2 : 1);
+    if (ht) {
+        p32(p + 36, a->ht_caps); p32(p + 40, a->ht_max_mpdu); p32(p + 44, a->ht_density);
+        p32(p + 48, a->ht_rate_caps); p32(p + 76, a->ht_rate_count);
+    }
+    unsigned fast = 0;
+    for (unsigned i = 0; i < a->rate_count; i++) fast |= (a->rates[i] & 127) > 22 || (a->rates[i] & 127) == 12 || (a->rates[i] & 127) == 18;
+    p32(p + 60, ht ? (two ? 5 : 4) : two ? (fast ? 1 : 2) : 0); p32(p + 72, a->rate_count);
+    p32(p + 172, a->protected_network ? 11 : 1);
+    p32(p + 252, ht && a->ht_nss == 2 ? 2 : 1);
+    p += 280; unsigned padded = (a->rate_count + 3) & ~3u;
+    tlv(p, 17, padded); memcpy(p + 4, a->rates, a->rate_count); p += 4 + padded;
+    padded = ht ? (a->ht_rate_count + 3) & ~3u : 0;
+    tlv(p, 17, padded); if (ht) memcpy(p + 4, a->ht_rates, a->ht_rate_count); p += 4 + padded;
+    tlv(p, TAG_VHT_RATES, 20); p += 24;
+    for (unsigned i = 0; i < 5; i++, p += 4) tlv(p, TAG_ARRAY, 0);
+    w->ap.assoc_done = 0; w->ap.assoc_status = 0; memcpy(w->ap.peer, mac, 6);
+    WTRY(w, send_command(w, 0x6005, (size_t)(p - w->command)));
+    if (service(w, 79)) ETRY(extra_wait(w, 3000000, &w->ap.assoc_done, 0));
+    return w->ap.assoc_status ? PeachMhiDeviceError : 0;
+}
+int peach_wmi_ap_client(PeachWmi *w, const PeachHtt *h, const unsigned char mac[6], const PeachWmiAssociation *a, unsigned listen,
+                        PeachMhiDma queues)
+{
+    if (!w || !h || !mac || !a || !w->ap.running || (mac[0] & 1) || !memcmp(mac, w->ap.mac, 6) || a->aid < 1 || a->aid > 2007 ||
+        !a->rate_count || a->rate_count > sizeof(a->rates) || a->ht_rate_count > sizeof(a->ht_rates) || !queues.bytes ||
+        !queues.iova || (queues.iova & 127) || queues.capacity < 16 * 512 + 128 ||
+        queues.iova + 16 * 512 + 128 > 0x100000000ull || peach_htt_peer(h, w->ap.vdev, mac)) return PeachMhiInvalid;
+    if (w->error || h->error) return w->error ? w->error : h->error;
+    int err = ap_client(w, h, mac, a, listen, queues);
+    if (err && !w->error) (void)peach_wmi_ap_client_gone(w, h, mac);
+    return err;
+}
+int peach_wmi_ap_key(PeachWmi *w, const unsigned char mac[6], unsigned group, unsigned index, const unsigned char key[16])
+{
+    if (!w || !mac || !key || !w->ap.running || group > 1 || index > 3) return PeachMhiInvalid;
+    if (w->error) return w->error;
+    memset(w->command, 0, 128);
+    unsigned char *out = w->command + 4;
+    tlv(out, TAG_KEY, 100); p32(out + 4, w->ap.vdev); peer_mac(out + 8, mac);
+    p32(out + 16, index); p32(out + 20, group); p32(out + 24, 4);
+    p32(out + 84, 16); tlv(out + 104, 17, 16); memcpy(out + 108, key, 16);
+    w->ap.key_wait = 1; w->ap.key_done = w->ap.key_status = 0; w->ap.key_index = index; memcpy(w->ap.peer, mac, 6);
+    int err = send_command(w, 0x5009, 128);
+    memset(w->command, 0, 128);
+    if (err) return w->error = err;
+    err = extra_wait(w, 3000000, &w->ap.key_done, 0);
+    w->ap.key_wait = 0;
+    return err ? err : w->ap.key_status ? PeachMhiDeviceError : 0;
+}
+int peach_wmi_ap_authorize(PeachWmi *w, const unsigned char mac[6], unsigned secured)
+{
+    if (!w || !mac || !w->ap.running) return PeachMhiInvalid;
+    if (w->error) return w->error;
+    memset(w->command, 0, 28); tlv(w->command + 4, 100, 20);
+    p32(w->command + 8, w->ap.vdev); peer_mac(w->command + 12, mac); p32(w->command + 20, 3); p32(w->command + 24, secured ? 1 : 2);
+    WTRY(w, send_command(w, 0x6004, 28));
+    return 0;
+}
+int peach_wmi_ap_client_gone(PeachWmi *w, const PeachHtt *h, const unsigned char mac[6])
+{
+    if (!w || !h || !mac || !w->ap.running) return PeachMhiInvalid;
+    if (w->error) return w->error;
+    memset(w->command, 0, 24); tlv(w->command + 4, TAG_PEER_DELETE, 12);
+    p32(w->command + 8, w->ap.vdev); peer_mac(w->command + 12, mac); tlv(w->command + 20, TAG_ARRAY, 0);
+    w->ap.peer_gone = 0; memcpy(w->ap.peer, mac, 6);
+    WTRY(w, send_command(w, 0x6002, 24));
+    if (service(w, 92)) ETRY(extra_wait(w, 3000000, &w->ap.peer_gone, 0));
+    return ap_mapped(w, h, mac, 0);
+}
+int peach_wmi_ap_frame(PeachWmi *w, PeachWmiMgmt *out)
+{
+    if (!w || !out) return PeachMhiInvalid;
+    if (!w->ap.count) return PeachWmiNoFrame;
+    *out = w->ap.frames[w->ap.head];
+    w->ap.head = (w->ap.head + 1) % PEACH_WMI_AP_FRAMES; w->ap.count--;
+    return 0;
 }
 int peach_wmi_install_ccmp(PeachWmi *w, const PeachHtt *h, unsigned group, unsigned index,
                            const unsigned char key[16], uint64_t rsc)

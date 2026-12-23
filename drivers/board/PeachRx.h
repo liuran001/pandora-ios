@@ -21,6 +21,7 @@ typedef struct {
     /* (HakiOS 2026-12-08) A-MSDU member: 0 a whole MPDU, 1 the first MSDU of several, 2 a middle one, 3 the last */
     unsigned amsdu;
     uint32_t key_word;      /* the header's word key_index is from */
+    unsigned vdev;          /* 0 the station's; else the hotspot's (peach_rx_ap_vdev) */
 } PeachRxInfo;
 typedef int (*PeachReceive)(void *, const void *, size_t, const PeachRxInfo *);
 
@@ -68,6 +69,7 @@ typedef struct {
 } PeachRx;
 extern unsigned peach_rx_accept_aggregated;
 extern unsigned peach_rx_awdl;
+extern unsigned peach_rx_ap_vdev;       /* (Personal Hotspot) its vdev while it runs: its clients' packets are taken too */
 
 /* One worker; no transient allocation. Queue descriptors are unbound until
  * peer setup. Initial non-BA queues have PN disabled: protected peers need

@@ -93,6 +93,12 @@ REC_TAGS = [(0xc0000005, [1]),                  # DEVICE_HW_ENDPOINT_TX: 1 chann
             (0xc0000007, [0])]                  # TAG_MUTE: off
 if NAME == 'rec':
     CKV, TAGS = REC_CKV, REC_TAGS
+# (2026-12-22) what is opened beside a call's graphs (drivers/board/voice_rec.h): icr / icr2, the call's record subgraph (its
+# TAG_STREAM_MUX_DEMUX: 3 = uplink and downlink on two channels), and icm, a playback into the uplink
+if NAME in ('icr', 'icr2'):
+    WHAT, CKV, TAGS = 'call record', {}, [(0xc0000027, [3])]
+if NAME == 'icm':
+    WHAT, CKV, TAGS = 'playback into a call\'s uplink', {0xa4000000: 0}, []
 
 # the MODULE_ID_DATA_LOGGING instances (0x0700101a): their PCM goes to Qualcomm's diag logging, which nothing here
 # reads; with them on, the DSP went down in the stream's second container (0x40c2's) once samples came (2026-10-31)

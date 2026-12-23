@@ -59,6 +59,31 @@ hakios_board(void)
 	return found;
 }
 
+/*
+ * (2026-12-21) The Wi-Fi radio's board data file that the phone's Android sends it (its IPC log: "peach/bd_p2.elf"),
+ * named after Xiaomi's project: popsicle is P2 (its battery P2_7500mah, its panel "p2 42 02 0a"), pandora Q200
+ * (Q200_6300mah, "q200 42 02 0a"). arrange-phone-files.py copies both into fw/.
+ */
+/* the board is NAME (/chosen/darwin-board): for the few drivers that do not include board.h */
+bool
+hakios_board_named(const char *name)
+{
+	const struct hakios_board *board = hakios_board();
+
+	return board != NULL && board->name != NULL && name != NULL && strcmp(board->name, name) == 0;
+}
+
+const char *
+hakios_peach_board_file(void)
+{
+	const struct hakios_board *board = hakios_board();
+
+	if (board != NULL && board->name != NULL && strcmp(board->name, "pandora") == 0) {
+		return "bd_q200.elf";
+	}
+	return "bd_p2.elf";
+}
+
 bool
 hakios_board_has(uint32_t feature)
 {

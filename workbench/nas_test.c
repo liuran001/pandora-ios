@@ -11,6 +11,10 @@
 #include "fakekernel.h"
 #include "board/nas.c"
 
+/* (what a client keeps beside the state: one SIM's, the first's, a scenario being a process of its own) */
+static struct hakios_nas_track track;
+#define hakios_nas_apply(state, frame, length) hakios_nas_apply(state, &track, frame, length)
+
 static int failures;
 #define CHECK(cond, ...) do { if (!(cond)) { failures++; fprintf(stderr, "FAIL %s:%d: %s: ", __FILE__, __LINE__, #cond); \
 	fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); } } while (0)

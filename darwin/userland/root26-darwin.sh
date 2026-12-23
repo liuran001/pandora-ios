@@ -73,7 +73,7 @@ pac_strip "$OBJ/jbsetup"
 "$LDID" -S"$RN/../components/tweaks/jbsetup.entitlements" "$OBJ/jbsetup"
 # the IPA installer's root daemon (components/installer/installerd.m, built in 11-24 -- was Enable Installer's helper on
 # 16.5): job com.ioshyper.installerd below; the Home Screen's "+" asks it through its socket (libhakios-installer)
-$DYN -fobjc-arc -framework Foundation -lz -o "$OBJ/installerd" "$RN/../components/installer/installerd.m"
+$DYN -fobjc-arc -framework Foundation -framework Security -lz -o "$OBJ/installerd" "$RN/../components/installer/installerd.m"
 pac_strip "$OBJ/installerd"
 "$LDID" -S"$RN/../components/installer/installerd.entitlements" "$OBJ/installerd"
 # (popsicle) the rear screen's painter (components/rear/reard.m; kernel drivers/board/rear.c): job com.ioshyper.reard
@@ -130,6 +130,10 @@ cp "$OBJ/locsim" "$T/bin/locsim"
 cp "$OBJ/faceunlockd" "$T/bin/faceunlockd"
 cp "$OBJ/bluetool" "$T/bin/bluetool"
 cp "$OBJ/icloud_label" "$T/bin/icloud_label"
+if [ ! -f "$OBJ/hakios-anisetted" ] && [ -f "$XNUDEPS/external/anisetted/build-apple-auth-arm64e/libapple_auth_adi.a" ] && [ -f "$XNUDEPS/external/anisetted/build-mbedtls-arm64e/library/libmbedcrypto.a" ]; then
+	bash "$RN/../external/anisetted/build.sh"
+fi
+[ -f "$OBJ/hakios-anisetted" ] && cp "$OBJ/hakios-anisetted" "$T/bin/hakios-anisetted"
 mkdir -p "$T/lib/RearDisplayModule.bundle"
 cp "$OBJ/RearDisplayModule" "$T/lib/RearDisplayModule.bundle/RearDisplayModule"
 python3 -c "import plistlib,sys; plistlib.dump({'CFBundleIdentifier':'com.ioshyper.controlcenter.rear','CFBundleName':'RearDisplayModule','CFBundleDisplayName':'Rear Display','CFBundleExecutable':'RearDisplayModule','CFBundlePackageType':'BNDL','CFBundleInfoDictionaryVersion':'6.0','CFBundleShortVersionString':'1.0','CFBundleVersion':'1','CFBundleSupportedPlatforms':['iPhoneOS'],'MinimumOSVersion':'16.0','NSPrincipalClass':'HKRearModule','UIDeviceFamily':[1]}, open(sys.argv[1],'wb'), fmt=plistlib.FMT_BINARY)" "$T/lib/RearDisplayModule.bundle/Info.plist"
@@ -139,7 +143,7 @@ python3 -c "import plistlib,sys; plistlib.dump({'CFBundleIdentifier':'com.ioshyp
 for p in dropbear scp sh; do
 	[ -f "$OBJ/$p" ] && cp "$OBJ/$p" "$T/bin/$p"
 done
-if [ -z "$SHARE" ] && [ -d "$OBJ/ssh-keys" ] && [ -f "$T/bin/dropbear" ]; then
+if { [ -z "$SHARE" ] || [ -n "${INCLUDE_SSH:-}" ]; } && [ -d "$OBJ/ssh-keys" ] && [ -f "$T/bin/dropbear" ]; then
 	mkdir -p "$T/etc/ssh"
 	cp "$OBJ/ssh-keys/authorized_keys" "$OBJ/ssh-keys/dropbear_ed25519_host_key" "$T/etc/ssh/"
 	chmod 700 "$T/etc/ssh"
@@ -200,6 +204,7 @@ printf 'd\t700\t501\t501\t/private/var/mobile/tmp\n' >> "$T/etc/var.skel"
 # user mobile and cannot make a directory in /private/var/db, so the cache went to /private/var/tmp, which launchd's
 # dirs_cleaner empties at every boot: 380 pipelines, 9 s of compiling on the window server's path, at every boot
 printf 'd\t700\t501\t501\t/private/var/db/m2v\n' >> "$T/etc/var.skel"
+printf 'd\t755\t0\t0\t/private/var/db/hakios-auth\nd\t700\t501\t501\t/private/var/mobile/Library/ApplePushService\n' >> "$T/etc/var.skel"
 # the libraries the kernel inserts (kern.exec_inject, set by init): LIBRARY NAME..., one line each; @apps is
 # every application (below)
 cat > "$T/etc/inject.conf" <<'CONF'
@@ -371,6 +376,11 @@ echo "  job com.ioshyper.locsim"
 # Face ID's engine (components/faceid/faceunlockd.m): SCAN / ENROLL for SpringBoard and Settings only, root, the front camera
 cp "$RN/../components/faceid/com.ioshyper.faceunlockd.plist" "$J/com.ioshyper.faceunlockd.plist"
 echo "  job com.ioshyper.faceunlockd"
+# On-device clean-room loopback Anisette-v3 daemon (127.0.0.1:6969, lazy provision on first request)
+if [ -f "$OBJ/hakios-anisetted" ]; then
+	cp "$RN/../components/apple-id/com.ioshyper.anisetted.plist" "$J/com.ioshyper.anisetted.plist"
+	echo "  job com.ioshyper.anisetted"
+fi
 # (popsicle) Bluetooth. com.apple.BlueTool runs ours: for a controller on a UART bluetoothd asks BlueTool to run the scripts
 # "boot", "init" and "deepsleep" (read in 24A437's: 0x1004d32a4, 0x1004d4150, 0x1004d4218), and Apple's knows Apple's chips only.
 # bluetoothd is kept alive as Apple's job says (mkjobs.py takes it out): it ends with status 0 where there is no Bluetooth,
@@ -462,6 +472,14 @@ for job in com.apple.ScreenTimeAgent com.apple.airplayd com.apple.PerfPowerServi
     com.apple.fileindexerd com.apple.SafariBookmarksSyncAgent com.apple.safetyalertsd com.apple.security.cryptexd; do
 	rm -f "$J/$job.plist" && echo "  no job $job"
 done
+# Settings > Battery (2026-12-22): the page's data is the power log's, which only PerfPowerServices writes; without it the page
+# turns for ever. Its busy loop was a search for an SMC's keys, stopped by libhakios-battery.dylib (components/power/battery_page.m).
+# Its job is not one of these, which are the system image's: it is in this image, and "jbsetup job" hands it to launchd only with
+# the boot-arg powerlog=1 (below, beside bootpd's).
+PERFPOWER=$IOS/rootfs/System/Library/LaunchDaemons/com.apple.PerfPowerServices.plist
+if [ "$IOS_MAJOR" -ge 27 ] && [ -f "$OBJ/libhakios-battery.dylib" ] && [ -f "$PERFPOWER" ]; then
+	echo "/hakios/lib/libhakios-battery.dylib PerfPowerServices powerlogHelperd Preferences" >> "$T/etc/inject.conf"
+fi
 # The last migration: the first generation's var/ says 20F66 (16.5), so iOS 26 took itself for just updated
 # and ran DataMigrator, a progress bar on the screen in place of the lock screen. It is this build's own.
 #
@@ -645,6 +663,11 @@ echo "/hakios/lib/libhakios-backlight.dylib SpringBoard" >> $T/etc/inject.conf
 # hw.backlight; backboardd for CoreBrightness's own side (src: components/brightness/inject_brightness.c). It does
 # nothing where the kernel has no backlight (boot-arg backlight=0).
 echo "/hakios/lib/libhakios-brightness.dylib SpringBoard backboardd Preferences" >> $T/etc/inject.conf
+# What the window server draws the screen in: half floats for P3 colours and light above white (src: components/compat/
+# deep_frame.c). It does nothing without boot-arg hdr=N. Only when it is there (backboardd would not start without it).
+if [ -f "$OBJ/libhakios-deepframe.dylib" ]; then
+	echo "/hakios/lib/libhakios-deepframe.dylib backboardd" >> $T/etc/inject.conf
+fi
 # Settings > General > iPhone Storage: what its daemon asks APFS for, answered from the file system (src:
 # components/storage/storage_sizes.c)
 echo "/hakios/lib/libhakios-storage.dylib spaceattributiond" >> $T/etc/inject.conf
@@ -663,6 +686,10 @@ echo "/hakios/lib/libhakios-files.dylib Files com.apple.DocumentManager.Service"
 # locationd: its Mescal signer refused before it asks fairplayd, which never answers here and would hold one of
 # locationd's silos, and every client behind it, for good (src: components/location/inject_locationd.c)
 echo "/hakios/lib/liblocationd-silo.dylib locationd" >> $T/etc/inject.conf
+# Maps widget (GeneralMapsWidget): in-process snapshot rendering when boot-arg maps_widget=1 is set (components/maps/inject_maps_widget.m)
+if [ -f "$OBJ/libhakios-mapswidget.dylib" ]; then
+	echo "/hakios/lib/libhakios-mapswidget.dylib GeneralMapsWidget" >> $T/etc/inject.conf
+fi
 # wifid: Wallet's Wi-Fi passes answered as none without passd, which never answers here and held auto-join (components/wifi/inject_wifid.c, 12-08)
 echo "/hakios/lib/libhakios-wifid.dylib wifid" >> $T/etc/inject.conf
 # STOREFRONT=1: the App Store's SAP (Mescal) signature from the host's sapd, and a storefront answered, so the
@@ -675,8 +702,9 @@ STOREFRONT=${STOREFRONT-1}   # (ios-hyper: on by default)
 # STORE_COUNTRY: the App Store storefront number of your Apple ID's country (143441 United States; Apple lists them)
 STORE_COUNTRY=${STORE_COUNTRY:-143441}
 # (ios-hyper) the storefront as the App Store sends it: the country's number, then its language and the device kind
-# ("-1,29": English, iPhone), as the developer's phone has it; a full value (with a "-") is taken as it is
-case $STORE_COUNTRY in *-*) ;; *) STORE_COUNTRY=$STORE_COUNTRY-1,29;; esac
+# ("-1,29": US English, iPhone; "-2,29", British English, is what Apple's server answers for Turkey, China and Russia); a full
+# value (with a "-") is taken as it is
+case $STORE_COUNTRY in *-*) ;; 143441) STORE_COUNTRY=$STORE_COUNTRY-1,29;; *) STORE_COUNTRY=$STORE_COUNTRY-2,29;; esac
 STORE_CONF=${STORE_CONF-"HAKIOS_MAKE_TYPES=1;HAKIOS_FAKE_MEDIA_TOKEN=1;HAKIOS_NO_APPSSO=1;HAKIOS_FIX_ICONS=1;HAKIOS_UNLOCKED=1;HAKIOS_STOREFRONT=$STORE_COUNTRY;HAKIOS_TODAY_URL=1;HAKIOS_BAG_LOG=1;HAKIOS_DUMP_CATALOG=1;HAKIOS_FORCE_REACHABLE=1;HAKIOS_RESIDENT_INVALID=1;HAKIOS_JS_PROBE=1;HAKIOS_KILL_JETPACKD=1;HAKIOS_FAKE_FLAG_SYNC=1;HAKIOS_NO_LOADURL_METRICS=1;HAKIOS_NO_FAIRPLAYD=1;HAKIOS_HEIC_TO_JPEG=1;HAKIOS_REAL_GET=1;HAKIOS_NET_TIMES=0"}
 if [ -n "${STOREFRONT:-}" ]; then
 	if [ -n "${STORE_FROM_VAR:-}" ]; then
@@ -701,23 +729,33 @@ if [ -n "${STOREFRONT:-}" ]; then
 		printf 'f\t644\t0\t0\t/private/var/hakios-store.conf\t/var/hakios-store.conf\n' >> $T/etc/var.skel
 	fi
 fi
-# SIGNIN=1: and the keychain class that Apple ID sign-in cannot store here (components/apple-id/src/inject_kc.c). Apart
-# from a sign-in it changes nothing, so it is its own knob.
+# SIGNIN=1 put libhakios-kc.dylib (components/apple-id/src/inject_kc.c) into akd and accountsd. Not any more: it was a
+# diagnostic of 16.5's, and it writes the bodies of the sign-in to a file, sends them to a fixed address of the local
+# network in the clear, and takes Apple's sign-in server through a plain HTTP proxy there. What it was for, the keychain
+# class, is boot-arg apple_kc=1 of libhakios-applecompat.dylib below.
 if [ -n "${SIGNIN:-}" ]; then
-	echo "/hakios/lib/libhakios-kc.dylib akd accountsd" >> $T/etc/inject.conf
+	echo "root26-darwin.sh: SIGNIN=1 does nothing any more: use the boot-arg apple_kc=1" >&2
 fi
 # (ios-hyper) the lines the phone's image got after the first generation
 cat >> "$T/etc/inject.conf" <<'CONF'
 /hakios/lib/libhakios-appleaccount.dylib appleaccountd
+/hakios/lib/libhakios-applecompat.dylib akd accountsd appleaccountd Preferences ind familycircled cdpd cloudd apsd bird cloudphotod photolibraryd dataaccessd calaccessd com.apple.sbd ProtectedCloudKeySyncing fileproviderd ckdiscretionaryd identityservicesd
 /hakios/lib/libhakios-accountpane.dylib Preferences
 /hakios/lib/libhakios-oslog.dylib jetpackassetd wifid
+/hakios/lib/libhakios-busy.dylib Weather Maps
+/hakios/lib/libhakios-autotest.dylib SpringBoard Weather
 /hakios/lib/libhakios-storeget.dylib AppStore
 /hakios/lib/libstdc++.6.dylib ShadowTrackerExtra
 /hakios/lib/libhakios-motion.dylib Compass Maps Measure GenshinImpact ShadowTrackerExtra
 /hakios/lib/libhakios-assistantd.dylib assistantd
 /hakios/lib/libhakios-calls.dylib callservicesd InCallService
+/hakios/lib/libhakios-callrec.dylib avconferenced
+/hakios/lib/libhakios-sims.dylib callservicesd InCallService MobilePhone Contacts
+/hakios/lib/libhakios-dialer.dylib MobilePhone
+/hakios/lib/libhakios-weather.dylib Weather
 /hakios/lib/libhakios-spotlight.dylib spotlightknowledged spotlightknowledged.updater spotlightknowledged.graph
 /hakios/lib/libhakios-audiotune.dylib audiomxd
+/hakios/lib/libhakios-misd.dylib misd
 CONF
 # (libhakios-oslog in wifid: without its own log wifid dropped the network after 60 s, 12-08; libstdc++.6: the old GNU
 # C++ names PUBG Mobile binds, components/compat/stdcxx)
@@ -823,6 +861,62 @@ cp "$RN/userland/port-icon/"github*.png "$T/share/port-icon/"
 # launchd only with the boot-arg awdl=1
 cp "$S/rootfs/System/Library/LaunchDaemons/com.apple.wifip2pd.plist" "$T/LaunchDaemons/"
 { echo "/hakios/bin/jbsetup job /hakios/LaunchDaemons/com.apple.wifip2pd.plist &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
+# (Personal Hotspot, 2026-12-22) bootpd, which gives the hotspot's clients their addresses: Apple's job, left out of the system
+# image's because it has a socket and no Mach service. Not "Disabled": misd's request to enable it is answered by
+# components/cellular/inject_misd.m, and it runs only when a client asks. "jbsetup job" hands it over only with hotspot=1 or 2
+python3 - "$S/rootfs/System/Library/LaunchDaemons/bootps.plist" "$T/LaunchDaemons/com.apple.bootpd.plist" <<'PY'
+import plistlib, sys
+with open(sys.argv[1], 'rb') as f:
+    job = plistlib.load(f)
+job.pop('Disabled', None)
+with open(sys.argv[2], 'wb') as f:
+    plistlib.dump(job, f)
+PY
+{ echo "/hakios/bin/jbsetup job /hakios/LaunchDaemons/com.apple.bootpd.plist &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
+# (Settings > Battery, 2026-12-22) PerfPowerServices, the power log, which writes the database the page is made from: Apple's job, handed
+# over the same way and only with powerlog=1. Without it nothing is advertised, as before, and the kernel refuses the program
+# (exec_deny, kernel/patches/0006). Two minutes between two starts, should it end by itself.
+if [ "$IOS_MAJOR" -ge 27 ] && [ -f "$OBJ/libhakios-battery.dylib" ] && [ -f "$PERFPOWER" ]; then
+	python3 - "$PERFPOWER" "$T/LaunchDaemons/com.apple.PerfPowerServices.plist" <<'PY'
+import plistlib, sys
+with open(sys.argv[1], 'rb') as f:
+    job = plistlib.load(f)
+job.update(ThrottleInterval=120, StandardOutPath='/dev/console', StandardErrorPath='/dev/console')
+with open(sys.argv[2], 'wb') as f:
+    plistlib.dump(job, f)
+PY
+	{ echo "/hakios/bin/jbsetup job /hakios/LaunchDaemons/com.apple.PerfPowerServices.plist &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
+	echo "  job com.apple.PerfPowerServices: only with the boot-arg powerlog=1"
+fi
+# (Apple auth, 2026-12-23) hakios-anisetted (127.0.0.1:6969) also via jbsetup job from the small root, so RAM-boot packages
+# start it without reflashing system27.apfs (skipped cleanly if system27.apfs already registered it, or without apple_auth=1/apple_icloud=1)
+if [ -f "$OBJ/hakios-anisetted" ]; then
+	cp "$RN/../components/apple-id/com.ioshyper.anisetted.plist" "$T/LaunchDaemons/com.ioshyper.anisetted.plist"
+	{ echo "/hakios/bin/jbsetup job /hakios/LaunchDaemons/com.ioshyper.anisetted.plist &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
+	echo "  job com.ioshyper.anisetted (small root): with apple_auth=1 or apple_icloud=1"
+fi
+# (Debug SSH, 2026-12-24) dropbear key-only SSH daemon gated strictly on boot-arg ssh=1 (never started in normal boots)
+if { [ -z "$SHARE" ] || [ -n "${INCLUDE_SSH:-}" ]; } && [ -f "$T/bin/dropbear" ] && [ -f "$T/etc/ssh/authorized_keys" ]; then
+	python3 - "$T/LaunchDaemons/com.ioshyper.dropbear.plist" <<'PY'
+import plistlib, sys
+job = {
+    'Label': 'com.ioshyper.dropbear',
+    'ProgramArguments': [
+        '/hakios/bin/dropbear', '-F', '-E', '-s', '-p', '22',
+        '-r', '/hakios/etc/ssh/dropbear_ed25519_host_key',
+        '-D', '/hakios/etc/ssh',
+    ],
+    'RunAtLoad': True,
+    'KeepAlive': True,
+    'ThrottleInterval': 5,
+    'StandardErrorPath': '/dev/console',
+}
+with open(sys.argv[1], 'wb') as f:
+    plistlib.dump(job, f)
+PY
+	{ echo "/hakios/bin/jbsetup job /hakios/LaunchDaemons/com.ioshyper.dropbear.plist &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
+	echo "  job com.ioshyper.dropbear (small root): only with boot-arg ssh=1"
+fi
 # (AirPlay, 2026-12-20) airplayd, handed to launchd the same way: Apple's job, its services without the question about the
 # feature flag (on in iOS 27), nothing on USB devices, and 20 s between two starts
 if [ -n "$AIRPLAY" ]; then

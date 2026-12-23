@@ -897,6 +897,10 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 			print("the kernel halted (iOS's Shut Down): the phone is to be switched off\n");
 			set_result("halted", klog_len, 0);
 			kernel_power_off = 1;
+		} else if (reason == 4) {
+			print("the kernel asks for a restart (iOS's Restart)\n");
+			set_result("restart", klog_len, 0);
+			kernel_restart = 1;
 		} else {
 			set_result("returned", klog_len, 0);
 		}

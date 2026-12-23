@@ -8,7 +8,7 @@
  * which mediaremoted 27 answers every now-playing request empty; a "music: status at 90 s" line. apply_prefs applies only
  * the keys of the settings file that changed (it reset the brightness to the old value in the middle of a slider drag).
  *
- * reard (2026-11-16): the painter of the rear screen. The rear panel (596 x 976, mounted turned: 976 x 596 as seen, its left
+ * reard (2026-11-16): the painter of the rear screen. The rear panel (popsicle 596 x 976, pandora 572 x 904; mounted turned: 976 x 596 as seen, its left
  * third under the cameras) shows whatever picture /dev/hakios-rear was last given (bsd/dev/hakios.dsi.c); this program paints
  * one from iOS's own data and hands it over whenever something on it changes. The look is the user's choice of mockups
  * (Desktop\XiaomiOS\work\rear-mockups.py, rear\mockups\): which screen, by priority --
@@ -35,10 +35,11 @@
 #include <sys/sysctl.h>
 #include <unistd.h>
 
-#define SEEN_W          976
-#define SEEN_H          596
-#define PANEL_W         596
-#define PANEL_H         976
+/* the panel's own size, from kern.hakios.rear_width / rear_height (board/rear.c): popsicle 596 x 976, pandora 572 x 904
+   (2026-12-21); mounted turned, so as seen it is the other way round. popsicle's until the kernel says. */
+static int PANEL_W = 596, PANEL_H = 976;
+#define SEEN_W          PANEL_H
+#define SEEN_H          PANEL_W
 #define CAMERA_W        (SEEN_W / 3)
 #define USE_X0          (CAMERA_W + 24)
 #define USE_X1          (SEEN_W - 24)
@@ -47,6 +48,7 @@
 #define PREFS           @"/var/mobile/Library/Preferences/com.ioshyper.rear.plist"   /* the Control Center button's */
 
 static void say(const char *format, ...) __printflike(1, 2);
+static double sleep_after;              /* "sleepAfter" of the settings file, seconds; 0: never (see touch, below) */
 static void
 say(const char *format, ...)
 {
@@ -126,7 +128,8 @@ battery_now(void)
 	return b;
 }
 
-/* the music: MediaRemote's now-playing info, asked for every second (its answers come on our queue) */
+/* the music: MediaRemote's now-playing info, asked for every second while it is of use, every third otherwise and whenever
+   MediaRemote says it changed (2026-12-22; its answers come on our queue) */
 typedef void (*GetInfoFn)(dispatch_queue_t, void (^)(CFDictionaryRef));
 typedef void (*GetPlayingFn)(dispatch_queue_t, void (^)(Boolean));
 static GetInfoFn get_info;
@@ -134,6 +137,7 @@ static GetPlayingFn get_playing;
 static NSDictionary *now_playing;               /* the last answer */
 static bool playing;
 static NSDate *answered_at;
+static void (^refresh)(void);           /* the tick: draws at once if something changed */
 
 static void
 music_ask(void)
@@ -144,6 +148,28 @@ music_ask(void)
 		void *mr = dlopen("/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote", RTLD_NOW);
 		looked = true;
 		if (mr != NULL) {
+			void (*tell)(dispatch_queue_t) = (void (*)(dispatch_queue_t))dlsym(mr, "MRMediaRemoteRegisterForNowPlayingNotifications");
+			static const char *const names[] = { "kMRMediaRemoteNowPlayingInfoDidChangeNotification",
+			    "kMRMediaRemoteNowPlayingApplicationIsPlayingDidChangeNotification" };
+
+			for (unsigned i = 0; i < 2; i++) {
+				CFStringRef *name = (CFStringRef *)dlsym(mr, names[i]);
+
+				if (name != NULL && *name != NULL) {
+					[[NSNotificationCenter defaultCenter] addObserverForName:(__bridge NSString *)*name object:nil
+					    queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n) {
+						static NSDate *last;    /* (several come together) */
+
+						if (last == nil || -[last timeIntervalSinceNow] > 0.2) {
+							last = [NSDate date];
+							music_ask();
+						}
+					}];
+				}
+			}
+			if (tell != NULL) {
+				tell(dispatch_get_main_queue());
+			}
 			get_info = (GetInfoFn)dlsym(mr, "MRMediaRemoteGetNowPlayingInfo");
 			get_playing = (GetPlayingFn)dlsym(mr, "MRMediaRemoteGetNowPlayingApplicationIsPlaying");
 		}
@@ -479,6 +505,37 @@ mmss(double seconds)
 	return [NSString stringWithFormat:@"%d:%02d", s / 60, s % 60];
 }
 
+static CGFloat bar_x0, bar_x1;          /* the music screen's bar, as last drawn */
+#define BAR_Y           562
+static double scrub_at = -1;            /* a finger is dragging the bar: the second it is at */
+
+/* how far the song is, by the last answer and the clock */
+static double
+music_elapsed(void)
+{
+	double duration = info_number(@"Duration"), elapsed = info_number(@"ElapsedTime"), rate = info_number(@"PlaybackRate");
+	NSDate *stamp = now_playing[@"kMRMediaRemoteNowPlayingInfoTimestamp"];
+
+	if ([stamp isKindOfClass:[NSDate class]] && playing) {
+		elapsed += (rate > 0 ? rate : 1) * [[NSDate date] timeIntervalSinceDate:stamp];
+	}
+	return duration > 0 && elapsed > duration ? duration : elapsed;
+}
+
+/* one of iOS's own symbols, its middle at C; false: none by that name (the caller draws its own) */
+static bool
+draw_symbol(NSString *name, CGPoint c, CGFloat size, UIColor *colour)
+{
+	UIImage *symbol = [[UIImage systemImageNamed:name withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:size
+	    weight:UIImageSymbolWeightSemibold]] imageWithTintColor:colour renderingMode:UIImageRenderingModeAlwaysOriginal];
+
+	if (symbol == nil || symbol.size.width < 1 || symbol.size.height < 1) {
+		return false;
+	}
+	[symbol drawInRect:CGRectMake(c.x - symbol.size.width / 2, c.y - symbol.size.height / 2, symbol.size.width, symbol.size.height)];
+	return true;
+}
+
 static void
 draw_music(CGContextRef ctx)
 {
@@ -516,15 +573,7 @@ draw_music(CGContextRef ctx)
 		/* no artwork in this answer: the same song's cover, or the last one while a new song's is on its way */
 		art = [art_song isEqualToString:song] || [song_since timeIntervalSinceNow] > -6 ? kept_art : nil;
 	}
-	double duration = info_number(@"Duration"), elapsed = info_number(@"ElapsedTime"), rate = info_number(@"PlaybackRate");
-	NSDate *stamp = now_playing[@"kMRMediaRemoteNowPlayingInfoTimestamp"];
-
-	if ([stamp isKindOfClass:[NSDate class]] && playing) {
-		elapsed += (rate > 0 ? rate : 1) * [[NSDate date] timeIntervalSinceDate:stamp];
-	}
-	if (duration > 0 && elapsed > duration) {
-		elapsed = duration;
-	}
+	double duration = info_number(@"Duration"), elapsed = scrub_at >= 0 ? scrub_at : music_elapsed();
 	/*
 	 * (2026-11-16 14:55, user: a black background, not the cover's blurred colours; no previous / pause / next -- the bar only;
 	 * the cover bigger again) the cover 450 x 450, rounded, on black; title, artist, the bar under it
@@ -539,6 +588,7 @@ draw_music(CGContextRef ctx)
 	} else {
 		[[UIColor colorWithWhite:0.18 alpha:1] setFill];
 		[[UIBezierPath bezierPathWithRoundedRect:r cornerRadius:26] fill];
+		if (!draw_symbol(@"music.note", CGPointMake(CGRectGetMidX(r), CGRectGetMidY(r)), 150, GREY)) {
 		/* (12-06 23:2x, owner: the "♪" glyph sat left of the middle -- the font's measured width is not its drawn one) a
 		   drawn pair of notes, centred on the square: two heads, two stems, the beam */
 		CGFloat cx = CGRectGetMidX(r), cy = CGRectGetMidY(r);
@@ -557,6 +607,7 @@ draw_music(CGContextRef ctx)
 		[note applyTransform:CGAffineTransformMakeTranslation(0, 10)];     /* (its box: cy-88..cy+68 -> centred) */
 		[GREY setFill];
 		[note fill];
+		}
 	}
 	centred(title, fit_font(title, 30, UIFontWeightBold, USE_X1 - USE_X0), WHITE, USE_CX, 490);
 	centred(artist, fit_font(artist, 22, UIFontWeightRegular, USE_X1 - USE_X0), [UIColor colorWithWhite:0.92 alpha:0.75], USE_CX, 522);
@@ -570,20 +621,25 @@ draw_music(CGContextRef ctx)
 	bx0 += trim;
 	bx1 -= trim;
 	CGSize ls = [left sizeWithAttributes:ta], rs = [right sizeWithAttributes:ta];
-	CGFloat by = 562;
+	CGFloat by = BAR_Y, bh = scrub_at >= 0 ? 12 : 6;        /* (thicker under a finger, as iOS's own) */
+	bar_x0 = bx0;
+	bar_x1 = bx1;
 	[left drawAtPoint:CGPointMake(bx0 - 14 - ls.width, by - ls.height / 2) withAttributes:ta];
 	[right drawAtPoint:CGPointMake(bx1 + 14, by - rs.height / 2) withAttributes:ta];
 	[[UIColor colorWithWhite:1 alpha:0.27] setFill];
-	[[UIBezierPath bezierPathWithRoundedRect:CGRectMake(bx0, by - 3, bx1 - bx0, 6) cornerRadius:3] fill];
+	[[UIBezierPath bezierPathWithRoundedRect:CGRectMake(bx0, by - bh / 2, bx1 - bx0, bh) cornerRadius:bh / 2] fill];
 	[WHITE setFill];
 	if (duration > 0) {
-		[[UIBezierPath bezierPathWithRoundedRect:CGRectMake(bx0, by - 3, (bx1 - bx0) * elapsed / duration, 6) cornerRadius:3] fill];
+		[[UIBezierPath bezierPathWithRoundedRect:CGRectMake(bx0, by - bh / 2, (bx1 - bx0) * elapsed / duration, bh) cornerRadius:bh / 2] fill];
 	}
 	/* (12-06) paused (the screen stays after a tap on the back paused it, or was picked with a double tap): a play sign on the cover */
 	if (!playing) {
 		CGFloat cx = CGRectGetMidX(r), cy = CGRectGetMidY(r), d = 130;
 		[[UIColor colorWithWhite:0 alpha:0.5] setFill];
 		[[UIBezierPath bezierPathWithOvalInRect:CGRectMake(cx - d / 2, cy - d / 2, d, d)] fill];
+		if (draw_symbol(@"play.fill", CGPointMake(cx + 4, cy), 60, WHITE)) {
+			return;
+		}
 		UIBezierPath *tri = [UIBezierPath bezierPath];
 		[tri moveToPoint:CGPointMake(cx - 20, cy - 32)];
 		[tri addLineToPoint:CGPointMake(cx + 34, cy)];
@@ -655,7 +711,8 @@ apply_prefs(bool first)
 		seen = st.st_mtimespec;
 	}
 	NSDictionary *p = have ? [NSDictionary dictionaryWithContentsOfFile:PREFS] : nil;
-	NSNumber *on = p[@"power"], *v = p[@"brightness"];
+	NSNumber *on = p[@"power"], *v = p[@"brightness"], *after = p[@"sleepAfter"];
+	sleep_after = [after isKindOfClass:[NSNumber class]] && after.doubleValue >= 10 ? after.doubleValue : 0;
 	int level = [v isKindOfClass:[NSNumber class]] ? 8 + (int)lroundf(4087.0f * v.floatValue * v.floatValue) : 0x300;
 	bool want = !([on isKindOfClass:[NSNumber class]] && !on.boolValue);
 	/*
@@ -689,11 +746,21 @@ apply_prefs(bool first)
  * main screen's records (sys/board/input.h), x and y 0..65535 across the 976 x 596 as seen (x as drawn: the owner's taps
  * landed at 330..940, right of the cameras). One finger only; a second one down = a hand, not a gesture.
  *   tap               music: play / pause (the music screen then stays, paused, with a play sign); timer: pause / resume
- *   swipe left/right  music: next / previous track
+ *   swipe left/right  music: next / previous track; elsewhere the next / previous screen (2026-12-22)
+ *   along the bar     music: the song moved to where the finger lets go; it moves as far as the finger does, as in iOS (2026-12-22)
  *   double tap        the next screen: music (also a paused song) -> timer (if any) -> clock -> ...
+ *   any tap           the panel dark by itself (sleepAfter, below): on again, nothing else
  * Not while the main screen is on (hw.backlight.power 1: the phone is in a hand, its fingers on the back) -- unless
  * com.ioshyper.rear.touch-always exists -- nor while the rear screen is off, nor starting under the cameras.
  */
+/*
+ * (2026-12-22) "sleepAfter" (seconds, 10 or more) in the settings file: the clock, with nothing else to show, is put out after so
+ * long without a touch, and comes back with a tap, music, a timer or the charger. Not there (as now): the clock stays on for good.
+ */
+static bool resting;                    /* put out by itself: kern.hakios.rear_power is 0, rear_touch_awake 1 */
+static bool wake_wanted;                /* a tap on the dark panel */
+static NSDate *used_at;                 /* the last touch, or change of screen */
+
 #define TOUCH_ALWAYS    "/var/mobile/Library/Preferences/com.ioshyper.rear.touch-always"
 
 /* the hakios_touch record (sys/board/input.h, 24 bytes) */
@@ -708,8 +775,6 @@ static NSString *shown_screen;          /* what the panel shows now (the tick's 
 static NSString *chosen_screen;         /* picked with a double tap: shown while it exists and the automatic one stays */
 static NSString *chosen_over;           /* ... the automatic screen when it was picked */
 static NSDate *paused_here;             /* a tap paused the music: its screen stays for 10 min */
-static void (^refresh)(void);           /* the tick: draws at once if something changed */
-
 static void
 music_command(int command, const char *what)
 {
@@ -789,15 +854,15 @@ on_tap(int x, int y)
 }
 
 static void
-on_double_tap(void)
+screen_step(int by, const char *why)
 {
 	NSArray<NSString *> *there = screens_there();
 	NSUInteger i = shown_screen ? [there indexOfObject:shown_screen] : NSNotFound;
-	NSString *next = there[i == NSNotFound ? 0 : (i + 1) % there.count];
+	NSString *next = there[i == NSNotFound ? 0 : (i + there.count + by) % there.count];
 
 	chosen_screen = next;
 	chosen_over = nil;              /* (set by the tick: the automatic screen it is picked over) */
-	say("touch: double tap: %s -> %s (of %s)", shown_screen.UTF8String ?: "?", next.UTF8String,
+	say("touch: %s: %s -> %s (of %s)", why, shown_screen.UTF8String ?: "?", next.UTF8String,
 	    [[there componentsJoinedByString:@" "] UTF8String]);
 }
 
@@ -807,14 +872,38 @@ on_swipe(bool left)
 	if ([shown_screen isEqualToString:@"music"]) {
 		music_command(left ? 4 : 5, left ? "swipe left: next track" : "swipe right: previous track");
 	} else {
-		say("touch: swipe %s on the %s screen: nothing to do", left ? "left" : "right", shown_screen.UTF8String ?: "?");
+		screen_step(left ? 1 : -1, left ? "swipe left" : "swipe right");
 	}
+}
+
+/* the finger let go of the bar: the song goes there */
+static void
+scrub_done(void)
+{
+	static void (*set_elapsed)(double);
+	double to = scrub_at;
+
+	scrub_at = -1;
+	if (set_elapsed == NULL) {
+		void *mr = dlopen("/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote", RTLD_NOW);
+		set_elapsed = mr != NULL ? (void (*)(double))dlsym(mr, "MRMediaRemoteSetElapsedTime") : NULL;
+	}
+	say("touch: the bar: to %.0f of %.0f s%s", to, info_number(@"Duration"), set_elapsed ? "" : ": no MRMediaRemoteSetElapsedTime");
+	if (set_elapsed == NULL || now_playing == nil) {
+		return;
+	}
+	set_elapsed(to);
+	/* (shown at once; the next answer confirms it) */
+	NSMutableDictionary *info = [now_playing mutableCopy];
+	info[@"kMRMediaRemoteNowPlayingInfoElapsedTime"] = @(to);
+	info[@"kMRMediaRemoteNowPlayingInfoTimestamp"] = [NSDate date];
+	now_playing = info;
 }
 
 static bool
 touch_allowed(void)
 {
-	if (sysctl_get("kern.hakios.rear_power", 1) == 0) {
+	if (!resting && sysctl_get("kern.hakios.rear_power", 1) == 0) {
 		return false;
 	}
 	return access(TOUCH_ALWAYS, F_OK) == 0 || sysctl_get("hw.backlight.power", 0) != 1;
@@ -833,6 +922,9 @@ touch_record(struct rear_touch t)
 	static uint64_t last_tap_ms;
 	static unsigned tap_generation;
 	static int said;
+	static bool on_bar;                     /* it landed on the music's bar */
+	static double scrub_from;
+	static uint64_t scrub_drawn;
 
 	if (tb.denom == 0) {
 		mach_timebase_info(&tb);
@@ -846,6 +938,10 @@ touch_record(struct rear_touch t)
 		}
 		if (tracking) {
 			spoilt = true;          /* a second finger: a hand */
+			if (scrub_at >= 0) {
+				scrub_at = -1;
+				refresh();
+			}
 			return;
 		}
 		tracking = true;
@@ -854,12 +950,30 @@ touch_record(struct rear_touch t)
 		sx = lx = x;
 		sy = ly = y;
 		t0 = ms;
+		if (!spoilt && !resting) {
+			used_at = [NSDate date];
+		}
+		on_bar = !spoilt && !resting && [shown_screen isEqualToString:@"music"] && info_number(@"Duration") > 0 && y > BAR_Y - 34 &&
+		    x > bar_x0 - 30 && x < bar_x1 + 30 && bar_x1 > bar_x0;
 		return;
 	}
 	if (t.type == 2) {                      /* move */
 		if (tracking && t.finger == finger) {
 			lx = x;
 			ly = y;
+			if (on_bar && !spoilt && (scrub_at >= 0 || fabs(x - sx) >= 25)) {
+				double duration = info_number(@"Duration");
+
+				if (scrub_at < 0) {
+					scrub_from = music_elapsed();
+					sx = x;         /* (no jump when it lets go of its place) */
+				}
+				scrub_at = fmax(0, fmin(duration, scrub_from + (x - sx) / (bar_x1 - bar_x0) * duration));
+				if (ms - scrub_drawn >= 33) {
+					scrub_drawn = ms;
+					refresh();
+				}
+			}
 		}
 		return;
 	}
@@ -885,6 +999,22 @@ touch_record(struct rear_touch t)
 		say("touch: %s %.0f,%.0f -> %.0f,%.0f in %llu ms", spoilt ? "ignored" : "finger", sx, sy, lx, ly, (unsigned long long)held);
 	}
 	if (spoilt) {
+		if (scrub_at >= 0) {
+			scrub_at = -1;
+			refresh();
+		}
+		return;
+	}
+	if (scrub_at >= 0) {
+		scrub_done();
+		refresh();
+		return;
+	}
+	if (resting) {
+		if (fabs(dx) <= 45 && fabs(dy) <= 45 && held <= 500) {
+			wake_wanted = true;
+			refresh();
+		}
 		return;
 	}
 	if (fabs(dx) >= 110 && fabs(dx) > 1.5 * fabs(dy) && held <= 900) {
@@ -900,7 +1030,7 @@ touch_record(struct rear_touch t)
 	if (last_tap_ms != 0 && ms - last_tap_ms <= 350) {
 		last_tap_ms = 0;
 		tap_generation++;
-		on_double_tap();
+		screen_step(1, "double tap");
 		refresh();
 		return;
 	}
@@ -973,6 +1103,16 @@ main(void)
 			}
 			sleep(2);
 		}
+		{
+			uint32_t w = 0, h = 0;
+			size_t n = sizeof(w);
+
+			if (sysctlbyname("kern.hakios.rear_width", &w, &n, NULL, 0) == 0 && (n = sizeof(h),
+			    sysctlbyname("kern.hakios.rear_height", &h, &n, NULL, 0) == 0) && w >= 64 && w <= 4096 && h >= 64 && h <= 4096) {
+				PANEL_W = (int)w;
+				PANEL_H = (int)h;
+			}
+		}
 		seen_px = calloc((size_t)SEEN_W * SEEN_H, 4);
 		panel_px = calloc((size_t)PANEL_W * PANEL_H, 4);
 		CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
@@ -1008,7 +1148,14 @@ main(void)
 				if (powered) {
 					apply_prefs(false);
 				}
-				if (powered && sysctl_get("kern.hakios.rear_power", 1) == 0) {
+				bool dark = powered && sysctl_get("kern.hakios.rear_power", 1) == 0;
+				if (resting && !dark) {
+					/* (Control Center's button, or whoever: on again, and not by us) */
+					resting = false;
+					used_at = now;
+					set_sysctl("kern.hakios.rear_touch_awake", 0);
+				}
+				if (dark && !resting) {
 					last_key = nil;
 					return;
 				}
@@ -1041,11 +1188,25 @@ main(void)
 						timer = [screen isEqualToString:@"timer"];
 					}
 				}
+				if (![screen isEqualToString:shown_screen] || used_at == nil) {
+					used_at = now;
+				}
 				shown_screen = screen;
+				bool idle = sleep_after > 0 && [screen isEqualToString:@"clock"] && [now timeIntervalSinceDate:used_at] >= sleep_after;
+				if (powered && !resting && idle && !wake_wanted) {
+					say("the clock untouched for %.0f s: the panel off, a tap brings it back", sleep_after);
+					resting = true;
+					set_sysctl("kern.hakios.rear_touch_awake", 1);
+					set_sysctl("kern.hakios.rear_power", 0);
+				}
+				if (resting && idle && !wake_wanted) {
+					last_key = nil;
+					return;
+				}
 				/* what decides a redraw: the screen, the minute, the battery, and for the music its second and track */
 				long minute = (long)([now timeIntervalSince1970] / 60);
 				key = [NSString stringWithFormat:@"%@ %ld %d %d %@", screen, minute, b.level, b.charging,
-				    music ? [NSString stringWithFormat:@"%@ %ld %d", info_string(@"Title"), (long)[now timeIntervalSince1970], playing] :
+				    music ? [NSString stringWithFormat:@"%@ %ld %d %ld", info_string(@"Title"), (long)[now timeIntervalSince1970], playing, (long)scrub_at] :
 				    timer ? [NSString stringWithFormat:@"%d %d", timer_state, (int)ceil(timer_left())] : @""];
 				if ([key isEqualToString:last_key]) {
 					return;
@@ -1072,6 +1233,14 @@ main(void)
 					memset(seen_px + (size_t)y * SEEN_W, 0, CAMERA_W * 4);
 				}
 				present();
+				if (resting) {
+					say("the panel on again: %s", wake_wanted ? "a tap" : screen.UTF8String);
+					resting = false;
+					used_at = now;
+					set_sysctl("kern.hakios.rear_power", 1);
+					set_sysctl("kern.hakios.rear_touch_awake", 0);
+				}
+				wake_wanted = false;
 				if (!powered) {
 					powered = true;
 					apply_prefs(true);
@@ -1080,8 +1249,18 @@ main(void)
 		};
 		dispatch_source_set_event_handler(tick, ^{
 			@autoreleasepool {
-				music_ask();
-				timer_ask();
+				static unsigned ticks;
+				bool third = ticks++ % 3 == 0;
+
+				/* (2026-12-22) switched off by hand: nothing is asked; no song or no timer: every third second */
+				if (!powered || resting || sysctl_get("kern.hakios.rear_power", 1) != 0) {
+					if (third || playing || [shown_screen isEqualToString:@"music"]) {
+						music_ask();
+					}
+					if (third || timer_state != 0) {
+						timer_ask();
+					}
+				}
 				refresh();
 			}
 		});

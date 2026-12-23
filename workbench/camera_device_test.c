@@ -614,7 +614,9 @@ static struct {
 	uint64_t        sequence;
 	uint64_t        fault_after;    /* frames given before the camera has a fault (0: never) */
 	bool            broken;         /* EIO, for the rest of the run, as the kernel's give_up() */
-} kernel = { .lock = PTHREAD_MUTEX_INITIALIZER };
+	bool            gone;           /* the node taken away (ENOENT) */
+	uint32_t        only;           /* the one camera it has (0: whichever is asked for) */
+} kernel = { .lock = PTHREAD_MUTEX_INITIALIZER, .sensor = 1 };
 static const char *tuning_path;         /* what /hakios/fw/camera-<chip>.isp is here (NULL: none) */
 
 static int
@@ -625,8 +627,8 @@ test_open(const char *path, int flags, ...)
 
 		pthread_mutex_lock(&kernel.lock);
 		kernel.tries++;
-		if (kernel.broken) {
-			errno = EIO;
+		if (kernel.broken || kernel.gone) {
+			errno = kernel.gone ? ENOENT : EIO;
 			fd = -1;
 		} else {
 			kernel.opens++;
@@ -647,7 +649,7 @@ test_read(int fd, void *buffer, size_t bytes)
 	struct hakios_camera_frame f = { .header_bytes = sizeof(f), .width = WIDTH, .height = HEIGHT, .stride = STRIDE, .format = 1,
 		.black = 64, .exposure_lines = 1000, .line_ns = 10000, .gain = 32, .gain_unity = 32, .gain_max = 512, .frame_lines = 3300,
 		.frame_lines_min = 3300, .frame_lines_max = 60000, .margin = 8, .focus = HAKIOS_CAMERA_NO_FOCUS, .chip = "S5KHM2SD",
-		.darwin_back = 0, .darwin_front = 1 };
+		.darwin_back = 1, .darwin_front = 2 };
 	size_t n;
 
 	if (fd != CAMERA_FD) {
@@ -691,6 +693,11 @@ test_write(int fd, const void *buffer, size_t bytes)
 	if (bytes >= sizeof(*c) && c->command == HAKIOS_CAMERA_SENSOR) {
 		pthread_mutex_lock(&kernel.lock);
 		kernel.sensor_commands++;
+		if (kernel.only != 0 && c->a != kernel.only) {
+			pthread_mutex_unlock(&kernel.lock);
+			errno = ENODEV;
+			return -1;
+		}
 		kernel.sensor = c->a;
 		pthread_mutex_unlock(&kernel.lock);
 	}
@@ -707,6 +714,19 @@ test_close(int fd)
 	kernel.closes++;
 	pthread_mutex_unlock(&kernel.lock);
 	return 0;
+}
+
+/* the picture on the GPU (gpu_isp.c), of which a host has none: the processor makes it; and where the log goes */
+struct isp;
+int hakios_camera_log = 2;
+bool gpu_isp_owns(const uint8_t *frame) { (void)frame; return false; }
+
+bool
+gpu_isp_render(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *frame, CVPixelBufferRef pb, uint32_t width,
+    uint32_t height, bool video_range)
+{
+	(void)isp, (void)f, (void)frame, (void)pb, (void)width, (void)height, (void)video_range;
+	return false;
 }
 
 static void *test_dlsym(void *handle, const char *name);
@@ -973,8 +993,8 @@ scenario_restarts_leave_nothing(void)
 }
 
 /*
- * The kernel's camera has a fault while it streams: EIO at once, from then on, for the rest of the run (open() too). The
- * frames end; the graph's later reservations and starts make no worker that fails at once each time, and a start
+ * The kernel's camera has a fault while it streams: EIO at once, from then on, for the rest of the run (open() too: the
+ * one try to open it again). The frames end; the graph's later reservations and starts make no worker that fails at once each time, and a start
  * says the stream did not start, not that it did.
  */
 static void
@@ -997,9 +1017,53 @@ scenario_fault_is_final(void)
 	CFRelease(both);
 	CHECK(stream_start(stream_back) != 0, "a start after the fault fails");
 	usleep(20000);
-	CHECK(kernel.tries == 1 && kernel.reads == reads, "no worker made again after the fault: the camera opened %u times, "
+	CHECK(kernel.tries == 2 && kernel.reads == reads, "no worker made again after the fault: the camera opened %u times, "
 	    "read %u times more", kernel.tries, kernel.reads - reads);
 	CHECK(stream_stop(stream_back) == 0, "the stream stops");
+	device_end();
+}
+
+/* The node is gone when the graph starts the stream: the start after says so, and no worker is made again and again. */
+static void
+scenario_node_gone(void)
+{
+	device_make();
+	preview_configure(stream_back);
+	kernel.gone = true;
+	(void)stream_start(stream_back);
+	CHECK(wait_for(worker_ended, 5000), "the worker ends");
+	for (int i = 0; i < 20; i++) {
+		CHECK(stream_start(stream_back) != 0, "a start fails");
+	}
+	CHECK(kernel.tries == 1, "opened %u times", kernel.tries);
+	CHECK(stream_stop(stream_back) == 0, "the stream stops");
+	device_end();
+}
+
+/*
+ * The kernel has the front camera only (cam8_allow): the back one's stream ends and says so, without going round the front
+ * one's headers as fast as it can, and the front one streams.
+ */
+static void
+scenario_no_such_camera(void)
+{
+	CFArrayRef both = NULL;
+	CMBaseObjectRef front;
+
+	device_make();
+	preview_configure(stream_back);
+	kernel.only = kernel.sensor = 2;
+	CHECK(stream_start(stream_back) == 0, "the stream starts");
+	CHECK(wait_for(worker_ended, 5000), "its worker ends");
+	CHECK(kernel.reads < 5 && pictures == 0, "%u reads, %u pictures", kernel.reads, pictures);
+	CHECK(stream_start(stream_back) != 0, "a start fails");
+	device_copy_property(device_made, CFSTR("StreamArray"), NULL, &both);
+	front = (CMBaseObjectRef)CFArrayGetValueAtIndex(both, 1);
+	preview_configure(front);
+	want_pictures = 3;
+	CHECK(stream_start(front) == 0 && wait_for(enough_pictures, 20000), "the front one's pictures: %u", pictures);
+	CHECK(stream_stop(front) == 0 && stream_stop(stream_back) == 0, "stopped");
+	CFRelease(both);
 	device_end();
 }
 
@@ -1064,6 +1128,8 @@ static const struct {
 	{ "restarts_leave_nothing", scenario_restarts_leave_nothing },
 	{ "fault_is_final", scenario_fault_is_final },
 	{ "floats_from_the_graph", scenario_floats_from_the_graph },
+	{ "node_gone", scenario_node_gone },
+	{ "no_such_camera", scenario_no_such_camera },
 };
 
 int

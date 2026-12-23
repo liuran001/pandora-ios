@@ -10,6 +10,8 @@ uint8_t hakios_nas_nr_available = 255, hakios_nas_nr_restricted = 255;
 #include <sys/board/qrtr.h>
 #include "log.h"
 
+#define NAS_BIND_SUBSCRIPTION   0x45
+
 static uint16_t
 le16(const uint8_t *p)
 {
@@ -169,20 +171,18 @@ bars_for(int16_t dbm)
 }
 
 int
-hakios_nas_apply(struct hakios_nas_state *state, const void *frame, size_t length)
+hakios_nas_apply(struct hakios_nas_state *state, struct hakios_nas_track *track, const void *frame, size_t length)
 {
 	const uint8_t *data = frame;
 	struct hakios_nas_state next;
 	uint16_t message, payload_size;
 	size_t at;
 	bool serving = false, signal = false, success = false, result_seen = false, nr_seen = false, named = false;
-	static bool info_reads, legacy_reads, nr_up, nr_offered;
-	static unsigned nr_missing, nr_not_offered;
 	uint8_t nr_available = 0xff, nr_restricted = 0;
 	int16_t level = 0, nr_level = 0;
 	uint8_t radio = 0;
 
-	if (state == NULL || data == NULL || length < 7) return -1;
+	if (state == NULL || track == NULL || data == NULL || length < 7) return -1;
 	if (data[0] != 2 && data[0] != 4) return 0;
 	message = le16(data + 3);
 	if (message != 0x24 && message != 0x4f && message != 0x51 && message != 0x20 && message != 0x44 &&
@@ -225,20 +225,16 @@ hakios_nas_apply(struct hakios_nas_state *state, const void *frame, size_t lengt
 			result_seen = true;
 			success = le16(value) == 0;
 		} else if (message == 0x24 && type == 1) {
-			static unsigned shown;
-
 			if (size < 5 || size < (size_t)5 + value[4]) return -1;
 			/* (2026-11-24: to the loader's log too -- texts sent on 27 come back "delivery failure"; CS attach
 			 * (1 attached, 2 detached) is what SMS over LTE (SGs) needs). Shown again when CS/PS change. */
-			static uint8_t last_cs = 0xff, last_ps = 0xff;
-
-			if (shown++ < 4 || value[1] != last_cs || value[2] != last_ps) {
-				hakios_say("nas: serving system: registration %u (0 none, 1 registered, 2 searching, 3 denied, 4 unknown), "
-				    "CS %u, PS %u (1 attached, 2 detached), network %u, %u radios%s%u\n", value[0], value[1], value[2],
+			if (track->shown++ < 4 || value[1] != track->last_cs || value[2] != track->last_ps) {
+				hakios_say("nas: SIM %u: serving system: registration %u (0 none, 1 registered, 2 searching, 3 denied, 4 unknown), "
+				    "CS %u, PS %u (1 attached, 2 detached), network %u, %u radios%s%u\n", track->subscription + 1u, value[0], value[1], value[2],
 				    value[3], value[4], value[4] ? ", the first " : "", value[4] ? value[5] : 0);
 			}
-			last_cs = value[1];
-			last_ps = value[2];
+			track->last_cs = value[1];
+			track->last_ps = value[2];
 			/*
 			 * The modem answers the serving system and the signal strength in separate messages, and
 			 * on this phone the two alternate ("registered, no reading" / "not registered, -86 dBm",
@@ -248,7 +244,7 @@ hakios_nas_apply(struct hakios_nas_state *state, const void *frame, size_t lengt
 			 */
 			next.registered = value[0] == 1;
 			if (!next.registered) {
-				nr_up = nr_offered = false;     /* (5G was the lost cell's) */
+				track->nr_up = track->nr_offered = false;     /* (5G was the lost cell's) */
 			}
 			next.bars = next.registered && next.has_signal ? bars_for(next.dbm) : 0;
 			serving = true;
@@ -308,7 +304,7 @@ hakios_nas_apply(struct hakios_nas_state *state, const void *frame, size_t lengt
 			next.plmn_mcc = state->mcc;
 			next.plmn_mnc = state->mnc;
 			named = true;
-		} else if (message == 0x20 && type == 0x01 && size >= 2 && !signal && !info_reads) {
+		} else if (message == 0x20 && type == 0x01 && size >= 2 && !signal && !track->info_reads) {
 			/* (11-23) Get Signal Strength, the old question: dBm (signed byte) and the radio interface (4 GSM, 5 UMTS,
 			 * 8 LTE, 12 NR) -- asked as well, for a modem whose Get Signal Info answers nothing we read */
 			/* (2026-12-16, issue #7) before the modem has a cell it answers "radio 0, -128 dBm": no reading, but the
@@ -333,12 +329,14 @@ hakios_nas_apply(struct hakios_nas_state *state, const void *frame, size_t lengt
 	if (message == 0x4d && nr_available != 0xff) {
 		bool offered = nr_available == 1 && nr_restricted != 1;
 
-		hakios_nas_nr_available = nr_available;
-		hakios_nas_nr_restricted = nr_restricted;
-		nr_not_offered = offered ? 0 : nr_not_offered + 1;
-		if (offered != nr_offered && (offered || nr_not_offered >= 3)) {
-			nr_offered = offered;
-			hakios_say("nas: 5G is %s on this cell (available %u, restricted %u)\n", offered ? "offered" : "not offered",
+		if (track->subscription == 0) {
+			hakios_nas_nr_available = nr_available;
+			hakios_nas_nr_restricted = nr_restricted;
+		}
+		track->nr_not_offered = offered ? 0 : track->nr_not_offered + 1;
+		if (offered != track->nr_offered && (offered || track->nr_not_offered >= 3)) {
+			track->nr_offered = offered;
+			hakios_say("nas: SIM %u: 5G is %s on this cell (available %u, restricted %u)\n", track->subscription + 1u, offered ? "offered" : "not offered",
 			    nr_available, nr_restricted);
 		}
 	}
@@ -351,21 +349,21 @@ hakios_nas_apply(struct hakios_nas_state *state, const void *frame, size_t lengt
 	if (message == 0x4f || message == 0x51) {
 		/* (the NR leg comes and goes in the answers: 5G kept until it has been missing from five in a row) */
 		if (nr_seen && nr_level >= -150 && nr_level <= -30) {
-			nr_up = true;
-			nr_missing = 0;
-		} else if (++nr_missing >= 5) {
-			nr_up = false;
+			track->nr_up = true;
+			track->nr_missing = 0;
+		} else if (++track->nr_missing >= 5) {
+			track->nr_up = false;
 		}
 		if (signal) {
-			info_reads = true;      /* the anchor from here: the old question is not listened to from now on */
-		} else if (nr_up && !legacy_reads) {
+			track->info_reads = true;      /* the anchor from here: the old question is not listened to from now on */
+		} else if (track->nr_up && !track->legacy_reads) {
 			level = nr_level;
 			signal = true;
 		}
 	} else if (message == 0x20 && signal) {
-		legacy_reads = true;
+		track->legacy_reads = true;
 	}
-	if (signal && (nr_up || (nr_offered && radio == 8))) {
+	if (signal && (track->nr_up || (track->nr_offered && radio == 8))) {
 		radio = 12;
 	}
 	if (signal && level >= -150 && level <= -30) {
@@ -390,7 +388,19 @@ nas_receive(void *context, uint32_t node, uint32_t port, const void *data, size_
 
 	if (!client->connected || node != client->peer_node || port != client->peer_port) return;
 	client->answers++;
-	if (hakios_nas_apply(&client->state, data, length) == 1 && client->changed != NULL)
+	if (client->track.subscription != 0) {
+		const uint8_t *m = data;
+
+		/* (dual_sim) nothing is taken from this client before the modem has bound it: unbound, it speaks of the first SIM */
+		if (length >= 14 && m[0] == 2 && le16(m + 3) == NAS_BIND_SUBSCRIPTION) {
+			client->bound = m[7] == 2 && le16(m + 10) == 0;
+			hakios_say("nas: SIM %u: the client is %s (result %u, error %u)\n", client->track.subscription + 1u,
+			    client->bound ? "BOUND" : "NOT BOUND: this SIM's network cannot be read", le16(m + 10), le16(m + 12));
+			return;
+		}
+		if (!client->bound) return;
+	}
+	if (hakios_nas_apply(&client->state, &client->track, data, length) == 1 && client->changed != NULL)
 		client->changed(client->context, &client->state);
 }
 
@@ -406,9 +416,18 @@ nas_server(void *context, bool arrived, uint32_t service, uint32_t version, uint
 		client->connected = true;
 		client->peer_node = node;
 		client->peer_port = port;
+		client->bound = false;
+		if (client->port != NULL && client->track.subscription != 0) {
+			/* Bind Subscription (NAS 0x45): TLV 1, one byte = 0 the first, 1 the second; it holds for this client alone */
+			uint8_t bind[7 + 4] = { 0, 1, 0, NAS_BIND_SUBSCRIPTION, 0, 4, 0, 1, 1, 0, client->track.subscription };
+
+			client->transaction = 1;
+			(void)client->transport->send(client->port, node, port, bind, sizeof(bind));
+		}
 		if (client->port != NULL) (void)hakios_nas_client_poll(client);
 	} else if (!arrived && client->connected && node == client->peer_node && port == client->peer_port) {
 		client->connected = false;
+		client->bound = false;
 		client->state = (struct hakios_nas_state){0};
 		if (client->changed != NULL) client->changed(client->context, &client->state);
 	}
@@ -418,10 +437,19 @@ int
 hakios_nas_client_open(struct hakios_nas_client *client, const struct hakios_qrtr_ops *transport,
     void (*changed)(void *, const struct hakios_nas_state *), void *context)
 {
+	return hakios_nas_client_open_sim(client, transport, changed, context, 0);
+}
+
+int
+hakios_nas_client_open_sim(struct hakios_nas_client *client, const struct hakios_qrtr_ops *transport,
+    void (*changed)(void *, const struct hakios_nas_state *), void *context, uint8_t subscription)
+{
 	int error;
 	if (client == NULL || transport == NULL || transport->open == NULL || transport->lookup == NULL ||
 	    transport->send == NULL || transport->close == NULL) return -1;
 	*client = (struct hakios_nas_client){0};
+	client->track.subscription = subscription;
+	client->track.last_cs = client->track.last_ps = 0xff;
 	client->transport = transport;
 	client->changed = changed;
 	client->context = context;

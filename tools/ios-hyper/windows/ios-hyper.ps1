@@ -17,9 +17,9 @@ $ErrorActionPreference = 'Stop'
 $env:WSL_UTF8 = '1'
 $script:Chinese = if ($Language) { $Language -like 'zh*' } else { (Get-UICulture).Name -like 'zh*' }
 
-$Repository = 'https://github.com/melvincarroz/ios-hyper.git'
-$Guide = 'https://github.com/melvincarroz/ios-hyper/blob/main/Documentation/ios-hyper-guide.md'
-$Issues = 'https://github.com/melvincarroz/ios-hyper/issues'
+$Repository = 'https://github.com/liuran001/pandora-ios.git'
+$Guide = 'https://github.com/liuran001/pandora-ios/blob/main/Documentation/ios-hyper-guide.md'
+$Issues = 'https://github.com/liuran001/pandora-ios/issues'
 $Ubuntu = 'Ubuntu-26.04'
 $PlatformTools = 'https://dl.google.com/android/repository/platform-tools-latest-windows.zip'
 $Ios = @{
@@ -179,16 +179,17 @@ function Test-Phone {
     }
     $devices = @((Invoke-Quiet $script:Adb @('devices')) | Where-Object { $_ -match "`t" })
     if ($devices.Count -eq 0) { Write-Bad (T 'No phone found.' '未找到手机。') (T 'Start HyperOS, turn on USB debugging (Developer options), connect the cable and allow this computer on the phone.' '请启动澎湃OS，在开发者选项中打开 USB 调试，连接数据线，并在手机上允许这台电脑。'); return }
-    if ($devices.Count -gt 1) { Write-Bad (T 'More than one Android device is connected.' '连接了多台安卓设备。') (T 'Leave only the Xiaomi 17 Pro Max connected.' '请只连接小米 17 Pro Max。'); return }
+    if ($devices.Count -gt 1) { Write-Bad (T 'More than one Android device is connected.' '连接了多台安卓设备。') (T 'Leave only your Xiaomi 17 Pro / 17 Pro Max connected.' '请只连接小米 17 Pro 或 17 Pro Max。'); return }
     if ($devices[0] -match 'unauthorized') { Write-Bad (T 'The phone has not allowed this computer.' '手机尚未允许这台电脑。') (T 'Unlock the phone and accept the USB debugging question.' '请解锁手机并允许 USB 调试。'); return }
     if ($devices[0] -notmatch "`tdevice$") { Write-Bad (T 'The phone is not in HyperOS (or still starting).' '手机不在澎湃OS中（或仍在启动）。') (T 'Start HyperOS, unlock it, and try again.' '请启动澎湃OS，解锁后重试。'); return }
 
     $answers = Invoke-Quiet $script:Adb @('shell', 'getprop ro.product.device; getprop ro.boot.slot_suffix; getprop ro.mi.os.version.incremental; getprop ro.boot.flash.locked')
-    if ($answers[0] -ne 'popsicle') {
-        Write-Bad (T "This phone is '$($answers[0])', not a Xiaomi 17 Pro Max (popsicle)." "这台手机是“$($answers[0])”，不是小米 17 Pro Max（popsicle）。") (T 'ios-hyper only works on the Xiaomi 17 Pro Max. Do not go on with another phone.' 'ios-hyper 只支持小米 17 Pro Max，请不要在其他手机上继续。')
+    if ($answers[0] -notin @('pandora', 'popsicle')) {
+        Write-Bad (T "This phone is '$($answers[0])', not a Xiaomi 17 Pro (pandora) or 17 Pro Max (popsicle)." "这台手机是“$($answers[0])”，不是小米 17 Pro（pandora）或 17 Pro Max（popsicle）。") (T 'pandora-ios only works on the Xiaomi 17 Pro (pandora) and 17 Pro Max (popsicle). Do not go on with another phone.' 'pandora-ios 只支持小米 17 Pro（pandora）和 17 Pro Max（popsicle），请不要在其他手机上继续。')
         return
     }
-    Write-Good (T "Xiaomi 17 Pro Max, HyperOS $($answers[2])" "小米 17 Pro Max，澎湃OS $($answers[2])")
+    $phoneLabel = if ($answers[0] -eq 'pandora') { T 'Xiaomi 17 Pro (pandora)' '小米 17 Pro（pandora）' } else { T 'Xiaomi 17 Pro Max (popsicle)' '小米 17 Pro Max（popsicle）' }
+    Write-Good (T "$phoneLabel, HyperOS $($answers[2])" "$phoneLabel，澎湃OS $($answers[2])")
     $root = Invoke-Quiet $script:Adb @('shell', 'su -c id -u')
     if ($root -contains '0') { Write-Good (T 'root works (so the bootloader is unlocked)' 'root 正常（说明 bootloader 已解锁）') }
     elseif ($answers[3] -eq '1') { Write-Bad (T 'No root, and the phone says its bootloader is locked.' '没有 root，并且手机显示 bootloader 已锁定。') (T "Unlock the bootloader (Xiaomi's own way; it erases the phone), then root it with KernelSU." '请先按小米官方方式解锁 bootloader（会清除手机数据），再用 KernelSU 获取 root。'); return }
@@ -288,7 +289,8 @@ cd $script:Folder
 W=`$(git rev-parse HEAD)
 if [ "`$(cat build/ios-hyper/out/BUILT-FROM 2>/dev/null)" = "`$W" ]; then echo 'already built from this version'; exit 0; fi
 if [ ! -f ios-hyper.conf ]; then
-	printf 'IPSW=%s\nPHONE_PULL=%s\n' "`$HOME/ios-hyper-files/$($Ios.Name)" "`$HOME/ios-hyper-files/phone" > ios-hyper.conf
+	BOARD=`$(cat "`$HOME/ios-hyper-files/phone/device" 2>/dev/null || echo pandora)
+	printf 'IPSW=%s\nPHONE_PULL=%s\nBOARD=%s\n' "`$HOME/ios-hyper-files/$($Ios.Name)" "`$HOME/ios-hyper-files/phone" "`$BOARD" > ios-hyper.conf
 fi
 export PATH="`$HOME/.local/bin:`$HOME/.cargo/bin:`$HOME/go/bin:`$HOME/.local/go/bin:`$PATH"
 bash ios-hyper-build.sh
@@ -310,7 +312,7 @@ bash $script:Folder/tools/ios-hyper/windows/phone.sh $step
 function Get-PhoneState {
     $state = @{}
     foreach ($line in (Invoke-Phone 'state')) { if ($line -match '^(\w+)=(.*)$') { $state[$Matches[1]] = $Matches[2] } }
-    if ($script:Code -ne 0 -or $state['device'] -ne 'popsicle') {
+    if ($script:Code -ne 0 -or $state['device'] -notin @('pandora', 'popsicle')) {
         throw (T 'The phone does not answer. It must be in HyperOS, unlocked, with USB debugging on. Then start this again.' '手机没有响应。请进入澎湃OS并解锁，打开 USB 调试，然后重新运行。')
     }
     return $state

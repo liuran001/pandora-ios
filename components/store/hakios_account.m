@@ -15,12 +15,14 @@
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import "hakios_store_ui.h"
+#include "store_country.h"
 
 #define TAG_AVATAR 0x4b41
 
 static NSString *const AccountChanged = @"HakiosAccountChanged";
 static NSString *acct_name, *acct_email;
 static BOOL acct_known;
+static void (^after_signin)(void);      /* what the sign-in page was opened for (a Get), done once it is through */
 
 static UIColor *
 rgb(unsigned v)
@@ -47,25 +49,38 @@ initials(void)
 static void
 account_refresh(void)
 {
-	__block NSString *name = nil, *email = nil;
+	__block NSString *name = nil, *email = nil, *why = nil;
+	__block int store = 0;
 
 	hakios_installer_talk(@"ACCOUNT", ^(NSString *line) {
 		if ([line hasPrefix:@"name "]) {
 			name = [line substringFromIndex:5];
 		} else if ([line hasPrefix:@"done "]) {
 			email = [line substringFromIndex:5];
+		} else if ([line hasPrefix:@"store "]) {
+			store = [line substringFromIndex:6].intValue;
+		} else if ([line hasPrefix:@"error "]) {
+			why = [line substringFromIndex:6];
 		}
 	}, ^(NSString *unreachable) {
-		if (unreachable != nil && acct_email != nil) {
-			acct_known = NO;        /* (installerd not there: the remembered account stays shown) */
+		/* only "needlogin" is signed out: anything else is a question without an answer, and the account stays shown */
+		if (email == nil && ![why isEqualToString:@"needlogin"]) {
+			acct_known = NO;
+			hakios_say(@"account: not known now (%@)", unreachable ?: why ?: @"no answer");
 			return;
 		}
 		acct_name = email != nil ? name : nil;
 		acct_email = email;
-		acct_known = unreachable == nil;
+		acct_known = YES;
 		[NSUserDefaults.standardUserDefaults setObject:email forKey:@"HakiosAccountEmail"];
 		[NSUserDefaults.standardUserDefaults setObject:email != nil ? name : nil forKey:@"HakiosAccountName"];
 		hakios_say(@"account: %@", email != nil ? @"signed in" : @"not signed in");
+		if (store != 0) {
+			const char *code = hakios_store_country_of([NSString stringWithFormat:@"%d", store].UTF8String);
+
+			hakios_say(@"account: its store is %d (%s), the pages' is %@%@", store, code ?: "?", hakios_store_country(),
+			    code != NULL && ![hakios_store_country() isEqualToString:@(code)] ? @": NOT THE SAME" : @"");
+		}
 		[NSNotificationCenter.defaultCenter postNotificationName:AccountChanged object:nil];
 	});
 }
@@ -266,6 +281,7 @@ redeem_image(void)
 /* ======================================================================== the sign-in page */
 
 @interface HKSignInController : UIViewController <UITextFieldDelegate>
+@property (nonatomic, copy) NSString *known;    /* the Apple Account to sign in again, or nil */
 @end
 
 @implementation HKSignInController {
@@ -325,6 +341,7 @@ redeem_image(void)
 	_email.keyboardType = UIKeyboardTypeEmailAddress;
 	_email.textContentType = UITextContentTypeUsername;
 	_email.returnKeyType = UIReturnKeyNext;
+	_email.text = _known;
 	_password = [self field:@"Password"];
 	_password.secureTextEntry = YES;
 	_password.textContentType = UITextContentTypePassword;
@@ -418,7 +435,7 @@ redeem_image(void)
 - (void)viewDidAppear:(BOOL)animated
 {
 	[super viewDidAppear:animated];
-	[(_asksCode ? _code : _email) becomeFirstResponder];
+	[(_asksCode ? _code : _email.text.length ? _password : _email) becomeFirstResponder];
 }
 
 - (void)goBack
@@ -507,7 +524,14 @@ redeem_image(void)
 		_keptEmail = _keptPassword = nil;
 		account_refresh();
 		[self.view endEditing:YES];
-		[self.navigationController popViewControllerAnimated:YES];
+		void (^then)(void) = after_signin;
+
+		after_signin = nil;
+		if (then != nil) {
+			[self.navigationController dismissViewControllerAnimated:YES completion:then];
+		} else {
+			[self.navigationController popViewControllerAnimated:YES];
+		}
 	} else if ([answer hasPrefix:@"need2fa"]) {
 		_keptEmail = email;
 		_keptPassword = password;
@@ -726,8 +750,25 @@ list_rows(void)
 	[self.navigationController dismissViewControllerAnimated:YES completion:nil];
 }
 
+/* signed in already: say so first (the sign-in page, empty, looked like "not signed in" every time) */
 - (void)openSignIn
 {
+	if (acct_email != nil) {
+		UIAlertController *a = [UIAlertController alertControllerWithTitle:hakios_text(@"Signed In", @"已登录")
+		    message:acct_email preferredStyle:UIAlertControllerStyleAlert];
+
+		[a addAction:[UIAlertAction actionWithTitle:hakios_text(@"OK", @"好") style:UIAlertActionStyleCancel handler:nil]];
+		[a addAction:[UIAlertAction actionWithTitle:hakios_text(@"Use Another Account", @"换一个账户")
+		    style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { (void)x; [self showSignIn]; }]];
+		[self presentViewController:a animated:YES completion:nil];
+		return;
+	}
+	[self showSignIn];
+}
+
+- (void)showSignIn
+{
+	after_signin = nil;
 	[self.navigationController pushViewController:[[HKSignInController alloc] init] animated:YES];
 }
 
@@ -736,6 +777,15 @@ list_rows(void)
 	[UIApplication.sharedApplication openURL:[NSURL URLWithString:@"App-prefs:STORE"] options:@{} completionHandler:nil];
 }
 @end
+
+static HKSignInController *
+sign_in_again(void)
+{
+	HKSignInController *c = [[HKSignInController alloc] init];
+
+	c.known = acct_email;
+	return c;
+}
 
 static void
 present_sheet(BOOL signin)
@@ -750,7 +800,7 @@ present_sheet(BOOL signin)
 	    [((UINavigationController *)top).viewControllers.firstObject isKindOfClass:HKProfileController.class]) {
 		nav = (UINavigationController *)top;         /* already open: just go to the sign-in page */
 		if (signin && ![nav.topViewController isKindOfClass:HKSignInController.class]) {
-			[nav pushViewController:[[HKSignInController alloc] init] animated:YES];
+			[nav pushViewController:sign_in_again() animated:YES];
 		}
 		return;
 	}
@@ -758,15 +808,16 @@ present_sheet(BOOL signin)
 	nav.navigationBarHidden = YES;
 	nav.modalPresentationStyle = UIModalPresentationPageSheet;
 	if (signin) {
-		[nav pushViewController:[[HKSignInController alloc] init] animated:NO];
+		[nav pushViewController:sign_in_again() animated:NO];
 	}
 	[top presentViewController:nav animated:YES completion:nil];
 }
 
 void
-hakios_account_present_signin(void)
+hakios_account_present_signin(void (^then)(void))
 {
 	dispatch_async(dispatch_get_main_queue(), ^{
+		after_signin = [then copy];
 		present_sheet(YES);
 	});
 }

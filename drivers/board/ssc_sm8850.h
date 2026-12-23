@@ -995,6 +995,33 @@ ssc_handle(const struct ssc_msg *m)
 }
 
 /* what has come, handled, until *done or the time is up */
+/* (idle_probe=N, board/idle_probe.c) the hub's streams stopped, and how often this thread looks for its messages */
+static volatile bool ssc_streaming, ssc_hold_wish, ssc_hold_changed;
+static volatile uint32_t ssc_look_ms = 2;
+
+bool hakios_ssc_idle_hold(bool on);
+bool
+hakios_ssc_idle_hold(bool on)
+{
+	if (on && !ssc_streaming) {
+		return false;
+	}
+	ssc_hold_wish = on;
+	ssc_hold_changed = true;                /* (ssc_pump() ends at once, and ssc_stream_test() does it) */
+	return true;
+}
+
+bool hakios_ssc_idle_looks(bool on);
+bool
+hakios_ssc_idle_looks(bool on)
+{
+	if (on && !ssc_streaming) {
+		return false;
+	}
+	ssc_look_ms = on ? 20 : 2;
+	return true;
+}
+
 static void
 ssc_pump(uint32_t ms, volatile bool *done)
 {
@@ -1004,7 +1031,7 @@ ssc_pump(uint32_t ms, volatile bool *done)
 		struct ssc_msg *m = ssc_pop();
 
 		if (m == NULL) {
-			sleep_ms(2);
+			sleep_ms(ssc_look_ms);
 			continue;
 		}
 		ssc_handle(m);
@@ -1070,6 +1097,27 @@ ssc_look(void)
 	}
 }
 
+/* the streams with a rate (not those that speak only when something changes: light, proximity, raise to wake) stopped, or asked for again */
+static void
+ssc_hold(const unsigned *started, const uint32_t *rate_bits, unsigned count, bool stop)
+{
+	unsigned done = 0;
+
+	for (unsigned i = 0; i < count; i++) {
+		const struct ssc_sensor *s = &ssc_found[ssc_streams[started[i]].sensor];
+		uint8_t config[8];
+		struct ssc_pb c = { config, 0, sizeof(config), false };
+
+		if (rate_bits[i] == 0) {
+			continue;
+		}
+		ssc_pb_fixed32(&c, 1, rate_bits[i]);
+		done += ssc_request(started[i], s->low, s->high, stop ? SSC_MSG_DISABLE : SSC_MSG_SENSOR_CONFIG, stop ? NULL : config,
+		    stop ? 0 : c.n);
+	}
+	tell("ssc: %u streams %s\n", done, stop ? "stopped" : "asked for again");
+}
+
 /* ssc=2: 30 s of samples from the first sensor of each of these types */
 static void
 ssc_stream_test(void)
@@ -1090,7 +1138,8 @@ ssc_stream_test(void)
 		{ "mag_cal", 0 },
 	};
 	unsigned started[12], count = 0;
-	bool have_ttw = false;
+	uint32_t started_rate[12];
+	bool have_ttw = false, held = false;
 
 	for (unsigned j = 0; j < ssc_found_count; j++) {
 		have_ttw |= strcmp(ssc_found[j].type, "tilt_to_wake") == 0;
@@ -1120,6 +1169,7 @@ ssc_stream_test(void)
 			if (ssc_request(index, s->low, s->high, on_change ? SSC_MSG_ONCHANGE_CONFIG : SSC_MSG_SENSOR_CONFIG, config,
 			    c.n)) {
 				ssc_say("ssc: %s (\"%s\"): asked for its samples (%s)\n", s->type, s->name, on_change ? "on change" : "streaming");
+				started_rate[count] = on_change ? 0 : service[w].rate_bits;
 				started[count++] = index;
 			}
 			break;
@@ -1128,8 +1178,17 @@ ssc_stream_test(void)
 	if (ssc_level >= 3) {
 		/* ssc=3: the streams stay on for good; the kept lines said again for ten minutes, then a summary every 5 min */
 		ssc_say("ssc: %u streams on for iOS (ssc=3)\n", count);
+		ssc_streaming = true;
 		for (unsigned round = 1;; round++) {
-			ssc_pump(15000, NULL);
+			ssc_pump(15000, &ssc_hold_changed);
+			while (ssc_hold_changed) {
+				ssc_hold_changed = false;
+				if (ssc_hold_wish != held) {
+					held = !held;
+					ssc_hold(started, started_rate, count, held);
+				}
+				ssc_pump(15000, &ssc_hold_changed);
+			}
 			if (round <= 40) {
 				tell("ssc: AGAIN %u/40 (%u lines):\n", round, ssc_kept_count);
 				for (unsigned i = 0; i < ssc_kept_count; i++) {

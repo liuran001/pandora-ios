@@ -22,8 +22,39 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <stdarg.h>
+#include <stdbool.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
+
+static bool
+apple_auth_active(void)
+{
+	struct stat st;
+	char args[1024] = { 0 };
+	size_t len = sizeof(args) - 1;
+
+	if (lstat("/private/var/db/hakios-auth/disable_auth_compat", &st) == 0) {
+		return false;
+	}
+	if (lstat("/private/var/db/hakios-auth/enable_auth_compat", &st) == 0) {
+		return true;
+	}
+	if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) == 0) {
+		const char *keys[2] = { "apple_auth", "apple_icloud" };
+		for (int i = 0; i < 2; i++) {
+			size_t klen = strlen(keys[i]);
+			for (const char *p = args; (p = strstr(p, keys[i])) != NULL; p += klen) {
+				if ((p == args || p[-1] == ' ' || p[-1] == '\t') && p[klen] == '=' && p[klen + 1] == '1' &&
+				    (p[klen + 2] == '\0' || p[klen + 2] == ' ' || p[klen + 2] == '\t')) {
+					return true;
+				}
+			}
+		}
+	}
+	return false;
+}
 
 static void
 say(const char *format, ...)
@@ -360,6 +391,10 @@ __attribute__((constructor))
 static void
 hakios_followup_init(void)
 {
+	if (apple_auth_active()) {
+		say("apple_auth/apple_icloud active, leaving Apple Account alerts and follow-ups untouched");
+		return;
+	}
 	if (strcmp(getprogname(), "accountsd") == 0) {
 		in_accountsd();
 	}

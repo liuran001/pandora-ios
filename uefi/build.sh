@@ -19,6 +19,9 @@ set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 die() { echo "uefi/build.sh: $*" >&2; exit 1; }
 FETCH_ONLY=0
+# BOARD=pandora (Xiaomi 17 Pro): uefi/board-pkg.py makes its package from popsiclePkg (the default: popsicle)
+BOARD=${BOARD:-popsicle}
+case "$BOARD" in popsicle|pandora) ;; *) die "BOARD=$BOARD: popsicle or pandora";; esac
 if [ "${1:-}" = --fetch ]; then
 	FETCH_ONLY=1
 else
@@ -26,8 +29,8 @@ else
 	OUT=${2:?usage: uefi/build.sh PHONE OUT.fd}
 fi
 for t in git python3 clang aarch64-linux-gnu-objcopy make; do command -v $t > /dev/null || die "no $t (sudo apt install git python3-venv clang lld binutils-aarch64-linux-gnu make)"; done
-[ $FETCH_ONLY = 1 ] || { [ -d "$PHONE/uefi/Binaries/popsicle/QcomPkg" ] && [ -f "$PHONE/uefi/popsicle.dtb" ]; } ||
-	die "no $PHONE/uefi/{Binaries/popsicle,popsicle.dtb}: tools/ios-hyper/phone/arrange-phone-files.py makes them"
+[ $FETCH_ONLY = 1 ] || { [ -d "$PHONE/uefi/Binaries/$BOARD/QcomPkg" ] && [ -f "$PHONE/uefi/$BOARD.dtb" ]; } ||
+	die "no $PHONE/uefi/{Binaries/$BOARD,$BOARD.dtb}: tools/ios-hyper/phone/arrange-phone-files.py (BOARD=$BOARD) makes them"
 if [ -z "${MU:-}" ]; then
 	if [ -n "${XNUDEPS:-}" ]; then MU=$XNUDEPS/external/Mu-Silicium; else MU=$(cd "$HERE/.." && pwd)/build/Mu-Silicium; fi
 fi
@@ -59,21 +62,24 @@ fi
 [ $FETCH_ONLY = 0 ] || { echo "  Mu-Silicium: $MU (at $PIN, patched)"; exit 0; }
 
 # --- this port's package, the phone's drivers and device tree, Silicium's UFS driver
-rm -rf "$MU/Platforms/Xiaomi/popsiclePkg" "$MU/Binaries/popsicle"
+PKG=$MU/Platforms/Xiaomi/${BOARD}Pkg
+rm -rf "$PKG" "$MU/Binaries/$BOARD"
 mkdir -p "$MU/Platforms/Xiaomi"
-cp -r "$HERE/popsiclePkg" "$MU/Platforms/Xiaomi/popsiclePkg"
-cp -r "$PHONE/uefi/Binaries/popsicle" "$MU/Binaries/popsicle"
+python3 "$HERE/board-pkg.py" "$BOARD" "$PKG" || die "no package for $BOARD (uefi/board-pkg.py)"
+cp -r "$PHONE/uefi/Binaries/$BOARD" "$MU/Binaries/$BOARD"
+# (pandora) the same FD place and boot image as popsicle's: Silicium's build_uefi.py -d BOARD reads Configs/BOARD.toml
+[ -f "$MU/Resources/Configs/$BOARD.toml" ] || cp "$MU/Resources/Configs/popsicle.toml" "$MU/Resources/Configs/$BOARD.toml"
 UFS=$MU/Binaries/infiniti/QcomPkg/Drivers/UFSDxe/UFSDxe.patched.efi
 [ "$(sha1sum < "$UFS" | cut -c1-40)" = 2ce588293a38ec1cd365234b74dd0b2566c94b71 ] || die "$UFS is not the UFS driver this phone needs"
-cp "$UFS" "$MU/Platforms/Xiaomi/popsiclePkg/Binaries/UFSDxe/UFSDxe.efi"
-cp "$PHONE/uefi/popsicle.dtb" "$MU/Platforms/Xiaomi/popsiclePkg/FdtBlob/popsicle.dtb"
+cp "$UFS" "$PKG/Binaries/UFSDxe/UFSDxe.efi"
+cp "$PHONE/uefi/$BOARD.dtb" "$PKG/FdtBlob/$BOARD.dtb"
 
 # --- diagnosis only (never for a phone's everyday image), when the screen stays black before the boot menu:
 #   UEFI_DIAG=sec  the very first UEFI code paints the screen white, waits 10 s and restarts the phone (SiliciumPkg's
 #                  Sec.c POPSICLE_SEC_PROBE): white = the UEFI starts; black = it is never reached
 #   UEFI_DIAG=log  the UEFI's debug log drawn ON the screen (Silicium's FrameBufferSerialPortLib), 30 ms a line: its last
 #                  lines show where it stops
-DSC=$MU/Platforms/Xiaomi/popsiclePkg/popsicle.dsc
+DSC=$PKG/$BOARD.dsc
 case "${UEFI_DIAG:-}" in
 "") ;;
 sec)
@@ -81,7 +87,7 @@ sec)
 	grep -q '^  \*_\*_AARCH64_CC_FLAGS = -DPOPSICLE_SEC_PROBE=1' "$DSC" || die "UEFI_DIAG=sec: the probe line is not in $DSC"
 	echo "  UEFI_DIAG=sec: white screen for 10 s, then a restart (a diagnosis build, not for everyday use)";;
 log)
-	sed -i 's#^  SerialPortLib|popsiclePkg/Library/SilentFrameBufferSerialPortLib/SilentFrameBufferSerialPortLib.inf#  SerialPortLib|SiliciumPkg/Library/FrameBufferSerialPortLib/FrameBufferSerialPortLib.inf#' "$DSC"
+	sed -i 's#^  SerialPortLib|'"$BOARD"'Pkg/Library/SilentFrameBufferSerialPortLib/SilentFrameBufferSerialPortLib.inf#  SerialPortLib|SiliciumPkg/Library/FrameBufferSerialPortLib/FrameBufferSerialPortLib.inf#' "$DSC"
 	sed -i 's#PcdFrameBufferDelay|1000 #PcdFrameBufferDelay|30000#' "$DSC"
 	grep -q 'SiliciumPkg/Library/FrameBufferSerialPortLib' "$DSC" && grep -q 'PcdFrameBufferDelay|30000' "$DSC" ||
 		die "UEFI_DIAG=log: could not switch the log onto the screen in $DSC"
@@ -89,7 +95,7 @@ log)
 *) die "UEFI_DIAG=$UEFI_DIAG: sec or log";;
 esac
 mkdir -p "$MU/Resources/DTBs"
-cp "$PHONE/uefi/popsicle.dtb" "$MU/Resources/DTBs/popsicle.dtb"
+cp "$PHONE/uefi/$BOARD.dtb" "$MU/Resources/DTBs/$BOARD.dtb"
 
 # --- Silicium's build, in its own Python environment
 if [ ! -x "$MU/.venv/bin/python3" ]; then
@@ -113,11 +119,11 @@ if [ ! -d "$NASM_DIR/mu_nasm" ]; then
 fi
 # (the tools stuart fetches -- BaseTools, nasm, the crypto binaries -- are brought up to date first: they remember the
 # folder they were fetched into, and a moved tree refuses them otherwise)
-(cd "$MU" && CLANGPDB_AARCH64_PREFIX=aarch64-linux-gnu- "$MU/.venv/bin/python3" Platforms/Xiaomi/popsiclePkg/DeviceBuild.py \
-	--update -t DEBUG > "$MU/update-popsicle.log" 2>&1) || { tail -25 "$MU/update-popsicle.log"; die "stuart update failed ($MU/update-popsicle.log)"; }
-(cd "$MU" && CLANGPDB_AARCH64_PREFIX=aarch64-linux-gnu- "$MU/.venv/bin/python3" build_uefi.py -d popsicle -r DEBUG \
-	> "$MU/build-popsicle.log" 2>&1) || { tail -25 "$MU/build-popsicle.log"; die "the UEFI build failed ($MU/build-popsicle.log)"; }
-FD=$MU/Build/popsiclePkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd
+(cd "$MU" && CLANGPDB_AARCH64_PREFIX=aarch64-linux-gnu- "$MU/.venv/bin/python3" "Platforms/Xiaomi/${BOARD}Pkg/DeviceBuild.py" \
+	--update -t DEBUG > "$MU/update-$BOARD.log" 2>&1) || { tail -25 "$MU/update-$BOARD.log"; die "stuart update failed ($MU/update-$BOARD.log)"; }
+(cd "$MU" && CLANGPDB_AARCH64_PREFIX=aarch64-linux-gnu- "$MU/.venv/bin/python3" build_uefi.py -d "$BOARD" -r DEBUG \
+	> "$MU/build-$BOARD.log" 2>&1) || { tail -25 "$MU/build-$BOARD.log"; die "the UEFI build failed ($MU/build-$BOARD.log)"; }
+FD=$MU/Build/${BOARD}Pkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd
 [ "$(stat -c %s "$FD")" = $((0x300000)) ] || die "$FD is not 3 MB"
 mkdir -p "$(dirname "$OUT")"
 cp "$FD" "$OUT"

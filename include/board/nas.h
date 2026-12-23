@@ -23,8 +23,16 @@ struct hakios_nas_state {
 	uint16_t plmn_mcc, plmn_mnc;
 };
 
+/* What is kept between one client's answers; one per SIM (2026-12-22: these were statics, shared by every client). */
+struct hakios_nas_track {
+	uint8_t subscription;   /* 0 the first SIM (the client is not bound), 1 the second */
+	bool info_reads, legacy_reads, nr_up, nr_offered;
+	unsigned nr_missing, nr_not_offered, shown;
+	uint8_t last_cs, last_ps;
+};
+
 /* Apply one complete QMI NAS frame. 1: state changed; 0: ignored; -1: malformed. */
-int hakios_nas_apply(struct hakios_nas_state *state, const void *frame, size_t length);
+int hakios_nas_apply(struct hakios_nas_state *state, struct hakios_nas_track *track, const void *frame, size_t length);
 
 struct hakios_qrtr_ops;
 struct hakios_qrtr_port;
@@ -41,12 +49,17 @@ struct hakios_nas_client {
 	uint16_t transaction;
 	uint32_t answers;       /* NAS frames received, changed or not */
 	bool connected;
+	bool bound;             /* (a second SIM's client) the modem took the bind */
+	struct hakios_nas_track track;
 	uint16_t name_asked_mcc, name_asked_mnc;        /* (Get PLMN Name: for which network, and how often) */
 	uint8_t name_tries;
 };
 
 int hakios_nas_client_open(struct hakios_nas_client *client, const struct hakios_qrtr_ops *transport,
     void (*changed)(void *, const struct hakios_nas_state *), void *context);
+/* The same for one SIM of two: subscription 0 the first (as above, not bound), 1 the second (bound before anything is asked). */
+int hakios_nas_client_open_sim(struct hakios_nas_client *client, const struct hakios_qrtr_ops *transport,
+    void (*changed)(void *, const struct hakios_nas_state *), void *context, uint8_t subscription);
 /* Get Serving System and Get Signal Info. Poll regularly until indications are configured. */
 int hakios_nas_client_poll(struct hakios_nas_client *client);
 void hakios_nas_client_close(struct hakios_nas_client *client);

@@ -343,8 +343,8 @@ def inspect(phone, system_end):
     """everything about the phone's DSU this needs, read and checked; writes nothing"""
     if phone.run('get-state').strip() != 'device':
         raise Refused('no phone in HyperOS on adb')
-    if phone.su('getprop ro.product.device').strip() != 'popsicle':
-        raise Refused('this is not a Xiaomi 17 Pro Max (popsicle)')
+    if phone.su('getprop ro.product.device').strip() not in ('popsicle', 'pandora'):
+        raise Refused('this is not a Xiaomi 17 Pro Max (popsicle) or 17 Pro (pandora)')
     if phone.su('id -u').strip() != '0':
         raise Refused('no root for the shell (grant "Shell" in KernelSU/Magisk)')
     if phone.su('getprop ro.gsid.image_running').strip() == '1':

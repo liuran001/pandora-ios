@@ -163,10 +163,9 @@ dt_identity(struct dt_writer *w, const struct identity_prop *props, uint32_t cou
 			dt_prop(w, props[i].name, v, props[i].length <= 8 ? props[i].length : 4);
 			continue;
 		}
-		/* (11-26) built in with island=2868: the iPhone 18 Pro Max's iPhone19,3 (the owner's; tested with pt=19,3 that day:
-		   no visible change); pt= still sets another */
-		if ((product_model[0] != 0 || island_subtype == 2868) && w->depth == 1 && str_eq(props[i].name, "model")) {
-			dt_prop_str(w, props[i].name, product_model[0] != 0 ? product_model : "iPhone19,3");   /* (the root only: depth 1) */
+		/* (11-26) built in with island=2868/2622: iPhone 18 Pro Max (iPhone19,3) / 18 Pro (iPhone19,2); pt= still sets another */
+		if ((product_model[0] != 0 || phone_screen()) && w->depth == 1 && str_eq(props[i].name, "model")) {
+			dt_prop_str(w, props[i].name, product_model[0] != 0 ? product_model : island_subtype == 2868 ? "iPhone19,3" : "iPhone19,2");   /* (the root only: depth 1) */
 			continue;
 		}
 		if (str_eq(props[i].name, "artwork-display-gamut") && !gamut_p3) {
