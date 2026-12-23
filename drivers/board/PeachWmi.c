@@ -378,6 +378,13 @@ static int ap_event(PeachWmi *w, unsigned id, const unsigned char *p, unsigned l
  */
 static int our_pdev(const PeachWmi *w, unsigned pdev)
 { return pdev == w->radio.pdev || (peach_wmi_init_dual && w->dual_valid && pdev == w->dual_pdev); }
+/* (wifi_scan_fast) is this channel among those of the scan under way (scan_wanted, all its passes)? */
+static int scan_has(const PeachWmi *w, unsigned frequency)
+{
+    for (unsigned i = 0; i < w->channel_count; i++)
+        if (w->channels[i].frequency == frequency) return (w->scan_wanted >> i) & 1;
+    return 0;
+}
 static void management_event(PeachWmi *w, const unsigned char *p, size_t n)
 {
     unsigned len = u32(p) & 0xffff;
@@ -489,7 +496,9 @@ static void management_event(PeachWmi *w, const unsigned char *p, size_t n)
         frequency = home;
     }
     for (i = 0; i < w->bss_count && memcmp(w->bss[i].bssid, frame + 16, 6); i++) {}
-    if (i < w->bss_count && leaked && !w->bss[i].leaked) return; /* what its own channel said stands */
+    /* (wifi_scan_fast) kept from a scan before this one, and its channel is being scanned again: this scan has the say */
+    unsigned stale = i < w->bss_count && w->bss[i].seen_us < w->scan_began_us;
+    if (i < w->bss_count && leaked && !w->bss[i].leaked && !(stale && scan_has(w, frequency))) return; /* what its own channel said stands */
     if (i == w->bss_count) {
         if (i == PEACH_WMI_BSS_ENTRIES) {
             /* A full cache must not retain only the first scanned
@@ -502,7 +511,7 @@ static void management_event(PeachWmi *w, const unsigned char *p, size_t n)
             i = weakest;
         } else w->bss_count++;
         memset(&w->bss[i], 0, sizeof(w->bss[i]));
-    } else if (w->bss[i].frequency != frequency && rssi <= w->bss[i].rssi) {
+    } else if (w->bss[i].frequency != frequency && rssi <= w->bss[i].rssi && !stale) {
         /* Never let a weaker off-channel duplicate overwrite a stronger entry. */
         return;
     }
@@ -1051,6 +1060,12 @@ static int scan_channel(PeachWmi *w, unsigned frequency, unsigned band)
     w->channels[w->channel_count++] = (PeachWmiScanChannel){frequency, flags, power, antenna};
     return 0;
 }
+/*
+ * (wifi_scan_fast=2) May we speak first on this channel? None of the rule's flags (scan_channel(): off, passive only, no OFDM,
+ * radar, under this file's reading of them and ath12k's, reg.c) and, whatever the rules say, not where radar is looked out for.
+ */
+static int may_ask(const PeachWmiScanChannel *c)
+{ return !(c->flags & 15) && (c->frequency < 5250 || c->frequency > 5730); }
 static int configure_scan_channels(PeachWmi *w)
 {
     const unsigned five_ghz[] = {36,40,44,48,52,56,60,64,100,104,108,112,116,
@@ -1071,7 +1086,7 @@ static int configure_scan_channels(PeachWmi *w)
         const PeachWmiScanChannel *c = &w->channels[i];
         tlv(p, TAG_CHANNEL, 24); p32(p + 4, c->frequency); p32(p + 8, c->frequency);
         unsigned mode = c->frequency < 2500 ? ((c->flags & 4) ? 2 : 1) : 0;
-        p32(p + 16, mode | 1u << 7 | ((c->flags & 2) ? 1u << 10 : 0));
+        p32(p + 16, mode | (w->scan_asks && may_ask(c) ? 0 : 1u << 7) | ((c->flags & 2) ? 1u << 10 : 0));
         p32(p + 20, c->power << 8 | c->power << 16);
         p32(p + 24, c->antenna | c->power << 8); /* 20MHz width enum=0 */
     }
@@ -1117,6 +1132,7 @@ static int run_scan_pass(PeachWmi *w, const PeachWmiRegDomain *r, unsigned band_
         unsigned f = w->channels[i].frequency;
         if (band_filter == 1 && f >= 4000) continue;
         if (band_filter == 2 && f < 4000) continue;
+        if (w->scan_mask && !((w->scan_mask >> i) & 1)) continue;
         freqs[count++] = f;
     }
     if (!count) return 0;
@@ -1135,9 +1151,19 @@ static int run_scan_pass(PeachWmi *w, const PeachWmiRegDomain *r, unsigned band_
     /* PASSIVE + FILTER_PROBE_REQ; request channel counters when asked. */
     p32(p + 68, count);
     p32(p + 72, 1); /* broadcast BSSID, as in ath12k_wmi_start_scan_init */
+    unsigned names = !w->scan_asks ? 0 : w->scan_name_bytes ? 2 : 1;
+    if (names) {
+        /* ath12k's active scan (wmi.c, ath12k_wmi_start_scan_init: 50 ms, the first probe after 5): not PASSIVE; the rates
+         * the band has in the probe (CCK 4, OFDM 8); STRICT_PASSIVE_ON_PCHN: a channel the list calls passive stays so */
+        p32(p + 24, 50); p32(p + 56, 5);
+        p32(p + 60, 0x20 | 8 | (band_filter == 2 ? 0 : 4) | 0x10000);
+        p32(p + 76, names);
+    }
     p += 172; tlv(p, TAG_U32, count * 4); p += 4;
     for (unsigned i = 0; i < count; i++, p += 4) p32(p, freqs[i]);
-    tlv(p, 19, 0); p += 4; /* no SSID filter */
+    tlv(p, 19, names * 36); p += 4; /* no SSID filter; asking: a length and 32 bytes each, everybody first (length 0) */
+    if (names == 2) { p32(p + 36, w->scan_name_bytes); memcpy(p + 40, w->scan_name, w->scan_name_bytes); }
+    p += names * 36;
     tlv(p, 19, 8); p += 4;
     memset(p, 255, 6); p += 8; /* wmi_mac_addr broadcast; reserved bits zero */
     const unsigned empty_tags[] = {17,18,17,19,19};
@@ -1162,7 +1188,8 @@ static int run_scan_pass(PeachWmi *w, const PeachWmiRegDomain *r, unsigned band_
     }
     return 0;
 }
-int peach_wmi_passive_scan(PeachWmi *w)
+/* everything before a scan's first pass: the rules, the channel list, the vdev */
+static int scan_begin(PeachWmi *w)
 {
     if (!w || w->phase != 2 || !w->ready || !w->radio.valid || w->radio.phy >= 3 ||
         w->scan_active || w->vdev_stop_sent || (w->vdev_start_sent && !w->vdev_up_sent))
@@ -1181,12 +1208,78 @@ int peach_wmi_passive_scan(PeachWmi *w)
     WTRY(w, configure_scan_channels(w));
     WTRY(w, create_scan_vdev(w));
     if (!r->valid || r->generation != w->scan_reg_generation) return bad(w);
+    return 0;
+}
+/*
+ * (wifi_scan_fast) After a scan: of the channels scanned only what was heard since it began is there; of the others what was heard
+ * within PEACH_WMI_HELD_US (fuxi's SHENG_WIFI_HELD_MS, a minute), and nothing of a channel the rules no longer have. Returns
+ * how many were kept from before.
+ */
+static unsigned forget_unheard(PeachWmi *w)
+{
+    uint64_t now = w->htc->ops.now_us(w->htc->ops.context);
+    unsigned left = 0, kept = 0;
+    for (unsigned j = 0; j < w->bss_count; j++) {
+        const PeachWmiBss *b = &w->bss[j];
+        unsigned i;
+        if (b->seen_us < w->scan_began_us) {
+            for (i = 0; i < w->channel_count && w->channels[i].frequency != b->frequency; i++) {}
+            if (i == w->channel_count || ((w->scan_wanted >> i) & 1) || now - b->seen_us > PEACH_WMI_HELD_US) continue;
+            kept++;
+        }
+        if (left != j) w->bss[left] = *b;
+        left++;
+    }
+    w->bss_count = left;
+    return kept;
+}
+int peach_wmi_scan(PeachWmi *w, const PeachWmiScanAsk *ask, PeachWmiScanDone *done)
+{
+    if (!w || !ask || !done || w->scan_active || ask->ssid_bytes > sizeof(w->scan_name) ||
+        (ask->frequency_count && !ask->frequencies)) return PeachMhiInvalid;
+    memset(done, 0, sizeof(*done));
+    w->scan_asks = ask->active != 0; w->scan_mask = w->scan_wanted = 0;
+    int err = scan_begin(w);
+    if (err) { w->scan_asks = 0; return err; }
+    const PeachWmiRegDomain *r = &w->regulatory[w->radio.phy];
+    uint64_t asks = 0, listens = 0;
+    for (unsigned i = 0; i < w->channel_count; i++) {
+        unsigned k;
+        for (k = 0; k < ask->frequency_count && ask->frequencies[k] != w->channels[i].frequency; k++) {}
+        if (ask->frequency_count && k == ask->frequency_count) continue;
+        if (ask->active && may_ask(&w->channels[i])) { asks |= 1ull << i; done->asked++; }
+        else { listens |= 1ull << i; done->listened++; }
+    }
+    w->scan_wanted = asks | listens; w->bss_dropped = 0;
+    w->scan_name_bytes = ask->ssid_bytes; memcpy(w->scan_name, ask->ssid, sizeof(w->scan_name));
+    w->scan_began_us = w->htc->ops.now_us(w->htc->ops.context);
+    w->rx_mgmt_5g = w->rx_mgmt_other_pdev = w->rx_mgmt_bad_status = 0;
+    w->rx_mgmt_no_chan = w->rx_mgmt_not_beacon = 0;
+    /* the passes: a band at a time as peach_wmi_passive_scan does, asking first (it is over sooner) */
+    unsigned first = peach_wmi_split_scan ? 1 : 0, last = peach_wmi_split_scan ? 2 : 0;
+    for (unsigned band = first; !err && band <= last; band++) {
+        if (asks) { w->scan_mask = asks; err = run_scan_pass(w, r, band, 0); }
+        if (!err && listens) { w->scan_asks = 0; w->scan_mask = listens; err = run_scan_pass(w, r, band, 0); w->scan_asks = asks != 0; }
+    }
+    w->scan_asks = w->scan_name_bytes = 0; w->scan_mask = 0;
+    if (err) { w->scan_done = 0; w->bss_count = 0; }
+    else {
+        done->kept = forget_unheard(w);
+        w->scan_done = w->scan_finished = 1; /* (also with nothing to scan: what is held stands) */
+    }
+    w->scan_wanted = 0; w->scan_began_us = 0;
+    return err;
+}
+int peach_wmi_passive_scan(PeachWmi *w)
+{
+    int err = scan_begin(w);
+    if (err) return err;
+    const PeachWmiRegDomain *r = &w->regulatory[w->radio.phy];
     memset(w->bss, 0, sizeof(w->bss)); w->bss_count = w->bss_dropped = 0;
     w->rx_mgmt_5g = w->rx_mgmt_other_pdev = w->rx_mgmt_bad_status = 0;
     w->rx_mgmt_no_chan = w->rx_mgmt_not_beacon = 0;
     unsigned want_stats = (w->scan_id == 0);
     if (want_stats) w->scan_stat_count = 0;
-    int err;
     if (peach_wmi_split_scan) {
         err = run_scan_pass(w, r, 1, want_stats);
         if (!err) err = run_scan_pass(w, r, 2, want_stats);

@@ -151,7 +151,21 @@ typedef struct {
     uint32_t peer_rssi, peer_tx_kbps, peer_rx_kbps, peer_stats, peer_stats_asked, peer_stats_raw;
     unsigned dual_lmac; /* the other MAC's, for its TX descriptors */
     PeachWmiAp ap;
+    /* (HakiOS, wifi_scan_fast) of the pass under way: the channels it is of, a bit each of channels[] (0: all of them), and
+     * whether it asks (probe requests) or only listens; when the scan began (0: one that forgot everything first) */
+    uint64_t scan_mask, scan_wanted, scan_began_us; /* (scan_wanted: of all its passes) */
+    unsigned scan_asks, scan_name_bytes;
+    unsigned char scan_name[32];
 } PeachWmi;
+/* (HakiOS, wifi_scan_fast) a scan of the channels asked for alone */
+typedef struct {
+    const uint16_t *frequencies; /* MHz; those the country's rules do not have are left out */
+    unsigned frequency_count;    /* 0: every channel */
+    unsigned active;             /* 1: ask where the rules let us speak first, listen elsewhere */
+    unsigned ssid_bytes;         /* asked for by name as well as everybody (0: everybody alone) */
+    unsigned char ssid[32];
+} PeachWmiScanAsk;
+typedef struct { unsigned asked, listened, kept; } PeachWmiScanDone; /* channels; networks kept from scans before */
 /* (HakiOS 2026-12-06) WMI_SET_CURRENT_COUNTRY before the first scan; waits for the new rules (5 s). On a refusal the
  * previous country is asked back. 0 = the rules are now this country's. */
 int peach_wmi_set_country(PeachWmi *, const char alpha2[2]);
@@ -184,6 +198,11 @@ int peach_wmi_request_peer_stats(PeachWmi *, const unsigned char mac[6]);
  * failure event; a new scan is allowed. Timeout or transport failure still
  * requires containment because the firmware may retain the old request. */
 int peach_wmi_passive_scan(PeachWmi *);
+/* (HakiOS) The same radio work for PeachWmiScanAsk's channels. What other channels were heard to have stays for
+ * PEACH_WMI_HELD_US; of the channels scanned only what was heard now. With none of the channels allowed nothing is sent and
+ * it is 0. A failure forgets everything, as peach_wmi_passive_scan's does. */
+#define PEACH_WMI_HELD_US 60000000ull
+int peach_wmi_scan(PeachWmi *, const PeachWmiScanAsk *, PeachWmiScanDone *);
 /* One manual selection only; filters received BSS records on the host.
  * It sends no directed probe and clears the filter before returning. */
 int peach_wmi_passive_scan_target(PeachWmi *, const unsigned char *ssid, unsigned bytes,

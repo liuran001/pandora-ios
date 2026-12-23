@@ -1996,6 +1996,18 @@ wifi_boot_firmware(PeachMhiDma calibration)
 	return 0;
 }
 
+/*
+ * wifi_scan_fast=1: a scan is of the channels iOS names alone, listened to as long as ever; =2: asked as well (probe requests) where
+ * the country's rules let a station speak first. 0, the default: every channel, listened to, whatever was named.
+ */
+static uint32_t
+pk_scan_fast(void)
+{
+	return pk_arg("wifi_scan_fast", 0);
+}
+
+static void pk_air_say(bool heard, const uint16_t *mhz, unsigned count);
+
 static int
 wifi_mission_start(PeachMhiDma calibration)
 {
@@ -2083,6 +2095,7 @@ wifi_mission_start(PeachMhiDma calibration)
 	}
 	wifi_step = "regulatory rules and passive scan";
 	err = peach_wmi_passive_scan(&wifi_wmi);
+	pk_air_say(!err, NULL, 0);
 	if (err && err != PeachWmiScanFailed) {
 		pk_note("passive scan failed %d, event %#x reason %u started %u", err, wifi_wmi.scan_event, wifi_wmi.scan_reason,
 		    wifi_wmi.scan_started);
@@ -2179,6 +2192,65 @@ wifi_start(void)
 static int wifi_restart_mission(PeachMhiDma calibration);
 
 #include "pk_hotspot.h"                          /* (Personal Hotspot, boot-arg hotspot) */
+
+/* the scan asked for, of its channels alone (wifi_scan_fast) */
+static int
+wifi_scan_fast(const PeachNetRequest *asked)
+{
+	uint64_t began = wifi_now(NULL);
+	PeachWmiScanAsk ask;
+	PeachWmiScanDone done;
+	int err;
+
+	bzero(&ask, sizeof(ask));
+	ask.frequencies = asked->scan_frequencies;
+	ask.frequency_count = asked->scan_count;
+	ask.active = asked->scan_active;
+	ask.ssid_bytes = asked->scan_ssid_bytes;
+	memcpy(ask.ssid, asked->scan_ssid, sizeof(ask.ssid));
+	err = peach_wmi_scan(&wifi_wmi, &ask, &done);
+	pk_note("fast scan: %d in %llu ms; %u channels named, %u asked, %u listened to; %u networks, %u of them from before", err,
+	    (wifi_now(NULL) - began) / 1000, asked->scan_count, done.asked, done.listened, wifi_wmi.bss_count, done.kept);
+	return err;
+}
+
+/*
+ * (wifi_scan_fast=2) A network heard by its answers alone cannot be joined: they do not carry the DTIM period, beacons do. Its
+ * channels are listened to, before the whole band is.
+ */
+static int
+wifi_listen_for(const PeachControlJoinData *j)
+{
+	uint16_t mhz[8];
+	unsigned count = 0;
+	PeachWmiScanAsk ask;
+	PeachWmiScanDone done;
+	int err;
+
+	for (unsigned i = 0; i < wifi_wmi.bss_count && count < sizeof(mhz) / sizeof(mhz[0]); i++) {
+		const PeachWmiBss *b = &wifi_wmi.bss[i];
+		unsigned k = 0;
+
+		if (b->dtim_period != 0 || b->ssid_bytes != j->ssid_bytes || memcmp(b->ssid, j->ssid, j->ssid_bytes) != 0) {
+			continue;
+		}
+		while (k < count && mhz[k] != b->frequency) {
+			k++;
+		}
+		if (k == count) {
+			mhz[count++] = (uint16_t)b->frequency;
+		}
+	}
+	if (count == 0) {
+		return 0;
+	}
+	bzero(&ask, sizeof(ask));
+	ask.frequencies = mhz;
+	ask.frequency_count = count;
+	err = peach_wmi_scan(&wifi_wmi, &ask, &done);
+	pk_note("the network asked for was heard by its answers alone: its %u channels listened to: %d", count, err);
+	return err == PeachWmiScanFailed ? 0 : err;
+}
 static uint64_t pk_5ghz_since;          /* the last join on 5 GHz began (us); 0: none */
 
 static int
@@ -2240,7 +2312,8 @@ wifi_connection_request(void)
 	}
 	if (wifi_request.action == PeachControlScan) {
 		wifi_step = "requested passive scan";
-		err = peach_wmi_passive_scan(&wifi_wmi);
+		err = wifi_request.scan_fast ? wifi_scan_fast(&wifi_request) : peach_wmi_passive_scan(&wifi_wmi);
+		pk_air_say(!err, wifi_request.scan_frequencies, wifi_request.scan_count);
 		if (err == PeachWmiScanFailed) {
 			peach_net_status(&wifi_wmi, wifi_net_state, EAGAIN);
 			return 0;
@@ -2330,8 +2403,17 @@ wifi_connection_request(void)
 		}
 	}
 	selected = wifi_select_bss(j);
+	if (selected == PEACH_WMI_BSS_ENTRIES && pk_scan_fast() >= 2) {
+		wifi_step = "listening for the network asked for";
+		err = wifi_listen_for(j);
+		if (err) {
+			goto clear_request;
+		}
+		selected = wifi_select_bss(j);
+	}
 	if (selected == PEACH_WMI_BSS_ENTRIES) {
 		wifi_step = "passive rescan for the network asked for";
+		pk_air_say(false, NULL, 0);     /* (that one keeps nothing but the network it looks for) */
 		err = peach_wmi_passive_scan_target(&wifi_wmi, j->ssid, j->ssid_bytes, j->bssid_valid ? j->bssid : NULL);
 		if (err == PeachWmiScanFailed) {
 			err = 0;
@@ -2831,6 +2913,25 @@ static uint8_t pk_frame[HAKIOS_NET_FRAME_MAX];
 static unsigned pk_tx_pending_length;
 static uint64_t pk_tx_frames, pk_rx_frames, pk_tx_full;
 
+#include "pk_scan.h"                             /* (boot-arg wifi_scan_fast) which scans go on the air */
+static struct pk_air pk_air;            /* (pk_lock) */
+
+/* What was scanned (count 0: every channel), or, not `heard`, that nothing heard before counts any more. */
+static void
+pk_air_say(bool heard, const uint16_t *mhz, unsigned count)
+{
+	if (pk_scan_fast() == 0) {
+		return;
+	}
+	lck_mtx_lock(&pk_lock);
+	if (!heard) {
+		bzero(&pk_air, sizeof(pk_air));
+	} else {
+		pk_air_mark(&pk_air, mhz, count, wifi_now(NULL));
+	}
+	lck_mtx_unlock(&pk_lock);
+}
+
 int
 peach_net_init(void)
 {
@@ -3195,20 +3296,36 @@ sta_power(bool on)
 static int
 sta_scan(const struct hakios_sta_scan *what)
 {
-	uint32_t min_s = pk_arg("nw_pk_scan_s", 10);
+	uint32_t min_s = pk_arg("nw_pk_scan_s", 10), fast = pk_scan_fast();
 	PeachNetRequest r;
 	int err;
+	bool recent;
 
-	(void)what;
 	if (!pk_radio_up) {
 		return pk_bss_count ? 0 : ENETDOWN;
 	}
 	/* joined, or a scan heard something not long ago: what it heard (a passive sweep takes the radio off its channel) */
-	if (pk_online || pk_join_pending || (pk_bss_count != 0 && wifi_now(NULL) - pk_bss_at_us < (uint64_t)min_s * 1000000)) {
+	if (fast == 0) {
+		recent = wifi_now(NULL) - pk_bss_at_us < (uint64_t)min_s * 1000000;
+	} else {
+		/* (wifi_scan_fast) ... on all the channels asked for now */
+		lck_mtx_lock(&pk_lock);
+		recent = pk_air_recent(&pk_air, what->frequencies, what->frequency_count, wifi_now(NULL), (uint64_t)min_s * 1000000);
+		lck_mtx_unlock(&pk_lock);
+	}
+	if (pk_online || pk_join_pending || (pk_bss_count != 0 && recent)) {
 		return 0;
 	}
 	bzero(&r, sizeof(r));
 	r.action = PeachControlScan;
+	if (fast != 0) {
+		r.scan_active = fast >= 2 && !what->passive;
+		r.scan_count = what->frequency_count <= 64 ? what->frequency_count : 0;
+		memcpy(r.scan_frequencies, what->frequencies, r.scan_count * sizeof(r.scan_frequencies[0]));
+		r.scan_ssid_bytes = what->ssid_length <= 32 ? what->ssid_length : 0;
+		memcpy(r.scan_ssid, what->ssid, r.scan_ssid_bytes);
+		r.scan_fast = r.scan_count != 0 || r.scan_active;       /* (else it is the scan there always was) */
+	}
 	err = pk_ask(&r, &pk_scan_gen, 40);
 	return err == EBUSY && pk_bss_count ? 0 : err;
 }

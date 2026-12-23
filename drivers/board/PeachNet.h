@@ -8,6 +8,10 @@ typedef struct {
     PeachControlJoinData join;
     unsigned passphrase_bytes;
     unsigned char passphrase[63];
+    /* (HakiOS, wifi_scan_fast) a scan: 0 every channel, forgetting what was heard; 1 of these channels alone (none: every one) */
+    unsigned scan_fast, scan_active, scan_count, scan_ssid_bytes;
+    uint16_t scan_frequencies[64];
+    unsigned char scan_ssid[32];
 } PeachNetRequest;
 typedef struct {
     unsigned state, result, security, powered;
