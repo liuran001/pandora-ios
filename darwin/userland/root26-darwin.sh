@@ -717,7 +717,7 @@ if [ -n "${STOREFRONT:-}" ]; then
 		echo "/hakios/lib/libhakios-store.dylib ${STORE_PROCS:-appstored amsaccountsd AppStore accountsd jetpackassetd itunesstored storekitd}" >> $T/etc/inject.conf
 	fi
 	# (popsicle 2026-11-27) STORE_MESCAL=0: not the signer that posts to upstream's host 192.168.1.18:8099 and waits for it
-	[ "${STORE_MESCAL:-1}" = 0 ] || echo "/hakios/lib/libhakios-mescal.dylib AppStore appstored itunesstored storekitd amsaccountsd weatherd com.apple.weatherkit.authservice Weather WeatherWidget" >> $T/etc/inject.conf
+	[ "${STORE_MESCAL:-1}" = 0 ] || echo "/hakios/lib/libhakios-mescal.dylib AppStore appstored itunesstored storekitd amsaccountsd accountsd Preferences weatherd com.apple.weatherkit.authservice Weather WeatherWidget" >> $T/etc/inject.conf
 	# STORE_CONF="KEY=VALUE;KEY=VALUE": the store library's switches, in the file it reads on the phone
 	# (/var/hakios-store.conf). They have to be there before the daemons start, and /var is new every
 	# boot, so the file comes from the image. HAKIOS_MAKE_TYPES=1 is the one that matters: with it
@@ -739,7 +739,7 @@ fi
 # (ios-hyper) the lines the phone's image got after the first generation
 cat >> "$T/etc/inject.conf" <<'CONF'
 /hakios/lib/libhakios-appleaccount.dylib appleaccountd
-/hakios/lib/libhakios-applecompat.dylib akd accountsd appleaccountd Preferences ind familycircled cdpd cloudd apsd bird cloudphotod photolibraryd dataaccessd calaccessd com.apple.sbd ProtectedCloudKeySyncing fileproviderd ckdiscretionaryd identityservicesd
+/hakios/lib/libhakios-applecompat.dylib akd accountsd appleaccountd Preferences ind familycircled cdpd cloudd apsd bird cloudphotod photolibraryd dataaccessd calaccessd com.apple.sbd ProtectedCloudKeySyncing fileproviderd ckdiscretionaryd identityservicesd amsaccountsd itunesstored appstored storekitd AppStore amsengagementd
 /hakios/lib/libhakios-accountpane.dylib Preferences
 /hakios/lib/libhakios-oslog.dylib jetpackassetd wifid
 /hakios/lib/libhakios-busy.dylib Weather Maps
