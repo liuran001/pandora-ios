@@ -1454,7 +1454,8 @@ diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
 +	unsigned int count;
 +};
 +
-+static void
+ static void
+-_memstat_perform_idle_demotion_for_band(unsigned int demote_prio_band)
 +_memstat_queue_idle_warn_locked(proc_t p, struct memstat_idle_warns *warns)
 +{
 +	if (!memstat_idle_warn || warns == NULL || warns->count >= MEMSTAT_IDLE_WARN_MAX ||
@@ -1479,8 +1480,7 @@ diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
 +	}
 +}
 +
- static void
--_memstat_perform_idle_demotion_for_band(unsigned int demote_prio_band)
++static void
 +_memstat_perform_idle_demotion_for_band(unsigned int demote_prio_band, struct memstat_idle_warns *warns)
  {
  	proc_t p;
