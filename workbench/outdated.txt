@@ -27,7 +27,6 @@ scmi_perf_test
 drivers_kconfig_test
 lx_base_test            # the host's Linux headers
 # Darwin's side, with stand-ins for Darwin's frameworks
-audio_plugin_test
 brightness_slider_test
 camera_device_test
 backboard_input_test

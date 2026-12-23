@@ -176,10 +176,38 @@ mach_absolute_time(void)
 	return now_ticks;
 }
 
+/* hostclock_fix()'s part of Darwin (it changes a loaded library's code: there is none here, so nothing is changed) */
+typedef uintptr_t vm_address_t;
+typedef int kern_return_t;
+#define KERN_SUCCESS            0
+#define VM_PROT_READ            1
+#define VM_PROT_WRITE           2
+#define VM_PROT_EXECUTE         4
+#define VM_PROT_COPY            16
+#define vm_page_size            4096ul
+static int mach_task_self(void) { return 0; }
+static kern_return_t vm_protect(int task, vm_address_t at, size_t size, int most, int protection)
+{
+	(void)task, (void)at, (void)size, (void)most, (void)protection;
+	return 5;
+}
+static void sys_icache_invalidate(void *at, size_t size) { (void)at, (void)size; }
+static int sysctlbyname(const char *name, void *value, size_t *size, const void *set, size_t length)
+{
+	(void)name, (void)value, (void)size, (void)set, (void)length;
+	return -1;
+}
+static uint32_t _dyld_image_count(void) { return 0; }
+static const char *_dyld_get_image_name(uint32_t i) { (void)i; return NULL; }
+static const void *_dyld_get_image_header(uint32_t i) { (void)i; return NULL; }
+
 /* ---- the devices it opens: none; what it gives the kernel's audio device by ioctl, kept ------------ */
 
 #define FAKE_SINK       1000    /* the file descriptor /dev/hakios-audio is given as */
 static int ioctls;
+static bool receiver_known;             /* the kernel runs with audio_receiver=1 */
+static uint32_t receiver_ioctls, receiver_said[3];      /* what HAKIOS_AUDIO_SET_RECEIVER gave: on, below, muted */
+static unsigned sunk;                   /* writes to the kernel's audio device */
 static uint32_t ioctl_below, ioctl_muted;
 static char said_text[16384];
 
@@ -207,6 +235,15 @@ test_ioctl(int fd, unsigned long request, ...)
 		errno = EBADF;
 		return -1;
 	}
+	if ((request & 0xff) == 2) {
+		if (!receiver_known) {
+			errno = ENOTTY;
+			return -1;
+		}
+		receiver_ioctls++;
+		memcpy(receiver_said, v, sizeof(receiver_said));
+		return 0;
+	}
 	ioctls++;
 	ioctl_below = v[0];
 	ioctl_muted = v[1];
@@ -226,6 +263,7 @@ test_write(int fd, const void *data, size_t size)
 		}
 		return write(2, data, size);
 	}
+	sunk += fd == FAKE_SINK;
 	return fd == FAKE_SINK ? (ssize_t)size : (errno = EBADF, -1);
 }
 
@@ -388,11 +426,105 @@ scenario_speaker_and_actuator(void)
 	CHECK(times_said("hakios: audio: playing\n") == 1, "said to play %u times", times_said("hakios: audio: playing\n"));
 }
 
+/* the devices the plug-in lists */
+static UInt32
+listed(AudioServerPlugInDriverRef d, UInt32 of, UInt32 selector, UInt32 *ids)
+{
+	AudioObjectPropertyAddress a = { selector, kAudioObjectPropertyScopeGlobal, 0 };
+	UInt32 size = 0;
+
+	return (*d)->GetPropertyData(d, of, 0, &a, 0, NULL, 16 * sizeof(UInt32), &size, ids) == 0 ? size / sizeof(UInt32) : 0;
+}
+
+static OSStatus
+play(AudioServerPlugInDriverRef d, UInt32 device, UInt32 stream)
+{
+	static int16_t samples[2 * 480];
+
+	return (*d)->DoIOOperation(d, device, stream, 0, kAudioServerPlugInIOOperationWriteMix, 480, NULL, samples, NULL);
+}
+
+/* without audio_receiver=1 in the kernel: today's four devices, and nothing answers for a receiver */
+static void
+scenario_no_receiver(void)
+{
+	AudioServerPlugInDriverRef d = plugin();
+	AudioObjectPropertyAddress a = { kAudioObjectPropertyClass, kAudioObjectPropertyScopeGlobal, 0 };
+	UInt32 ids[16], n = listed(d, OBJECT_PLUGIN, kAudioPlugInPropertyDeviceList, ids);
+
+	CHECK(n == 4 && ids[0] == OBJECT_SPEAKER && ids[3] == OBJECT_CODEC, "%u devices", n);
+	for (UInt32 object = OBJECT_RECEIVER; object <= OBJECT_RECEIVER_VOLUME; object++) {
+		UInt32 size = 0;
+
+		CHECK(!(*d)->HasProperty(d, object, 0, &a), "object %u answers", object);
+		CHECK((*d)->GetPropertyDataSize(d, object, 0, &a, 0, NULL, &size) == (OSStatus)kAudioHardwareBadObjectError, "%u", object);
+	}
+	CHECK((*d)->StartIO(d, OBJECT_RECEIVER, 0) != 0, "it does not start");
+	CHECK(receiver_ioctls == 0 && ioctls == 0, "nothing told to the kernel");
+}
+
+/*
+ * With it: the fifth device "Receiver", the shape of the speaker's, with its volume on element 3 and no 'mute' or 'jack' (for
+ * which VirtualAudio would make it a speaker or headphones as well). The kernel is told before the first sample and after the
+ * last, and what the speaker is given while the receiver runs is not written.
+ */
+static void
+scenario_receiver(void)
+{
+	AudioObjectPropertyAddress a = { kAudioDevicePropertyDeviceUID, kAudioObjectPropertyScopeGlobal, 0 };
+	AudioServerPlugInDriverRef d;
+	UInt32 ids[16], n, size, word;
+	CFStringRef uid = NULL;
+	Float32 level;
+
+	receiver_known = true;
+	d = plugin();
+	CHECK(receiver_ioctls == 1 && receiver_said[0] == 0, "asked once, with the speakers");
+	n = listed(d, OBJECT_PLUGIN, kAudioPlugInPropertyDeviceList, ids);
+	CHECK(n == 5 && ids[4] == OBJECT_RECEIVER, "%u devices", n);
+	CHECK((*d)->GetPropertyData(d, OBJECT_RECEIVER, 0, &a, 0, NULL, sizeof(uid), &size, &uid) == 0 &&
+	    strcmp((const char *)uid, "Receiver") == 0, "its name");
+	n = listed(d, OBJECT_RECEIVER, kAudioObjectPropertyOwnedObjects, ids);
+	CHECK(n == 3 && ids[0] == OBJECT_RECEIVER_OUTPUT && ids[1] == OBJECT_RECEIVER_INPUT && ids[2] == OBJECT_RECEIVER_VOLUME, "%u", n);
+	a.mSelector = kAudioControlPropertyElement;
+	CHECK((*d)->GetPropertyData(d, OBJECT_RECEIVER_VOLUME, 0, &a, 0, NULL, 4, &size, &word) == 0 && word == 3, "element %u", word);
+	a.mSelector = kAudioDevicePropertyDeviceCanBeDefaultDevice;
+	CHECK((*d)->GetPropertyData(d, OBJECT_RECEIVER, 0, &a, 0, NULL, 4, &size, &word) == 0 && word == 0, "never the default one");
+	for (UInt32 element = 0; element < 6; element++) {
+		AudioObjectPropertyAddress mute = { 'mute', kAudioObjectPropertyScopeOutput, element };
+		AudioObjectPropertyAddress jack = { 'jack', kAudioObjectPropertyScopeOutput, element };
+
+		CHECK(!(*d)->HasProperty(d, OBJECT_RECEIVER, 0, &mute) && !(*d)->HasProperty(d, OBJECT_RECEIVER, 0, &jack), "%u", element);
+	}
+
+	CHECK((*d)->StartIO(d, OBJECT_SPEAKER, 0) == 0 && play(d, OBJECT_SPEAKER, OBJECT_SPEAKER_OUTPUT) == 0 && sunk == 1, "the speaker");
+	CHECK(receiver_ioctls == 1, "starting the speaker says nothing of the receiver");
+	CHECK((*d)->StartIO(d, OBJECT_RECEIVER, 0) == 0 && receiver_ioctls == 2 && receiver_said[0] == 1, "the kernel is told");
+	CHECK(play(d, OBJECT_RECEIVER, OBJECT_RECEIVER_OUTPUT) == 0 && sunk == 2, "the receiver's sound is written");
+	CHECK(play(d, OBJECT_SPEAKER, OBJECT_SPEAKER_OUTPUT) == 0 && sunk == 2, "the speaker's is not, meanwhile");
+
+	level = 0.5f;
+	a.mSelector = kAudioLevelControlPropertyScalarValue;
+	CHECK((*d)->SetPropertyData(d, OBJECT_RECEIVER_VOLUME, 0, &a, 0, NULL, sizeof(level), &level) == 0 && receiver_said[0] == 1 &&
+	    receiver_said[1] == 144 && receiver_said[2] == 0, "half: %u/8 dB", receiver_said[1]);
+	level = NAN;
+	CHECK((*d)->SetPropertyData(d, OBJECT_RECEIVER_VOLUME, 0, &a, 0, NULL, sizeof(level), &level) == 0 && receiver_said[2] == 1,
+	    "not a number is silence");
+	a.mSelector = kAudioLevelControlPropertyDecibelValue;
+	level = 20;
+	CHECK((*d)->SetPropertyData(d, OBJECT_RECEIVER_VOLUME, 0, &a, 0, NULL, sizeof(level), &level) == 0 && receiver_said[1] == 0 &&
+	    receiver_said[2] == 0, "over the top is the top");
+	CHECK(ioctls == 0, "the speakers' volume is left alone");
+
+	CHECK((*d)->StopIO(d, OBJECT_RECEIVER, 0) == 0 && receiver_said[0] == 0, "back to the speakers");
+	CHECK(play(d, OBJECT_SPEAKER, OBJECT_SPEAKER_OUTPUT) == 0 && sunk == 3, "the speaker again");
+}
+
 int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
-		{ "volume", scenario_volume },
+		{ "volume", scenario_volume }, { "no_receiver", scenario_no_receiver }, { "receiver", scenario_receiver },
 		{ "speaker_and_actuator", scenario_speaker_and_actuator },
 	};
 

@@ -31,6 +31,14 @@
  *               port; its samples come from the kernel, /dev/hakios-mic (the phone's main
  *               microphone, boot-arg mic=4), which listens only while this input runs (see codec_read())
  *
+ *   "Receiver"  (boot-arg audio_receiver=1 only) the earpiece, for apps' own calls: a stereo output whose left channel the
+ *               kernel plays on the phone's earpiece, and a stereo input that is always silent, as the speaker has. In
+ *               24A437's VirtualAudio the device's name alone makes it a Device_Receiver_Aspen (its table of names,
+ *               0x108944), which always has one port "Built-In Receiver" ('prec', 0x4e25a0) and one tap stream input;
+ *               a speaker port, headphones and the like it adds only for a 'mute' or 'jack' property, which this has not.
+ *               (The port and its names: UniXNU NativeIOA2Audio 3f9f46f; the shape as a plug-in's device, its volume
+ *               control on element 3 over 36 dB: GIT-LINCC nx789j-hakios-ios26 2399474, userland/audio_plugin.c.)
+ *
  * CoreAudio's own null device ("Null_Device", described in the framework's Info.plist, playing
  * into nowhere) stays as it is: it is the only device the virtual audio device takes while it
  * starts, and ours are taken a moment later, when it says it allows all devices.
@@ -201,8 +209,13 @@ enum {
 	OBJECT_CODEC, OBJECT_CODEC_INPUT,
 	OBJECT_SPEAKER_VOLUME,          /* the speaker output's volume control */
 	OBJECT_CODEC_SOURCE,            /* the codec input's data source control: its microphones */
-	OBJECT_LAST = OBJECT_CODEC_SOURCE
+	OBJECT_RECEIVER, OBJECT_RECEIVER_OUTPUT, OBJECT_RECEIVER_INPUT,
+	OBJECT_RECEIVER_VOLUME,         /* the receiver output's volume control */
+	OBJECT_LAST = OBJECT_RECEIVER_VOLUME
 };
+
+#define RECEIVER_RANGE_DB       36.0    /* the receiver's volume control: its lowest step above 0 under its loudest */
+#define RECEIVER_ELEMENT        3       /* the element VirtualAudio knows the receiver's controls by */
 
 #define VOLUME_RANGE_DB         48.0    /* from the loudest the kernel allows down to the quietest step above 0 */
 
@@ -248,8 +261,14 @@ static struct device devices[] = {
 	{ .object = OBJECT_HAWKING, .uid = CFSTR("Hawking"), .input = OBJECT_HAWKING_INPUT, .input_channels = 1 },
 	{ .object = OBJECT_ACTUATOR, .uid = CFSTR("Actuator"), .output = OBJECT_ACTUATOR_OUTPUT, .output_channels = 1 },
 	{ .object = OBJECT_CODEC, .uid = CFSTR("Codec"), .input = OBJECT_CODEC_INPUT, .input_channels = CODEC_CHANNELS },
+	/* the last one: offered only when the kernel takes HAKIOS_AUDIO_SET_RECEIVER (boot-arg audio_receiver=1), see initialize() */
+	{ .object = OBJECT_RECEIVER, .uid = CFSTR("Receiver"), .output = OBJECT_RECEIVER_OUTPUT, .input = OBJECT_RECEIVER_INPUT,
+	  .output_channels = HAKIOS_AUDIO_CHANNELS, .input_channels = 2 },
 };
-#define DEVICES                 (sizeof(devices) / sizeof(devices[0]))
+#define DEVICES_EVER            (sizeof(devices) / sizeof(devices[0]))
+static unsigned devices_offered = DEVICES_EVER - 1;
+#define DEVICES                 devices_offered
+#define LAST_OFFERED            (DEVICES == DEVICES_EVER ? OBJECT_LAST : OBJECT_CODEC_SOURCE)
 
 #define TRANSPORT_BUILT_IN      'bltn'
 /*
@@ -278,6 +297,9 @@ static int sink = -1;                   /* /dev/hakios-audio */
 static Float64 ticks_per_frame;
 static UInt64 written, refused;         /* frames since the speaker's I/O started */
 static Boolean inactive[OBJECT_LAST + 1];       /* streams the HAL has switched off */
+static Float32 receiver_volume = 1.0f;  /* the receiver's */
+static bool receiver_runs;              /* its I/O runs: what the speaker is given meanwhile is left out (read on the I/O thread) */
+static UInt64 receiver_written, receiver_refused, speaker_left_out;
 static Float32 volume = 1.0f;           /* the speaker's volume control, 0 to 1 (Darwin sets it once it routes there) */
 
 static void
@@ -492,6 +514,44 @@ volume_to_kernel(Float32 level)
 	    v.below / 8.0);
 }
 
+static Float32
+receiver_scalar(Float32 db)
+{
+	Float32 scalar = (Float32)(1.0 + db / RECEIVER_RANGE_DB);
+
+	return !(scalar > 0) ? 0 : scalar > 1 ? 1 : scalar;
+}
+
+/* Where Darwin plays and the receiver's volume, to the kernel; false = it does not know of a receiver. With volume_lock held. */
+static bool
+receiver_to_kernel(bool on)
+{
+	struct hakios_audio_receiver r = { on, { (uint32_t)lround(RECEIVER_RANGE_DB * (1.0 - receiver_volume) * 8), receiver_volume <= 0 } };
+
+	return sink >= 0 && ioctl(sink, HAKIOS_AUDIO_SET_RECEIVER, &r) == 0;
+}
+
+/* the receiver's I/O starts (true) or stops: the kernel is told before the first sample, and after the last */
+static void
+receiver_io(bool on)
+{
+	bool told;
+
+	pthread_mutex_lock(&volume_lock);
+	if (on) {
+		receiver_written = receiver_refused = speaker_left_out = 0;
+	}
+	__atomic_store_n(&receiver_runs, on, __ATOMIC_RELEASE);
+	told = receiver_to_kernel(on);
+	pthread_mutex_unlock(&volume_lock);
+	if (on) {
+		say("hakios: audio: receiver: playing on the earpiece (volume %.3f)%s\n", receiver_volume, told ? "" : ": THE KERNEL REFUSED");
+	} else {
+		say("hakios: audio: receiver: stopped after %llu ms (%llu frames not taken; %llu of the speaker's left out meanwhile)\n",
+		    receiver_written * 1000 / HAKIOS_AUDIO_RATE, receiver_refused, speaker_left_out);
+	}
+}
+
 /* The device with this object number, or the one this stream belongs to; NULL = neither. */
 static struct device *
 device_of(AudioObjectID object)
@@ -555,6 +615,10 @@ initialize(__unused AudioServerPlugInDriverRef driver, AudioServerPlugInHostRef 
 	ticks_per_frame = 1e9 * timebase.denom / timebase.numer / HAKIOS_AUDIO_RATE;
 	sink = open(HAKIOS_AUDIO_DEVICE, O_WRONLY);
 	say("hakios: audio: the speaker is with the HAL (%s: %s)\n", HAKIOS_AUDIO_DEVICE, sink < 0 ? strerror(errno) : "open");
+	if (receiver_to_kernel(false)) {
+		devices_offered = DEVICES_EVER;
+		say("hakios: audio: receiver: the earpiece is offered too, for apps' calls (audio_receiver=1)\n");
+	}
 	return 0;
 }
 
@@ -591,7 +655,7 @@ struct value {
 	bool empty;
 	bool string;                    /* a CFString: whoever is given it gets a reference of their own */
 	union {
-		UInt32 words[4];
+		UInt32 words[8];
 		Float64 number;
 		Float32 decimal;
 		CFStringRef string;
@@ -641,6 +705,44 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 			break;
 		case kAudioLevelControlPropertyDecibelRange:
 			v.u.range.mMinimum = -VOLUME_RANGE_DB;
+			v.u.range.mMaximum = 0;
+			v.size = sizeof(AudioValueRange);
+			break;
+		case kAudioLevelControlPropertyConvertScalarToDecibels:
+		case kAudioLevelControlPropertyConvertDecibelsToScalar:
+			FLOAT(0);       /* (converts what it is given: get_property_data()) */
+			break;
+		}
+		return v;
+	}
+	if (object == OBJECT_RECEIVER_VOLUME && DEVICES == DEVICES_EVER) {
+		switch (selector) {
+		case kAudioObjectPropertyBaseClass:
+			WORD(kAudioLevelControlClassID);
+			break;
+		case kAudioObjectPropertyClass:
+			WORD(kAudioVolumeControlClassID);
+			break;
+		case kAudioObjectPropertyOwner:
+			WORD(OBJECT_RECEIVER);
+			break;
+		case kAudioObjectPropertyOwnedObjects:
+			v.empty = true;
+			break;
+		case kAudioControlPropertyScope:
+			WORD(kAudioObjectPropertyScopeOutput);
+			break;
+		case kAudioControlPropertyElement:
+			WORD(RECEIVER_ELEMENT);
+			break;
+		case kAudioLevelControlPropertyScalarValue:
+			FLOAT(receiver_volume);
+			break;
+		case kAudioLevelControlPropertyDecibelValue:
+			FLOAT((Float32)(-RECEIVER_RANGE_DB * (1.0 - receiver_volume)));
+			break;
+		case kAudioLevelControlPropertyDecibelRange:
+			v.u.range.mMinimum = -RECEIVER_RANGE_DB;
 			v.u.range.mMaximum = 0;
 			v.size = sizeof(AudioValueRange);
 			break;
@@ -768,7 +870,7 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 			break;
 		case kAudioDevicePropertyDeviceCanBeDefaultDevice:
 		case kAudioDevicePropertyDeviceCanBeDefaultSystemDevice:
-			WORD(d->output != 0);
+			WORD(d->output != 0 && d->object != OBJECT_RECEIVER);
 			break;
 		case kAudioDevicePropertyDeviceIsRunning:
 			WORD(d->running != 0);
@@ -785,6 +887,9 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 			if (selector == kAudioObjectPropertyOwnedObjects && d->object == OBJECT_SPEAKER) {
 				LIST(OBJECT_SPEAKER_VOLUME);
 			}
+			if (selector == kAudioObjectPropertyOwnedObjects && d->object == OBJECT_RECEIVER) {
+				LIST(OBJECT_RECEIVER_VOLUME);
+			}
 			if (selector == kAudioObjectPropertyOwnedObjects && d->object == OBJECT_CODEC && scope != kAudioObjectPropertyScopeOutput) {
 				LIST(OBJECT_CODEC_SOURCE);
 			}
@@ -793,6 +898,9 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 		case kAudioObjectPropertyControlList:
 			if (d->object == OBJECT_SPEAKER) {
 				LIST(OBJECT_SPEAKER_VOLUME);
+			}
+			if (d->object == OBJECT_RECEIVER) {
+				LIST(OBJECT_RECEIVER_VOLUME);
 			}
 			if (d->object == OBJECT_CODEC) {
 				LIST(OBJECT_CODEC_SOURCE);
@@ -948,7 +1056,7 @@ is_property_settable(AudioServerPlugInDriverRef driver, AudioObjectID object, pi
 		return kAudioHardwareUnknownPropertyError;
 	}
 	/* the rate and the formats can be "set", to the ones there are; the volume can be set */
-	if (object == OBJECT_SPEAKER_VOLUME) {
+	if (object == OBJECT_SPEAKER_VOLUME || object == OBJECT_RECEIVER_VOLUME) {
 		*settable = address->mSelector == kAudioLevelControlPropertyScalarValue ||
 		    address->mSelector == kAudioLevelControlPropertyDecibelValue;
 	} else if (object == OBJECT_CODEC_SOURCE) {
@@ -969,7 +1077,7 @@ get_property_data_size(AudioServerPlugInDriverRef driver, AudioObjectID object, 
     const AudioObjectPropertyAddress *address, UInt32 qualifier_size, const void *qualifier, UInt32 *size)
 {
 	if (address == NULL || size == NULL || !has_property(driver, object, client, address)) {
-		return object < OBJECT_PLUGIN || object > OBJECT_LAST ? kAudioHardwareBadObjectError : kAudioHardwareUnknownPropertyError;
+		return object < OBJECT_PLUGIN || object > LAST_OFFERED ? kAudioHardwareBadObjectError : kAudioHardwareUnknownPropertyError;
 	}
 	*size = property(object, address, qualifier_size, qualifier).size;
 	return 0;
@@ -983,7 +1091,7 @@ get_property_data(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t
 	struct value v;
 
 	if (address == NULL || size == NULL || data == NULL || !has_property(driver, object, client, address)) {
-		return object < OBJECT_PLUGIN || object > OBJECT_LAST ? kAudioHardwareBadObjectError : kAudioHardwareUnknownPropertyError;
+		return object < OBJECT_PLUGIN || object > LAST_OFFERED ? kAudioHardwareBadObjectError : kAudioHardwareUnknownPropertyError;
 	}
 	if (object == OBJECT_SPEAKER_VOLUME && (address->mSelector == kAudioLevelControlPropertyConvertScalarToDecibels ||
 	    address->mSelector == kAudioLevelControlPropertyConvertDecibelsToScalar)) {
@@ -993,6 +1101,20 @@ get_property_data(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t
 		}
 		*(Float32 *)data = address->mSelector == kAudioLevelControlPropertyConvertScalarToDecibels ?
 		    scalar_to_db(*(Float32 *)data) : db_to_scalar(*(Float32 *)data);
+		*size = sizeof(Float32);
+		return 0;
+	}
+	if (object == OBJECT_RECEIVER_VOLUME && (address->mSelector == kAudioLevelControlPropertyConvertScalarToDecibels ||
+	    address->mSelector == kAudioLevelControlPropertyConvertDecibelsToScalar)) {
+		Float32 x;
+
+		if (room < sizeof(Float32)) {
+			return kAudioHardwareBadPropertySizeError;
+		}
+		x = *(Float32 *)data;
+		x = address->mSelector == kAudioLevelControlPropertyConvertScalarToDecibels ?
+		    (Float32)(-RECEIVER_RANGE_DB * (1.0 - (!(x > 0) ? 0 : x > 1 ? 1 : x))) : receiver_scalar(x);
+		*(Float32 *)data = x;
 		*size = sizeof(Float32);
 		return 0;
 	}
@@ -1049,6 +1171,31 @@ set_property_data(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t
 		pthread_mutex_unlock(&volume_lock);
 		if (host != NULL) {
 			host->PropertiesChanged(host, OBJECT_SPEAKER_VOLUME, 2, changed);
+		}
+		return 0;
+	}
+	if (object == OBJECT_RECEIVER_VOLUME) {
+		AudioObjectPropertyAddress changed[2] = {
+			{ kAudioLevelControlPropertyScalarValue, kAudioObjectPropertyScopeGlobal, 0 },
+			{ kAudioLevelControlPropertyDecibelValue, kAudioObjectPropertyScopeGlobal, 0 },
+		};
+		Float32 wanted;
+
+		if (size != sizeof(Float32)) {
+			return kAudioHardwareBadPropertySizeError;
+		}
+		wanted = *(const Float32 *)data;
+		wanted = address->mSelector == kAudioLevelControlPropertyDecibelValue ? receiver_scalar(wanted) :
+		    !(wanted > 0) ? 0 : wanted > 1 ? 1 : wanted;
+		pthread_mutex_lock(&volume_lock);
+		pthread_mutex_lock(&lock);
+		receiver_volume = wanted;
+		pthread_mutex_unlock(&lock);
+		(void)receiver_to_kernel(__atomic_load_n(&receiver_runs, __ATOMIC_ACQUIRE));
+		pthread_mutex_unlock(&volume_lock);
+		say("hakios: audio: receiver: Darwin sets its volume to %.3f\n", wanted);
+		if (host != NULL) {
+			host->PropertiesChanged(host, OBJECT_RECEIVER_VOLUME, 2, changed);
 		}
 		return 0;
 	}
@@ -1213,6 +1360,9 @@ start_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unu
 			say("hakios: audio: playing\n");
 			io_started();
 		}
+		if (d->object == OBJECT_RECEIVER) {
+			receiver_io(true);
+		}
 		if (d->object == OBJECT_ACTUATOR) {
 			haptic_open();
 		}
@@ -1242,6 +1392,8 @@ stop_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unus
 			codec_close();
 		} else if (d->object == OBJECT_ACTUATOR) {
 			haptic_stopped();
+		} else if (d->object == OBJECT_RECEIVER) {
+			receiver_io(false);
 		} else if (d->output != 0) {
 			say("hakios: audio: stopped after %llu.%02llu s (%llu frames not taken by %s)\n", written / HAKIOS_AUDIO_RATE,
 			    written % HAKIOS_AUDIO_RATE * 100 / HAKIOS_AUDIO_RATE, refused, HAKIOS_AUDIO_DEVICE);
@@ -1491,6 +1643,15 @@ do_io_operation(__unused AudioServerPlugInDriverRef driver, __unused AudioObject
 		memset(buffer, 0, (size_t)frames * 2 * d->input_channels);
 	} else if (operation == kAudioServerPlugInIOOperationWriteMix && stream == OBJECT_ACTUATOR_OUTPUT) {
 		actuator_write(buffer, frames);
+	} else if (operation == kAudioServerPlugInIOOperationWriteMix && stream == OBJECT_RECEIVER_OUTPUT) {
+		if (sink < 0 || write(sink, buffer, (size_t)frames * HAKIOS_AUDIO_FRAME) < 0) {
+			receiver_refused += frames;
+		}
+		receiver_written += frames;
+	} else if (operation == kAudioServerPlugInIOOperationWriteMix && stream == d->output &&
+	    __atomic_load_n(&receiver_runs, __ATOMIC_ACQUIRE)) {
+		/* the kernel has one way for both: the call's sound alone, never mixed with this or on the loudspeaker */
+		speaker_left_out += frames;
 	} else if (operation == kAudioServerPlugInIOOperationWriteMix && stream == d->output) {
 		/* the kernel takes it all or leaves it: this thread must not wait */
 		if (sink < 0 || write(sink, buffer, (size_t)frames * HAKIOS_AUDIO_FRAME) < 0) {

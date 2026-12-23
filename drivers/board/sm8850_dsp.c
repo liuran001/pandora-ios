@@ -5117,6 +5117,8 @@ static struct {
 	volatile uint32_t what, gain;
 	volatile int32_t volume;
 	volatile bool prepare;                  /* (a start after a stop: the amplifiers were held in reset, set up again) */
+	volatile bool ear;                      /* (audio_receiver=1) the start is the earpiece's: the top amplifier alone */
+	volatile uint32_t ear_gain;             /* ... at the calls' gain (voice_gain) */
 	volatile bool ok, quit, runs;
 	volatile uint64_t took_us;
 } spk_amp;
@@ -5128,6 +5130,20 @@ spk_amp_do(void)
 
 	switch (spk_amp.what) {
 	case SPK_AMP_START:
+		if (spk_amp.ear) {
+			/* as voice_try() has the calls' earpiece: the top amplifier alone, its output on the earpiece */
+			hakios_cs35l43_quiesce();
+			spk_amp.ok = hakios_cs35l43_prepare(spk_amp.ear_gain);
+			if (spk_amp.ok) {
+				hakios_cs35l43_earpiece(true);
+				spk_amp.ok = hakios_cs35l43_start_only(spk_amp.volume, 1);
+			}
+			if (!spk_amp.ok) {
+				hakios_cs35l43_quiesce();
+				hakios_cs35l43_earpiece(false);
+			}
+			break;
+		}
 		spk_amp.ok = (!spk_amp.prepare || hakios_cs35l43_prepare(spk_amp.gain)) && hakios_cs35l43_start(spk_amp.volume);
 		if (!spk_amp.ok) {
 			hakios_cs35l43_quiesce();
@@ -5135,6 +5151,9 @@ spk_amp_do(void)
 		break;
 	case SPK_AMP_STOP:
 		hakios_cs35l43_stop();
+		if (spk_amp.ear) {
+			hakios_cs35l43_earpiece(false);
+		}
 		spk_amp.ok = true;
 		break;
 	default:
@@ -5180,6 +5199,22 @@ spk_amp_ask(uint32_t what, int32_t volume, bool prepare)
 	spk_amp.asked++;
 }
 
+/*
+ * (2026-12-24, audio_receiver=1) The earpiece's level for what apps play on it, in eighths of a dB under full scale: the
+ * calls' own (voice_vol) and, on top, the gain the guard has put before everything for the speakers (spk_pregain, 12 dB),
+ * which is taken off again here. With the calls' amplifier gain the loudest sample is so at most what a call's is, less
+ * spk_pregain. receiver_below=N takes off more; nothing adds.
+ */
+static uint32_t
+ear_level(uint32_t pregain)
+{
+	uint32_t volume = 0, below = 0;
+
+	PE_parse_boot_argn("voice_vol", &volume, sizeof(volume));
+	PE_parse_boot_argn("receiver_below", &below, sizeof(below));
+	return MIN(volume, 800u) + pregain + MIN(below, 800u);
+}
+
 static void
 spk_thread(__unused void *parameter, __unused wait_result_t result)
 {
@@ -5188,6 +5223,9 @@ spk_thread(__unused void *parameter, __unused wait_result_t result)
 	uint32_t gain = 18, below = 0, generation = 0, extra = 0, starts = 0, hold = 1, last_done = 0, done0 = 0, nap = 0;
 	uint64_t stats_us = 0, last_us = 0, last_frames = 0, last_done_us = 0, done0_us = 0;
 	bool on = false, muted = false, given_up = false, busy = false, volume_due = false;
+	/* audio_receiver=1: below, extra and muted are those of what plays, the speakers or (ear) the earpiece; here each one's */
+	bool ear = false, ear_wanted = false, ear_muted = false, spk_muted = false;
+	uint32_t ear_generation = 0, ear_below = 0, ear_extra = 0, ear_gain = 13, spk_below, spk_extra = 0;
 	thread_t amp_thread;
 
 	PE_parse_boot_argn("spk_gain", &gain, sizeof(gain));
@@ -5211,6 +5249,7 @@ spk_thread(__unused void *parameter, __unused wait_result_t result)
 		pregain = MIN(pregain, (uint32_t)HAKIOS_GUARD_MAX_GAIN);
 		hakios_guard_configure(true, pregain);
 		tell("adsp: spk: the guard's gain first: %u.%03u dB (spk_pregain)\n", pregain / 8, pregain % 8 * 125);
+		ear_below = ear_level(pregain);
 	}
 	/*
 	 * (2026-12-11 vol2) with libhakios-audiotune (root all301) iOS's chain no longer holds its top 12 dB down: the output
@@ -5232,6 +5271,10 @@ spk_thread(__unused void *parameter, __unused wait_result_t result)
 		thread_terminate(current_thread());
 	}
 	spk_amp.gain = gain;
+	PE_parse_boot_argn("voice_gain", &ear_gain, sizeof(ear_gain));
+	spk_amp.ear_gain = MIN(ear_gain, 20u);
+	spk_amp.ear = false;
+	spk_below = below;
 	spk_amp.quit = false;
 	spk_amp.runs = true;
 	if (kernel_thread_start(spk_amp_thread, NULL, &amp_thread) == KERN_SUCCESS) {
@@ -5298,9 +5341,13 @@ spk_thread(__unused void *parameter, __unused wait_result_t result)
 		}
 		if (hakios_audio_volume(&extra_now, &muted_now, &generation_now) && generation_now != generation) {
 			generation = generation_now;
-			extra = extra_now;
-			muted = muted_now;
-			volume_due = true;
+			spk_extra = extra_now;
+			spk_muted = muted_now;
+			if (!ear) {
+				extra = extra_now;
+				muted = muted_now;
+				volume_due = true;
+			}
 			tell("adsp: spk: iOS sets the volume: %s%u.%03u dB under the loudest\n", muted ? "muted, " : "", extra / 8,
 			    extra % 8 * 125);
 		}
@@ -5318,6 +5365,39 @@ spk_thread(__unused void *parameter, __unused wait_result_t result)
 				/* the stats from here on */
 				spk_stats(NULL, &last_us, &last_frames, &last_done, &last_done_us, done0, done0_us);
 				stats_us = now_us();
+			}
+		}
+		{
+			/* audio_receiver=1: where Darwin plays (never the receiver without it), and the receiver's own volume */
+			uint32_t level, count;
+			bool silent, wanted = hakios_audio_receiver(&level, &silent, &count);
+
+			if (count != ear_generation) {
+				ear_generation = count;
+				ear_wanted = wanted;
+				ear_extra = level;
+				ear_muted = silent;
+				if (ear && wanted) {
+					extra = level;
+					muted = silent;
+					volume_due = true;
+				}
+			}
+		}
+		if (ear_wanted != ear && !busy) {
+			if (on) {
+				spk_amp_ask(SPK_AMP_STOP, 0, false);
+				busy = true;
+				on = false;
+			} else {
+				ear = ear_wanted;
+				spk_amp.ear = ear;
+				below = ear ? ear_below : spk_below;
+				extra = ear ? ear_extra : spk_extra;
+				muted = ear ? ear_muted : spk_muted;
+				volume_due = given_up = false;
+				tell("adsp: spk: receiver: what iOS plays goes to %s, gain %u dB, at the loudest %u/8 dB under 0\n",
+				    ear ? "THE EARPIECE (the top amplifier alone)" : "the speakers", ear ? spk_amp.ear_gain : gain, below);
 			}
 		}
 		if (busy) {
@@ -5362,6 +5442,9 @@ spk_thread(__unused void *parameter, __unused wait_result_t result)
 	}
 	if (on) {
 		hakios_cs35l43_stop();
+		if (ear) {
+			hakios_cs35l43_earpiece(false);
+		}
 	}
 	tell("adsp: spk: the speakers' path stops: from iOS %llu frames came, %llu went to the DSP; %u periods sent, %u done; "
 	    "the amplifiers started %u times\n", spk_ios_frames, spk_fed_frames, playing.sent, gpr.written - playing.written0,

@@ -225,9 +225,20 @@ audio_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unuse
 	return 0;
 }
 
+/* boot-arg audio_receiver=1: what is written may be for the receiver, the earpiece (include/board/audio.h) */
+static uint32_t receiver_allowed, receiver_below, receiver_generation;
+static bool receiver_on, receiver_muted;
+
+/* (the last user of the node has gone, the audio server's plug-in among them: the speakers again) */
 static int
 audio_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
 {
+	lck_mtx_lock(&audio_lock);
+	if (receiver_on) {
+		receiver_on = false;
+		receiver_generation++;
+	}
+	lck_mtx_unlock(&audio_lock);
 	return 0;
 }
 
@@ -263,6 +274,24 @@ audio_ioctl(__unused dev_t dev, u_long command, caddr_t data, __unused int flags
 	const struct hakios_audio_volume *volume = (const struct hakios_audio_volume *)data;
 	bool same;
 
+	if (command == HAKIOS_AUDIO_SET_RECEIVER && receiver_allowed == 1) {
+		const struct hakios_audio_receiver *receiver = (const struct hakios_audio_receiver *)data;
+
+		if (receiver->volume.below > HAKIOS_AUDIO_BELOW_MOST) {
+			return EINVAL;
+		}
+		lck_mtx_lock(&audio_lock);
+		same = receiver_on == (receiver->on != 0);
+		receiver_on = receiver->on != 0;
+		receiver_below = receiver->volume.below;
+		receiver_muted = receiver->volume.muted != 0;
+		receiver_generation++;
+		lck_mtx_unlock(&audio_lock);
+		if (!same) {
+			printf("hakios-audio: receiver: Darwin plays on the %s\n", receiver->on ? "RECEIVER (the earpiece)" : "speakers");
+		}
+		return 0;
+	}
 	if (command != HAKIOS_AUDIO_SET_VOLUME) {
 		return ENOTTY;
 	}
@@ -293,6 +322,25 @@ hakios_audio_volume(uint32_t *below, bool *muted, uint32_t *generation)
 	*generation = volume_generation;
 	lck_mtx_unlock(&audio_lock);
 	return *generation != 0;
+}
+
+bool
+hakios_audio_receiver(uint32_t *below, bool *muted, uint32_t *generation)
+{
+	bool on;
+
+	*below = *generation = 0;
+	*muted = false;
+	if (receiver_allowed != 1) {
+		return false;
+	}
+	lck_mtx_lock(&audio_lock);
+	on = receiver_on;
+	*below = receiver_below;
+	*muted = receiver_muted;
+	*generation = receiver_generation;
+	lck_mtx_unlock(&audio_lock);
+	return on;
 }
 
 static const struct cdevsw audio_cdevsw = {
@@ -351,6 +399,7 @@ hakios_audio_init(void)
 {
 	int major = cdevsw_add(-1, &audio_cdevsw);
 
+	PE_parse_boot_argn("audio_receiver", &receiver_allowed, sizeof(receiver_allowed));
 	if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-audio") == NULL) {
 		printf("hakios-audio: cannot create the device\n");
 		return;

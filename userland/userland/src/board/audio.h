@@ -39,6 +39,18 @@ struct hakios_audio_volume {
 _Static_assert(sizeof(struct hakios_audio_volume) == 8, "the volume is 8 bytes (the ioctl's number carries the size)");
 #define HAKIOS_AUDIO_SET_VOLUME _IOW('r', 1, struct hakios_audio_volume)
 
+/*
+ * ioctl(HAKIOS_AUDIO_SET_RECEIVER): boot-arg audio_receiver=1, ENOTTY without it. on: what is written from here on is for
+ * the receiver (the earpiece), not the speakers, `volume' under the loudest the kernel allows there; 0: the speakers again
+ * (so it is too once the last user of the device closes it).
+ */
+struct hakios_audio_receiver {
+	uint32_t on;
+	struct hakios_audio_volume volume;
+};
+_Static_assert(sizeof(struct hakios_audio_receiver) == 12, "the receiver's 12 bytes (the ioctl's number carries the size)");
+#define HAKIOS_AUDIO_SET_RECEIVER _IOW('r', 2, struct hakios_audio_receiver)
+
 #ifdef KERNEL
 #include <stdbool.h>
 
@@ -51,6 +63,8 @@ typedef uint32_t (*hakios_audio_sink_t)(const int16_t *frames, uint32_t count);
 void hakios_audio_set_sink(const char *name, hakios_audio_sink_t sink);
 /* The volume Darwin has set last (HAKIOS_AUDIO_SET_VOLUME): false if it has set none; *generation counts the settings. */
 bool hakios_audio_volume(uint32_t *below, bool *muted, uint32_t *generation);
+/* What HAKIOS_AUDIO_SET_RECEIVER has set last: false = the speakers (always, without boot-arg audio_receiver=1). */
+bool hakios_audio_receiver(uint32_t *below, bool *muted, uint32_t *generation);
 void hakios_audio_init(void);
 void hakios_virtio_sound_init(void);   /* boot-arg virtio_sound=1: QEMU's virtio sound device */
 void hakios_speaker_init(void);        /* boot-arg speaker_probe=N: a look at the phone's speaker amplifiers */

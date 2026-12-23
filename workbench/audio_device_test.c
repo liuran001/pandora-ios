@@ -328,6 +328,42 @@ same_volume_said_once(void)
 	CHECK(fake_dev_ioctl(NODE, HAKIOS_AUDIO_SET_VOLUME, &v) == 0 && logged("muted; 12.500 dB"), "a change is said: %s", log_text);
 }
 
+/* the receiver (audio_receiver=1): where Darwin plays is kept for the speakers' driver, and ends with the node's last user */
+static void
+receiver(void)
+{
+	struct hakios_audio_receiver r = { .on = 1, .volume = { .below = 40, .muted = 0 } };
+	uint32_t below = 7, generation = 7;
+	bool muted = true;
+
+	boot_args = "audio_receiver=1";
+	hakios_audio_init();
+	CHECK(!hakios_audio_receiver(&below, &muted, &generation) && generation == 0, "the speakers, to begin with");
+	CHECK(fake_dev_ioctl(NODE, HAKIOS_AUDIO_SET_RECEIVER, &r) == 0, "set");
+	CHECK(hakios_audio_receiver(&below, &muted, &generation) && below == 40 && !muted && generation == 1, "kept");
+	CHECK(logged("Darwin plays on the RECEIVER"), "said: %s", log_text);
+	r.volume.below = 0xffffff10;
+	r.on = 0;
+	CHECK(fake_dev_ioctl(NODE, HAKIOS_AUDIO_SET_RECEIVER, &r) == EINVAL, "a level that wraps a sum is refused");
+	CHECK(hakios_audio_receiver(&below, &muted, &generation) && below == 40 && generation == 1, "and nothing changed");
+	CHECK(!hakios_audio_volume(&below, &muted, &generation), "the speakers' volume is another");
+	CHECK(audio_close(0, 0, 0, NULL) == 0, "the last user of the node goes");
+	CHECK(!hakios_audio_receiver(&below, &muted, &generation) && generation == 2, "the speakers again");
+}
+
+/* without the boot-arg the ioctl is none, as before */
+static void
+no_receiver(void)
+{
+	struct hakios_audio_receiver r = { .on = 1 };
+	uint32_t below, generation;
+	bool muted;
+
+	hakios_audio_init();
+	CHECK(fake_dev_ioctl(NODE, HAKIOS_AUDIO_SET_RECEIVER, &r) == ENOTTY, "not answered");
+	CHECK(!hakios_audio_receiver(&below, &muted, &generation) && generation == 0, "the speakers");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -336,7 +372,7 @@ main(int argc, char **argv)
 		{ "recording", recording }, { "many_small_writes", many_small_writes }, { "volume", volume }, { "same_volume_said_once", same_volume_said_once }, { "rate_said", rate_said }, { "silence_ends_at_8", silence_ends_at_8 },
 		{ "rec_sound_zero", rec_sound_zero }, { "full_takes_no_more", full_takes_no_more },
 		{ "fed_recording", fed_recording }, { "mic_recording", mic_recording }, { "no_recording", no_recording },
-		{ "fed_and_mic_recording", fed_and_mic_recording },
+		{ "fed_and_mic_recording", fed_and_mic_recording }, { "receiver", receiver }, { "no_receiver", no_receiver },
 	};
 
 	if (argc < 2) {
