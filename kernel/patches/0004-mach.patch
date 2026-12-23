@@ -1128,7 +1128,37 @@ diff --git a/osfmk/kern/thread_policy.c b/osfmk/kern/thread_policy.c
 diff --git a/osfmk/kern/work_interval.c b/osfmk/kern/work_interval.c
 --- a/osfmk/kern/work_interval.c
 +++ b/osfmk/kern/work_interval.c
-@@ -719,6 +719,18 @@ work_interval_get_priority(thread_t thread)
+@@ -341,6 +341,16 @@ work_interval_retain(struct work_interval *work_interval)
+ 	os_ref_retain(&work_interval->wi_ref_count);
+ }
+ 
++#if CONFIG_THREAD_GROUPS
++/*
++ * Boot-arg wi_tg_release=1: a work interval that goes away gives back its reference on its thread group (wi_group:
++ * "holds +1 ref on group"). Apple's open source never does, so every interval made with a group of its own leaves the
++ * group behind -- in the scheduler's list and in the zone -- for as long as the machine runs. From y700-gen5-macos
++ * @3aedc8a (patches/xnu-12377/0122), which has it from yzddmr6/onepluspad-2pro-macos @f28ed30.
++ */
++static TUNABLE(bool, wi_tg_release, "wi_tg_release", false);
++#endif /* CONFIG_THREAD_GROUPS */
++
+ static inline void
+ work_interval_deallocate(struct work_interval *work_interval)
+ {
+@@ -349,6 +359,12 @@ work_interval_deallocate(struct work_interval *work_interval)
+ 	if (work_interval_telemetry_data_enabled(work_interval)) {
+ 		recount_work_interval_deinit(&work_interval->wi_recount);
+ 	}
++#if CONFIG_THREAD_GROUPS
++	/* (its threads have gone back to their own group before they let go of the interval: thread_set_work_interval()) */
++	if (wi_tg_release && work_interval->wi_group != NULL) {
++		thread_group_release(work_interval->wi_group);
++	}
++#endif /* CONFIG_THREAD_GROUPS */
+ 	kfree_type(struct work_interval, work_interval);
+ }
+ 
+@@ -719,6 +735,18 @@ work_interval_get_priority(thread_t thread)
  	return priority;
  }
  
@@ -1147,7 +1177,7 @@ diff --git a/osfmk/kern/work_interval.c b/osfmk/kern/work_interval.c
  kern_return_t
  kern_work_interval_get_policy(struct work_interval *work_interval,
      integer_t *policy,
-@@ -1198,7 +1210,20 @@ kern_work_interval_create(thread_t thread,
+@@ -1198,7 +1226,20 @@ kern_work_interval_create(thread_t thread,
  		snprintf(name, sizeof(name), "WI%lld (pid %d)", work_interval_id,
  		    work_interval->wi_creator_pid);
  
@@ -1169,7 +1199,7 @@ diff --git a/osfmk/kern/work_interval.c b/osfmk/kern/work_interval.c
  
  		thread_group_set_name(tg, name);
  
-@@ -1421,7 +1446,16 @@ kern_work_interval_set_workload_id(mach_port_name_t port_name,
+@@ -1421,7 +1462,16 @@ kern_work_interval_set_workload_id(mach_port_name_t port_name,
  		 */
  #if CONFIG_THREAD_GROUPS
  		if (!wc_avail) {
