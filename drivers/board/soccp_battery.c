@@ -10,9 +10,10 @@
  *   soccp=2    ... and asked: the link's versions, the channel, and every 10 s the battery and the USB port. What it says goes to
  *              iOS's power source (hakios_battery_report()); vbat.c gives way while it speaks
  *   gauge=1    (with soccp=2) the battery's fuel gauge read as well, by hand on its I2C pins: a phone whose gauge is on GPIO 52 and 53
+ *   charge=N   (with both) the charging controlled: charge_control.h has what it does, and all that is ever written
  *
- * ONLY GETS are ever sent: no limit, no current, no charging switched on or off, no notice asked for. All in one thread, which
- * looks at the queue itself: no interrupt is taken.
+ * Without charge= only GETS are ever sent: no limit, no current, no charging switched on or off, no notice asked for. All in one
+ * thread, which looks at the queue itself: no interrupt is taken.
  *
  * What is known, and from where: the partition for processors 0 and 19, items 478 to 480, IPCC client 13 signal 0 (the SM8850
  * device tree's remoteproc_soccp and its glink-edge); that the boot loader has already said its version there, was answered, and
@@ -25,7 +26,7 @@
  * Xiaomi's firmware does not know those questions (a 17 Pro, 2026-12-22: only number 0 was answered, with nothing in it). It has
  * a charge manager of Xiaomi's own ("MCA") on the same channel and owner, with questions of its own: what Android sends is in
  * the phone's mca_adsp_glink.ko (the message) and mca_qcom_subpmic_proxy.ko (the properties' numbers, which are NOT those of a
- * Xiaomi 15: 0x2026 is the pack's voltage there and something else here). An opcode of 1 reads, 2 writes: only 1 is ever sent.
+ * Xiaomi 15: 0x2026 is the pack's voltage there and something else here). An opcode of 1 reads, 2 writes.
  * Asked first; the other list is for firmware that does not answer it.
  *
  * That manager does not know the percentage: on these phones the fuel gauge is a part of its own on the application processor's
@@ -38,6 +39,7 @@
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
 #include <sys/board/input.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 
 #include "kernel.h"
@@ -86,14 +88,18 @@ static uint32_t gauge_cfg_more = 1u << 13;
 #define ROUND_SECONDS           10
 #define ANSWER_MS               1000
 
-#define MCA_READ                1               /* the opcode of a read; 2 is a write, never sent */
-#define MCA_CHARGE_STATUS       0x2001          /* Linux's numbers: 1 charging, 2 discharging, 3 not charging, 4 full */
+#define MCA_READ                1               /* the opcodes */
+#define MCA_WRITE               2
+/* The PMIC's own states: 0 inhibited, 1 trickle, 2 before, 3 full on, 4 taper, 5 done, 6 paused, 7 off. (Taken for Linux's numbers
+ * until 2026-12-24: taper was shown as full.) qcom_subpmic_is_charge_done() of this phone's mca_qcom_subpmic_proxy.ko compares with 5 */
+#define MCA_CHARGE_STATUS       0x2001
+#define MCA_CHARGE_DONE         5
 #define MCA_CHARGE_TYPE         0x2002
 #define MCA_INPUT_LIMIT         0x2008
 #define MCA_PACK_VOLTAGE        0x2027
 #define MCA_PACK_CURRENT        0x2028
 #define MCA_PACK_TEMPERATURE    0x202b
-#define MCA_USB_TYPE            0x20001
+#define MCA_USB_ONLINE          0x20001         /* (not the type, as it was logged at first: that is 0x2000c, charge_control.h) */
 #define MCA_BUS_VOLTAGE         0x20002         /* uV */
 #define MCA_BUS_CURRENT         0x20004
 #define MCA_ROOM                256
@@ -120,7 +126,8 @@ static struct {
 	uint8_t buffer[OUR_INTENTS][INTENT_SIZE];
 	uint32_t fill[OUR_INTENTS];
 	struct battmgr_message answer;          /* the last whole message of the battery manager's */
-	uint32_t answer_value;                  /* ... and, of Xiaomi's charge manager's, the word after it */
+	uint32_t answer_value;                  /* ... and, of Xiaomi's charge manager's, the word after it ... */
+	uint8_t answer_data[7 * 16];            /* ... with what follows, as far as a charger's offers go */
 	uint32_t question;                      /* the number of the last question to that manager */
 	bool xiaomi;                            /* it answers them */
 	uint32_t answers, notices, others;
@@ -225,10 +232,9 @@ received(const uint8_t *data, uint32_t length)
 		}
 	} else if (length >= sizeof(m)) {
 		soccp.answer = m;
-		soccp.answer_value = 0;
-		if (length >= sizeof(m) + 4) {
-			memcpy(&soccp.answer_value, data + sizeof(m), 4);
-		}
+		memset(soccp.answer_data, 0, sizeof(soccp.answer_data));
+		memcpy(soccp.answer_data, data + sizeof(m), MIN(length - sizeof(m), sizeof(soccp.answer_data)));
+		memcpy(&soccp.answer_value, soccp.answer_data, 4);
 		soccp.answers++;
 	}
 }
@@ -420,7 +426,7 @@ ask(const void *question, uint32_t size, uint32_t opcode, uint32_t property, uin
 		} else if (soccp.answers != before) {
 			before = soccp.answers;
 			if (soccp.answer.opcode == opcode && soccp.answer.words[0] == property &&
-			    (opcode != MCA_READ || soccp.answer.words[2] == number)) {
+			    ((opcode != MCA_READ && opcode != MCA_WRITE) || soccp.answer.words[2] == number)) {
 				return true;
 			}
 		}
@@ -444,18 +450,45 @@ ask_for(uint32_t opcode, uint32_t property, uint32_t *value)
 
 /* one property of Xiaomi's charge manager: its number and the question's, and room; answered with both, a result between them, and data */
 static bool
-mca_read(uint32_t property, uint32_t *value)
+mca_ask(uint32_t opcode, uint32_t property, const void *data, uint32_t size)
 {
 	struct {
 		uint32_t owner, type, opcode, property, number;
 		uint8_t room[MCA_ROOM];
-	} q = { BATTMGR_OWNER, BATTMGR_REQUEST, MCA_READ, property, ++soccp.question, { 0 } };
+	} q = { BATTMGR_OWNER, BATTMGR_REQUEST, opcode, property, ++soccp.question, { 0 } };
 
-	if (!ask(&q, sizeof(q), MCA_READ, property, q.number)) {
-		return false;
+	if (data != NULL) {
+		memcpy(q.room, data, MIN(size, sizeof(q.room)));
 	}
-	*value = soccp.answer_value;
-	return soccp.answer.words[1] == 0;
+	return ask(&q, sizeof(q), opcode, property, q.number) && soccp.answer.words[1] == 0;
+}
+
+static bool
+mca_read(uint32_t property, uint32_t *value)
+{
+	bool good = mca_ask(MCA_READ, property, NULL, 0);
+
+	*value = good ? soccp.answer_value : *value;
+	return good;
+}
+
+/* ... one of more than a word */
+static bool
+mca_read_all(uint32_t property, void *to, uint32_t size)
+{
+	bool good = size <= sizeof(soccp.answer_data) && mca_ask(MCA_READ, property, NULL, 0);
+
+	if (good) {
+		memcpy(to, soccp.answer_data, size);
+	}
+	return good;
+}
+
+/* ... and one changed: true once the manager has answered that it took it. Only charge_control.h writes */
+static bool
+mca_write(uint32_t property, const void *data, uint32_t size)
+{
+	return mca_ask(MCA_WRITE, property, data, size);
 }
 
 /* the battery's properties, by the number this phone's firmware has them under */
@@ -505,6 +538,8 @@ extern void hakios_idle_probe_sample(int32_t in_mv, int32_t in_ma, int32_t mv, i
 
 static struct i2c_gpio gauge_bus = { .sda = GAUGE_PIN_SDA, .scl = GAUGE_PIN_SCL };
 static uint32_t warmest = WARMEST_TOLD;
+
+#include "charge_control.h"
 
 /* the gauge's reading, if there is one to be believed */
 static bool
@@ -561,7 +596,7 @@ xiaomi_round(unsigned round)
 	bool gauge = look_at_the_gauge(&g), manager = soccp.xiaomi && mca_read(MCA_BUS_VOLTAGE, &bus) && mca_read(MCA_CHARGE_STATUS, &status);
 
 	if (manager) {
-		cable = bus > 4000000;
+		cable = bus > 4000000 || charge.running;        /* (the port is taken from the PMIC while the pump runs) */
 		(void)mca_read(MCA_BUS_CURRENT, &bus_current);
 	}
 	/*
@@ -585,7 +620,7 @@ xiaomi_round(unsigned round)
 		b.present = 1;
 		/* (without the manager: charge going in says there is a charger) */
 		b.external = soccp.xiaomi ? cable : g.ma > 0;
-		b.status = !b.external ? 2 : g.percent == 100 || (manager && status == 4) ? 4 : g.ma > 20 ? 1 : 3;
+		b.status = !b.external ? 2 : g.percent == 100 || (manager && status == MCA_CHARGE_DONE) ? 4 : g.ma > 20 ? 1 : 3;
 		b.usb_voltage_uv = b.external ? (int32_t)bus : 0;
 		b.usb_current_ua = b.external ? (int32_t)bus_current : 0;
 		tell_ios(&b);
@@ -593,9 +628,9 @@ xiaomi_round(unsigned round)
 	if (round < 3 || round % 6 == 0) {
 		if (soccp.xiaomi) {
 			/* (for the log: what is not needed for the report, and in the units it comes in) */
-			(void)(mca_read(MCA_CHARGE_TYPE, &type) && mca_read(MCA_INPUT_LIMIT, &limit) && mca_read(MCA_USB_TYPE, &usb) &&
+			(void)(mca_read(MCA_CHARGE_TYPE, &type) && mca_read(MCA_INPUT_LIMIT, &limit) && mca_read(MCA_USB_ONLINE, &usb) &&
 			    mca_read(MCA_PACK_VOLTAGE, &mv) && mca_read(MCA_PACK_CURRENT, &ma) && mca_read(MCA_PACK_TEMPERATURE, &degrees));
-			say("soccp: the charge manager%s: status %u, type %u; USB type %u, bus %d, %d, limit %d; the pack %d, %d, %d\n",
+			say("soccp: the charge manager%s: status %u, type %u; USB online %u, bus %d, %d, limit %d; the pack %d, %d, %d\n",
 			    manager ? "" : " DOES NOT ANSWER", status, type, usb, (int)bus, (int)bus_current, (int)limit, (int)mv, (int)ma,
 			    (int)degrees);
 		}
@@ -605,6 +640,7 @@ xiaomi_round(unsigned round)
 			    g.full_mah, g.design_mah, g.cycles);
 		}
 	}
+	charge_round(gauge ? &g : NULL, manager, bus);
 	return gauge || manager;
 }
 
@@ -744,10 +780,19 @@ wait_a_round(void)
 
 		delay_for_interval(1000, NSEC_PER_MSEC);
 		if (!soccp.open || soccp.broken) {
+			(void)charge_second(false, 0);
 			continue;
 		}
 		listen();
-		if (soccp.xiaomi && mca_read(MCA_BUS_VOLTAGE, &bus)) {
+		if (soccp.xiaomi) {
+			bool answered = mca_read(MCA_BUS_VOLTAGE, &bus);
+
+			if (charge_second(answered, bus)) {
+				return;
+			}
+			if (!answered) {
+				continue;
+			}
 			uint32_t now = bus > 4000000 ? 1 : 2;
 			uint32_t bus_current = 0, mv, ma;
 
@@ -803,6 +848,7 @@ soccp_thread(void *parameter, __unused wait_result_t result)
 		}
 		wait_a_round();
 	}
+	charge_leave("the readings end");
 	if (link || tlmm != 0) {
 		say("soccp: %s: it is asked no more, the battery is its voltage's again\n", soccp.broken ? "the link broke" : "no answers");
 	}
@@ -833,6 +879,9 @@ hakios_soccp_battery_init(void)
 		if (tlmm != 0 && (rd(GPIO_CFG(GAUGE_PIN_SDA)) & GPIO_EGPIO_PRESENT_BIT)) {
 			gauge_cfg_more |= GPIO_EGPIO_ENABLE_BIT;        /* (else the low-power island's side of the pin is driven, tlmm.h) */
 		}
+	}
+	if (tlmm != 0) {
+		charge_init();
 	}
 	if (kernel_thread_start(soccp_thread, (void *)(uintptr_t)mode, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);

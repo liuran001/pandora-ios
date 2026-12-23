@@ -5,6 +5,8 @@
  * scenario says so. What is checked: what iOS's power source is handed, and that nothing but questions is ever sent.
  *
  *   soccp_battery_test SCENARIO      one scenario a process: the driver keeps its state in statics
+ *
+ * charge_control_test.c includes this file (CHARGE_CONTROL_TEST) for the model, and has its own scenarios.
  */
 #include <unistd.h>
 
@@ -44,6 +46,10 @@ ml_io_map(vm_offset_t phys, vm_size_t size)
 #define I2C_DEVICE_ADDRESS 0x55
 #include "i2c_device_model.h"
 
+#ifdef CHARGE_CONTROL_TEST
+static void the_power(void);                    /* the charger, the pump and the battery: worked out before the driver looks at one */
+#endif
+
 uint32_t
 hakios_test_rd(vm_offset_t a)
 {
@@ -59,6 +65,9 @@ hakios_test_wr(vm_offset_t a, uint32_t v)
 {
 	if (a >= 0x0f100000 && a < 0x0f200000) {
 		tlmm_model_wr(a, v);
+#ifdef CHARGE_CONTROL_TEST
+		the_power();
+#endif
 	} else {
 		*(volatile uint32_t *)a = v;
 	}
@@ -89,6 +98,14 @@ hakios_idle_probe_sample(int32_t in_mv, int32_t in_ma, int32_t mv, int32_t ma)
 	__sync_synchronize();
 	samples++;
 }
+static volatile int going_down;                  /* bsd/kern/kern_shutdown.c's: the phone is on its way out */
+int get_system_inshutdown(void);
+int get_system_inshutdown(void) { return going_down; }
+#ifdef CHARGE_CONTROL_TEST
+static void waits(uint32_t interval, uint32_t scale);   /* the driver's time is the test's own */
+#define delay_for_interval(interval, scale) waits(interval, scale)
+#include "charge_record_file.h"
+#endif
 #include "board/board.c"
 #include "board/soccp_battery.c"
 
@@ -117,6 +134,9 @@ hakios_battery_report(const struct hakios_battery_state *b)
 	__sync_synchronize();
 	reports++;
 }
+
+/* a question to Xiaomi's manager, answered by the test (its data after out[7]); false: as below */
+static bool (*manager)(uint32_t opcode, uint32_t property, const uint8_t *data, uint32_t *result, uint8_t *answer);
 
 static uint32_t their_mark(uint32_t which) { return *(volatile uint32_t *)(area + descriptor_at + which); }
 static void their_set(uint32_t which, uint32_t v) { __sync_synchronize(); *(volatile uint32_t *)(area + descriptor_at + which) = v; __sync_synchronize(); }
@@ -228,6 +248,15 @@ the_soccp(__unused void *argument)
 			uint32_t to = next++ % OUR_INTENTS;
 
 			memcpy(&q, body + 8, sizeof(q));
+			if (manager != NULL && q.owner == 32778 && q.type == 1 && piece == 276 && m.param1 == OUR_CHANNEL && m.param2 == 101) {
+				uint32_t out[70] = { 32778, 1, q.opcode, q.words[0], 0, q.words[1], 0 };
+
+				says(GLINK_DONE_REUSE, 7, m.param2, NULL, 0);
+				if (manager(q.opcode, q.words[0], body + 8 + 20, &out[4], (uint8_t *)&out[6])) {
+					sends(out, sizeof(out), 200, to + 1);
+				}
+				continue;
+			}
 			if (q.owner == 32778 && q.type == 1 && q.opcode == 1 && piece == 276 && m.param1 == OUR_CHANNEL && m.param2 == 101) {
 				/* Xiaomi's: property, number, room -> property, result, number, data */
 				uint32_t out[70] = { 32778, 1, 1, q.words[0], !xiaomi, q.words[1], 0 };
@@ -584,6 +613,7 @@ a_gauge_gone_mad(void)
 	only_read();
 }
 
+#ifndef CHARGE_CONTROL_TEST
 int
 main(int argc, char **argv)
 {
@@ -618,3 +648,4 @@ main(int argc, char **argv)
 	fprintf(stderr, "no scenario %s\n", argv[1]);
 	return 2;
 }
+#endif

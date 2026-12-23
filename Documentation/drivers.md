@@ -75,6 +75,7 @@ global surfaces.
 | `bsd/dev/board/bench.c` | Measurements: how fast the cores get at memory, how busy each core is. | — / `membench=`, `cpuload=` | any |
 | `bsd/dev/board/thermal.c` | Reads TSENS; holds CPU groups and the panel back when hot. | `thermal { }` / `thermal=` | data |
 | `bsd/dev/board/battery.c` | The battery as the UEFI's charger drivers report it to the loader. | `battery-uefi` / `battery=1` | any phone whose loader provides it |
+| `bsd/dev/board/soccp_battery.c` | The battery as an SM8850's charger processor and the fuel gauge tell it; with `charge=N` the charging controlled as well (`charge_control.h`, `charge_policy.h`, `sc8585.h`): limits by temperature, 9 V, the charge pump; what it did is kept in `/private/var/hakios-charge.txt` and said at the next start (`charge_record.h`). | — / `soccp=2`, `gauge=1`, `charge=` | pandora |
 | `bsd/dev/board/cputop.c` | Which processes use the CPU (`cputop=S`). | — | any |
 
 The frequency table of a group is read as Linux's `qcom-cpufreq-hw.c` reads it for the source and the multiplier, up
@@ -210,6 +211,7 @@ says what each test covers and what it leaves out.
 | `board/rtc.c` | `rtc_driver_test.c` | the PMIC arbiter with a clock's block behind it |
 | `board/torch.c` | `torch_driver_test.c` | the PMIC arbiter with a flash module behind it |
 | `board/battery.c` | `battery_driver_test.c` | the page the loader writes the battery's state into |
+| `board/soccp_battery.c` | `soccp_battery_test.c`, `charge_control_test.c`, `charge_policy_test.c` | the charger's processor behind shared memory; a USB PD charger, a cable, the pump and the battery |
 | `board/haptic.c` | `haptic_driver_test.c` | the SoC's pins with an I2C chip on them |
 | `board/imu.c` | `imu_driver_test.c` | the SoC's pins with an LSM6DSO on them, or a BMI160 |
 | `board/speaker.c` | `speaker_driver_test.c` | the pins with two amplifiers, a configuration file |

@@ -29,6 +29,16 @@ static inline int vnode_getattr(vnode_t vnode __unused, struct vnode_attr *attri
 	return ENOENT;
 }
 static inline int vnode_put(vnode_t vnode __unused) { return 0; }
+/* (a test that has a file defines these names to its own functions after this header: charge_control_test.c) */
+typedef struct fake_mount *mount_t;
+static inline mount_t vnode_mount(vnode_t vnode __unused) { return NULL; }
+static inline int vnode_setsize(vnode_t vnode __unused, off_t size __unused, int flags __unused, vfs_context_t context __unused) { return EROFS; }
+static inline int vnode_open(const char *path __unused, int how __unused, int mode __unused, int flags __unused, vnode_t *vnode __unused,
+    vfs_context_t context __unused)
+{
+	return ENOENT;
+}
+static inline int vnode_close(vnode_t vnode __unused, int how __unused, vfs_context_t context __unused) { return 0; }
 static inline int
 vn_rdwr(enum uio_rw rw __unused, vnode_t vnode __unused, caddr_t base __unused, int length __unused, off_t offset __unused,
     enum uio_seg segment __unused, int flags __unused, kauth_cred_t cred __unused, int *left __unused, proc_t proc __unused)
