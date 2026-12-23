@@ -307,7 +307,8 @@ join(void)
 	CHECK(joins == 1 && asked_join.security == HAKIOS_STA_WPA2_PSK && asked_join.passphrase_length == 10 &&
 	    memcmp(asked_join.passphrase, "secretpass", 10) == 0 && asked_join.ssid_length == 4, "WPA2 with the passphrase");
 	CHECK(!printed_has("secretpass") && !printed_has("home"), "neither the name nor the key in the log: %s", printed);
-	CHECK(printed_has("a name of 4 bytes, any access point"), "lengths only: %s", printed);
+	CHECK(strstr(log_text, "a name of 4 bytes, any access point") != NULL && strstr(log_text, "secretpass") == NULL &&
+	    strstr(log_text, "home") == NULL, "lengths only, in the loader's log: %s", log_text);
 
 	assoc.key_length = 7;
 	CHECK(request(true, 20, &assoc, sizeof(assoc), NULL) == EINVAL, "a passphrase of 7 bytes");
@@ -733,8 +734,8 @@ join_kinds_not_built(void)
 	    asked_join.passphrase_length == 12, "SAE or WPA2: WPA2");
 	assoc.auth_upper = 0x0400 | 0x8;
 	CHECK(request(true, 20, &assoc, sizeof(assoc), NULL) == 0 && joins == 3, "PSK-SHA256 or WPA2: WPA2");
-	/* a kind whose number is not known is left to the station, as before */
-	assoc.auth_upper = 0x2000;
+	/* a kind whose number is not known is left to the station, as before (0x2000 is known since 11-26: SAE's fast transition) */
+	assoc.auth_upper = 0x200;
 	CHECK(request(true, 20, &assoc, sizeof(assoc), NULL) == 0 && joins == 4, "a kind not known");
 
 	/* a key of a kind the station does not take (WEP's 104 bits): refused, and said */
@@ -837,11 +838,49 @@ hotspot(void)
 	    !printed_has("phone"), "neither the key nor the name in the log");
 }
 
+/* the events wanted (564): refused as ever without the switch; with it the mask is kept, and no event is held back by it */
+static void
+event_filter_given(void)
+{
+	uint8_t mask[33] = { 1 };
+	unsigned before;
+
+	mask[1 + (10 - 1) / 8] |= 1u << ((10 - 1) % 8);         /* event 10, a scan's end, alone */
+	CHECK(request(true, 564, mask, sizeof(mask), NULL) == EOPNOTSUPP && !event_filter.given, "refused without the switch");
+	boot_args = "wifi_evfilter=0";
+	CHECK(request(true, 564, mask, sizeof(mask), NULL) == EOPNOTSUPP && !event_filter.given, "and with it at 0");
+
+	boot_args = "wifi_evfilter=1";
+	CHECK(request(true, 564, mask, 32, NULL) == EINVAL && !event_filter.given, "a byte short");
+	CHECK(request(true, 564, mask, 34, NULL) == EINVAL && !event_filter.given, "a byte over: another layout");
+	CHECK(request(true, 564, NULL, 33, NULL) == EINVAL && !event_filter.given, "no mask at all");
+	CHECK(request(false, 564, mask, sizeof(mask), NULL) == EOPNOTSUPP, "nobody reads it back");
+	fake_uid = 501;
+	CHECK(request(true, 564, mask, sizeof(mask), NULL) == EPERM && !event_filter.given, "root's alone");
+	fake_uid = 0;
+	CHECK(request(true, 564, mask, sizeof(mask), NULL) == 0 && event_filter.given && event_filter.counts, "taken");
+	CHECK(event_filter.wanted[1] == 2 && event_filter.wanted[0] == 0, "event 10 is bit 9: %02x", event_filter.wanted[1]);
+
+	/* wanted or not, an event is posted: other processes listen as well */
+	before = fake_events;
+	hakios_apple80211_event(HAKIOS_STA_SCAN_DONE, 0);
+	CHECK(fake_events == before + 1 && (event_filter.told[1] & 2) == 0, "one that is wanted");
+	hakios_apple80211_event(HAKIOS_STA_POWER, 1);
+	CHECK(fake_events == before + 2 && fake_last_event.event_code == EVENT_POWER_CHANGED, "one that is not is posted too");
+	CHECK(event_filter.told[0] == 1, "and said: %02x", event_filter.told[0]);
+	/* a mask that does not count is nothing to compare with */
+	mask[0] = 0;
+	CHECK(request(true, 564, mask, sizeof(mask), NULL) == 0, "off");
+	hakios_apple80211_event(HAKIOS_STA_LINK, 0);
+	CHECK(fake_events == before + 5 && event_filter.told[0] == 1, "three more, none said");
+	boot_args = "";
+}
+
 int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
-		{ "hotspot", hotspot },
+		{ "hotspot", hotspot }, { "event_filter_given", event_filter_given },
 		{ "scan_results", scan_results }, { "radio_says_too_much", radio_says_too_much }, { "caller_room", caller_room },
 		{ "short_buffer", short_buffer }, { "join", join }, { "scan_request", scan_request }, { "channels_by_number", channels_by_number },
 		{ "rates_in_two_elements", rates_in_two_elements }, { "a_cut_off_element", a_cut_off_element }, { "refusals", refusals },

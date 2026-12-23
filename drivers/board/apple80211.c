@@ -290,6 +290,22 @@ static LCK_MTX_DECLARE(apple80211_lock, &apple80211_lock_group);
 static unsigned result_next;                    /* which of what the last scan heard a SCAN_RESULT request gets next */
 static uint32_t join_result;                    /* of the last join Darwin asked for: 0 while it runs, then Apple80211's number */
 
+/*
+ * (boot-arg wifi_evfilter=1, default 0) EVENT_FILTER (set 564): the events a client wants. IO80211.framework of 24A437
+ * (Apple80211FilterMonitoringEvent) sends 33 bytes each time a client has named one more: whether the mask counts, then 256
+ * bits, event N at bit N - 1. wifid asks for its events as it opens the device and takes a refusal for a failure to open:
+ * it leaves WiFiDeviceOpen there, before its SCDynamicStore, its AWDL and hotspot interfaces and its country monitor.
+ * The mask is kept and compared with what is posted, and that is all: a kernel event goes to every listener there is
+ * (IPConfiguration and wifip2pd besides wifid), the mask is one client's, and nothing says whose. What is
+ * outside it is therefore posted all the same, as it is today, and said once.
+ */
+#define EVENT_FILTER_LENGTH     33u
+
+static struct {
+	bool given, counts;
+	uint8_t wanted[32], told[32];           /* events, a bit each from event 1; those said to be outside the mask */
+} event_filter;                                 /* (apple80211_lock) */
+
 /* ---- channels ---------------------------------------------------------------------------------------- */
 
 static unsigned
@@ -929,6 +945,62 @@ set_host_ap(const struct apple80211req *request, char *said, size_t said_size)
 	return error;
 }
 
+/* A switch of this file's: off unless its boot-arg says otherwise. */
+static uint32_t
+switched(const char *name)
+{
+	uint32_t value = 0;
+
+	return PE_parse_boot_argn(name, &value, sizeof(value)) ? value : 0;
+}
+
+static int
+set_event_filter(const struct apple80211req *request, char *said, size_t said_size)
+{
+	uint8_t asked[EVENT_FILTER_LENGTH];
+	unsigned count = 0;
+	int error;
+
+	if (request->req_data == USER_ADDR_NULL || request->req_len != sizeof(asked)) {
+		return EINVAL;                  /* (not the layout known: nothing is made of it) */
+	}
+	if ((error = copyin(request->req_data, asked, sizeof(asked))) != 0) {
+		return error;
+	}
+	for (unsigned i = 0; i < 256; i++) {
+		count += (asked[1 + i / 8] >> (i % 8)) & 1;
+	}
+	lck_mtx_lock(&apple80211_lock);
+	event_filter.given = true;
+	event_filter.counts = asked[0] != 0;
+	memcpy(event_filter.wanted, asked + 1, sizeof(event_filter.wanted));
+	lck_mtx_unlock(&apple80211_lock);
+	snprintf(said, said_size, " (the events wanted: %u, the mask %s; 1 to 16: %02x%02x)", count, asked[0] ? "counts" : "is off",
+	    asked[2], asked[1]);
+	return 0;
+}
+
+/* An event about to be posted that is outside the mask given: said, once a kind. */
+static void
+event_filter_note(uint32_t code)
+{
+	unsigned at = code - 1;
+	bool outside = false;
+
+	if (code == 0 || code > 256) {
+		return;
+	}
+	lck_mtx_lock(&apple80211_lock);
+	if (event_filter.counts && !((event_filter.wanted[at / 8] | event_filter.told[at / 8]) & (1u << (at % 8)))) {
+		event_filter.told[at / 8] |= (uint8_t)(1u << (at % 8));
+		outside = true;
+	}
+	lck_mtx_unlock(&apple80211_lock);
+	if (outside) {
+		hakios_say("apple80211: event %u is not among those asked for: posted all the same, others may listen\n", code);
+	}
+}
+
 static int
 set(const struct apple80211req *request, char *said, size_t said_size)
 {
@@ -958,6 +1030,8 @@ set(const struct apple80211req *request, char *said, size_t said_size)
 	}
 	case 10:
 		return set_scan(request, said, said_size);
+	case 564:                               /* the events wanted */
+		return switched("wifi_evfilter") != 0 ? set_event_filter(request, said, said_size) : EOPNOTSUPP;
 	default:
 		return EOPNOTSUPP;
 	}
@@ -978,6 +1052,9 @@ post(uint32_t code, const void *data, uint32_t length)
 	if (length != 0) {
 		message.dv[1].data_length = length;
 		message.dv[1].data_ptr = __DECONST(void *, data);
+	}
+	if (event_filter.given) {
+		event_filter_note(code);
 	}
 	kev_post_msg(&message);
 }
