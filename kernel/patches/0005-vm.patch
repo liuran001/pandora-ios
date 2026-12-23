@@ -40,6 +40,33 @@ diff --git a/osfmk/mach/shared_region.h b/osfmk/mach/shared_region.h
  #define SHARED_REGION_NESTING_BASE_ARM64        SHARED_REGION_BASE_ARM64
  #define SHARED_REGION_NESTING_SIZE_ARM64        SHARED_REGION_SIZE_ARM64
  #define SHARED_REGION_NESTING_MIN_ARM64         ?
+diff --git a/osfmk/vm/vm_apple_protect.c b/osfmk/vm/vm_apple_protect.c
+--- a/osfmk/vm/vm_apple_protect.c
++++ b/osfmk/vm/vm_apple_protect.c
+@@ -314,6 +314,14 @@ apple_protect_pager_data_initialize(
+  * Handles page-in requests from VM.
+  */
+ int apple_protect_pager_data_request_debug = 0;
++
++/*
++ * Boot-arg decrypt_fatal=1: a page whose decryption says KERN_MEMORY_ERROR ends the fault with that (SIGBUS, a crash
++ * report) instead of being asked for again every 10 ms without end. From UniXNU-fuxi @afc41c5
++ * (patches/xnu/fuxi-vm-apple-protect-decrypt-err.patch), where it is always on. Nothing on this kernel registers a
++ * decrypter today (text_crypter_create_hook_set()): an encrypted program is refused when it starts.
++ */
++static TUNABLE(bool, decrypt_fatal, "decrypt_fatal", false);
+ kern_return_t
+ apple_protect_pager_data_request(
+ 	memory_object_t         mem_obj,
+@@ -633,7 +641,7 @@ retry_src_fault:
+ 			/*
+ 			 * Decryption failed.  Abort the fault.
+ 			 */
+-			retval = KERN_ABORTED;
++			retval = (decrypt_fatal && ret == KERN_MEMORY_ERROR) ? KERN_MEMORY_ERROR : KERN_ABORTED;
+ 		}
+ 
+ 		assert(VM_PAGE_OBJECT(src_page) == src_page_object);
 diff --git a/osfmk/vm/vm_compressor.c b/osfmk/vm/vm_compressor.c
 --- a/osfmk/vm/vm_compressor.c
 +++ b/osfmk/vm/vm_compressor.c
