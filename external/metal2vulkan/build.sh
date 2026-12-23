@@ -54,7 +54,7 @@ MESA=$EXT/turnip/mesa
 B=$EXT/m2v
 A=$B/AdrenoMetal; S=$B/metal2vulkan
 mkdir -p "$B/out" "$B/obj" "$B/bridge"
-ext_git https://github.com/UniXNU/AdrenoMetal.git $AM_PIN "$A" "$HERE/adrenometal-bfb49d4.patch" "$HERE/adrenometal-tile-hints.patch" "$HERE/adrenometal-nanouniverse.patch" "$HERE/adrenometal-surface-target.patch"
+ext_git https://github.com/UniXNU/AdrenoMetal.git $AM_PIN "$A" "$HERE/adrenometal-bfb49d4.patch" "$HERE/adrenometal-tile-hints.patch" "$HERE/adrenometal-nanouniverse.patch" "$HERE/adrenometal-surface-target.patch" "$HERE/adrenometal-memoryless.patch"
 ext_git https://github.com/steelbrain/metal2vulkan.git $M2V_PIN "$S" "$HERE/metal2vulkan-13d88d6e.patch" "$HERE/metal2vulkan-release-order.patch" "$HERE/metal2vulkan-xr555.patch" "$HERE/metal2vulkan-reflection-answers.patch" "$HERE/metal2vulkan-attachment-usage.patch"
 cd "$B"
 "$LLVM/llvm-as" -o obj/runtime_examples.air $S/crates/metal2vulkan-validation/fixtures/public/examples/runtime_examples.ll

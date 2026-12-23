@@ -1,0 +1,23 @@
+Memoryless textures told to the runtime (boot-arg m2v_memoryless=1: multisampled ones, 2: all; NMB_MEMORYLESS). The bridge made them
+Private because the runtime of that day refused them; ours takes them, and only then leaves out their stores (pass.rs, discardable()):
+every 4x MSAA target was written to memory. After iDroid (tiann/iDroid 89b47d9, gpu/patches/metal2vulkan).
+
+--- a/bridge/NativeMetalTexture.rs	2026-12-24 02:44:43.842459650 +0800
++++ b/bridge/NativeMetalTexture.rs	2026-12-24 02:44:43.861965871 +0800
+@@ -90,7 +90,16 @@
+         // Upstream runtime v2 refuses StorageMode::Memoryless (Gap::MemorylessTexture).
+         // Back memoryless descriptors with pooled Private storage while preserving Memoryless
+         // in Metal metadata; Private still refuses CPU get_bytes/replace_region access.
++        // (HakiOS) NMB_MEMORYLESS (boot-arg m2v_memoryless): 1 = multisampled memoryless textures, 2 = every one, are
++        // memoryless to the runtime too, which then need not store them (`discardable()`). Its patched v2 takes them.
++        static MEMORYLESS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
++        let memoryless = *MEMORYLESS.get_or_init(|| {
++            std::env::var("NMB_MEMORYLESS").ok().and_then(|value| value.parse().ok()).unwrap_or(0)
++        });
+         d.storage_mode = match self.resource_options.storage_mode() {
++            StorageMode::Memoryless if memoryless >= 2 || memoryless == 1 && self.sample_count > 1 => {
++                rt::StorageMode::Memoryless
++            }
+             StorageMode::Shared => rt::StorageMode::Shared,
+             StorageMode::Managed => rt::StorageMode::Managed,
+             StorageMode::Private | StorageMode::Memoryless => rt::StorageMode::Private,

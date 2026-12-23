@@ -3169,6 +3169,20 @@ hm_own_cache_dir(const char *dir)
 					hm_print("metal2vulkan: NMB_NANOUNIVERSE_APPLE4=1 (m2v_aegir=1)\n");
 				}
 			}
+			/*
+			 * (2026-12-24, after iDroid) less of a picture written to memory:
+			 *   m2v_memoryless=1  a memoryless multisampled texture is one to metal2vulkan too, and is not stored; 2: every memoryless one
+			 *   m2v_ordered=1     framebuffer fetch by ordered input attachments, in tile memory; without it Turnip renders each such
+			 *                     pass in memory. Only with tu_gen8's bit 1.
+			 */
+			if (strstr(args, "m2v_memoryless=1") != NULL || strstr(args, "m2v_memoryless=2") != NULL) {
+				setenv("NMB_MEMORYLESS", strstr(args, "m2v_memoryless=2") != NULL ? "2" : "1", 1);
+				hm_print("metal2vulkan: NMB_MEMORYLESS=%s (m2v_memoryless)\n", getenv("NMB_MEMORYLESS"));
+			}
+			if (strstr(args, "m2v_ordered=1") != NULL) {
+				setenv("M2V_ORDERED_INPUT", "1", 1);
+				hm_print("metal2vulkan: M2V_ORDERED_INPUT=1 (m2v_ordered=1)\n");
+			}
 			if (strstr(args, "tu_host=1") != NULL) {
 				setenv("TU_DARWIN_HOST_IMPORT", "1", 1);
 				hm_print("metal2vulkan: TU_DARWIN_HOST_IMPORT=1 (tu_host=1: no-copy buffers imported, pushed out of the "
