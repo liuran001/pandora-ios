@@ -1,0 +1,2422 @@
+Single commits of metal2vulkan after our pin 13d88d6e, and one patch of iDroid's, taken alone (survey of 2026-12-24, up to accb55a93):
+copies' slab writes in order, a barrier that reaches uniform reads, images moved out of UNDEFINED in time, a host write before the host's own
+signal, heap buffer writes that move textures again, stale set-0 descriptors, new depth textures that read zero; waits past a lost device,
+stops that hang; pooled memory given back. Each commit's name is below. iDroid's (tiann/iDroid 89b47d9): the samples of a memoryless
+multisampled attachment are left out also where its resolve is copied on.
+
+  Runtime-discard-Memoryless-MSAA-source-attachments-o.patch
+  Runtime: a copy's slab barrier orders each slab's writes before the next on
+  Runtime: the barrier between dispatches reaches uniform reads
+  Runtime: a texture's move home never waits past a commit made since its mak
+  Runtime: a surface's making recorded again keeps its images' move out of un
+  Runtime: a host write goes ahead of what the host's own signal lets go
+  Runtime: each write of a heap buffer leaves the textures over its bytes to
+  Runtime: a set-0 write nulls each binding the set's last write named a buff
+  Runtime: a new depth and stencil texture reads zero though it is no render
+  Runtime: waits past a loss the runtime only learned of end as the driver an
+  Runtime: a pass of the submit thread ends at the device's loss
+  Runtime: a stop while the submit thread's lock is given up ends after one m
+  Runtime: a quiesce ends the waits for a queue's place
+  Runtime: a texture block needed by no place goes back to the pool
+  Runtime: recheck returned texture memory before allocating
+  Runtime: recheck the idle rule after an unlocked retirement wait
+  Runtime: a thread that may compile a pipeline has an 8 MiB stack (by hand)
+  What a submission's writes owe is noted before its completion can be seen (by hand)
+  Runtime: wake the reaper only while it sleeps, and let it take its whole queue (by hand)
+  Runtime: the stage directory keeps no temporary file of a killed write (by hand)
+  Submissions: a completion wakes the submit thread for a head that waits for room
+  Runtime: the last end wakes no thread that sleeps to the quiet time (by hand)
+
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index ceec7c0c2..fc2a43a39 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -145,8 +145,9 @@ them over this crate's items:
+ The runtime runs four threads per device: the block-maker, which makes the pool's allocations
+ ahead of need and the runtime's fixed-size internals off every caller's thread (Memory blocks and
+ buffers) and frees device memory, the submit thread, the completion thread, and the reaper, which
+-frees the semaphores and command pools the others give up, one at a time, so no driver free runs
+-on the completion thread. The device memory of a texture's allocation of its own and a surface
++frees the semaphores and command pools the others give up, one at a time in the order given, so no
++driver free runs on the completion thread. A job given wakes the reaper only while it waits, and
++woken it takes every job queued. The device memory of a texture's allocation of its own and a surface
+ plane's import goes from the reaper to the block-maker, so every free of device memory but a call's
+ undo of what it made and did not use, and the teardown's, is the block-maker's, and a submission
+ waits behind at most one. The reaper
+@@ -5550,7 +5551,8 @@ heaviest such stage's weight.
+   the call that reads or writes it. Each holds its key again under a magic, its length and its
+   checksum; one that does not check, names another key or holds data that does not begin with the
+   device's header is a miss and is removed. A hit marks its file used. `stages/` holds at most
+-  256 MiB and 32 entries; each write removes the entries past that, the least recently used first.
++  256 MiB and 32 entries; each write removes the entries past that, the least recently used first,
++  and the temporary files over a minute old that writes cut short left.
+ - A device with no cache directory, and one whose driver writes no pipeline cache header
+   (lavapipe in Mesa 26.2.4), keeps no entry: the make is refused (`Gap::StageSize`,
+   `StageGap::NoCacheDirectory` or `StageGap::NoPipelineCache`).
+diff --git a/crates/metal2vulkan-runtime/src/alias.rs b/crates/metal2vulkan-runtime/src/alias.rs
+index ad86bc4d7..57114d937 100644
+--- a/crates/metal2vulkan-runtime/src/alias.rs
++++ b/crates/metal2vulkan-runtime/src/alias.rs
+@@ -484,10 +484,18 @@ impl Marks {
+         for (place, access) in uses {
+             if access.writes() && self.state(place) != State::Fresh {
+                 self.mark(place.key(), || Arc::downgrade(place)).state = State::Fresh;
+-                for link in lock(&place.links).textures.iter() {
++                let links = lock(&place.links);
++                for link in links.textures.iter() {
+                     let key = link.place.as_ptr() as usize;
+                     self.mark(key, || link.place.clone()).state = State::Stale;
+                 }
++                // A buffer moves nothing, but its next write is one after this texture's.
++                for link in links.buffers.iter() {
++                    if let Some(mark) = self.marks.get_mut(&(link.place.as_ptr() as usize)) {
++                        mark.state = State::Stale;
++                    }
++                }
++                drop(links);
+                 part.writes.push(Arc::clone(place));
+             }
+             let mark = self.mark(place.key(), || Arc::downgrade(place));
+diff --git a/crates/metal2vulkan-runtime/src/blit.rs b/crates/metal2vulkan-runtime/src/blit.rs
+index dd312c8a0..67ed5783c 100644
+--- a/crates/metal2vulkan-runtime/src/blit.rs
++++ b/crates/metal2vulkan-runtime/src/blit.rs
+@@ -12,7 +12,7 @@
+ //! the copy with no move but the destination's from undefined. Nothing is copied but the region Metal names.
+ //! Regions whose bytes meet, of one level and slice or of two textures in place over one buffer,
+ //! are the one exception to one command: slabs along one axis, or rows one at a time each cut
+-//! across, one `vkCmdCopyImage` each, an execution barrier between two ([`Slabs`]). Memory a
++//! across, one `vkCmdCopyImage` each, a barrier between two ([`Slabs`]). Memory a
+ //! texture placed in a heap shares with the other side is an alias of it, which Metal's
+ //! validation copies between only for entire texture surfaces (`Refusal::AliasingCopy`), and a
+ //! whole level into a whole level between two heap textures is in no order a copy command keeps
+@@ -237,7 +237,7 @@ impl BlitCommandEncoder {
+     /// between the regions there (between two textures over one buffer, from each destination
+     /// row to each source row on its bytes: in rows along y, in whole texels along x), so that its
+     /// two regions share no byte, one `vkCmdCopyImage` a slab and the far end of the shift first,
+-    /// an execution barrier between two slabs. The axis is the one of fewest slabs; a shift of one
++    /// a barrier between two slabs. The axis is the one of fewest slabs; a shift of one
+     /// texel takes one slab a texel. Rows of two textures over one buffer that no cut along one
+     /// axis orders (a destination row across the end of its own source row and the start of the
+     /// next, or rows of two pitches) go one at a time, each before every row whose source its
+@@ -644,7 +644,7 @@ impl BlitCommandEncoder {
+     /// surfaces, or when copying between buffers"): the copy leaves the source's bytes from before
+     /// it, as memmove does and an Apple M3 Max does, in chunks no longer than the shift between
+     /// the two ranges, one `vkCmdCopyBuffer` a chunk, the chunk at the end the shift points to
+-    /// first, an execution barrier between two; a shift of `n` bytes takes `size / n` commands,
++    /// first, a barrier between two; a shift of `n` bytes takes `size / n` commands,
+     /// rounded up. The same bytes copy nothing.
+     ///
+     /// Err: [`Refusal::OtherDevice`] for another device's buffer; [`Refusal::BufferCopyRange`] for
+@@ -1526,12 +1526,21 @@ impl Drop for BlitCommandEncoder {
+     }
+ }
+ 
+-/// The barrier between two slabs of a copy ([`Slabs`]): an execution dependency, every hazard
+-/// between them a write after a read, as no slab reads a byte an earlier one wrote.
++/// The barrier between two slabs of a copy ([`Slabs`]) or two chunks of a copy between buffers
++/// ([`BufferChunks`]), copy stage to copy stage. No slab reads a byte an earlier one wrote, so
++/// every hazard between two is a write after a read, which the execution dependency orders. Each
++/// slab's writes are also made available and visible to the next one's (`TRANSFER_WRITE` on both
++/// sides). By the addressing of a copy between a buffer and an image (the Vulkan specification's
++/// "Copying Data Between Buffers and Images"), no two slabs of a copy write the same byte, as
++/// slabs across a region's rows each write a part of every row; Vulkan's synchronization
++/// validation reports two such slabs of a copy into a buffer as a write after a write all the
++/// same, and the memory dependency orders that.
+ fn between() -> vk::MemoryBarrier2<'static> {
+     vk::MemoryBarrier2::default()
+         .src_stage_mask(vk::PipelineStageFlags2::COPY)
++        .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+         .dst_stage_mask(vk::PipelineStageFlags2::COPY)
++        .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+ }
+ 
+ /// The barrier after a blit's write: the write visible to every later command.
+@@ -1921,7 +1930,7 @@ pub(crate) fn buffer_to_buffer(
+ /// them, so that no command's source and destination share a byte
+ /// (`VUID-vkCmdCopyBuffer-pRegions-00117`), and the chunk at the end the shift points to goes
+ /// first, so that no chunk reads a byte an earlier one wrote: every hazard between two chunks is a
+-/// write after a read, which an execution barrier between them orders ([`between`]).
++/// write after a read, which the barrier between them orders ([`between`]).
+ #[derive(Clone, Copy, Debug)]
+ pub(crate) struct BufferChunks {
+     pub(crate) from: u64,
+diff --git a/crates/metal2vulkan-runtime/src/bound.rs b/crates/metal2vulkan-runtime/src/bound.rs
+index 0bef2ca46..522a5bf77 100644
+--- a/crates/metal2vulkan-runtime/src/bound.rs
++++ b/crates/metal2vulkan-runtime/src/bound.rs
+@@ -51,6 +51,16 @@
+ //! also the pools their sets are of. A set is written only while no pending work names it, by the
+ //! one command buffer that holds it.
+ //!
++//! A set a command buffer takes again holds what the set's last write named, from an earlier
++//! command buffer, at every binding its own write does not write: buffers that command buffer
++//! kept and this one does not. Set 0's bindings are not partially bound, so Vulkan counts a buffer
++//! a bound set names as used by the command buffer, and its destruction before that command buffer
++//! retires, which nothing orders against it, would leave it invalid (section 6.1, the lifecycle;
++//! `VUID-vkQueueSubmit2-commandBuffer-03874`). So each set keeps the bindings its last write named
++//! a buffer at, and a write nulls those of them it does not write, in the same call, after its own
++//! null runs: a set names a buffer only where its command buffer keeps it. Dispatches whose kernels
++//! name the same bindings write no null more.
++//!
+ //! A device without the attachment feedback loop shares sets of set 3, the input attachments, the
+ //! same way ([`Kind::Inputs`], [`Gauge::InputSetPools`]): a pass whose draws read a colour
+ //! attachment in place takes one from its command buffer's runs and writes it once, with the views
+@@ -67,6 +77,7 @@ use crate::error::Error;
+ use ash::vk;
+ use metal2vulkan::device::KERNEL_BUFFER_BINDINGS;
+ use metal2vulkan::pipeline::IN_PLACE_COLORS;
++use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+ use std::sync::{Arc, Mutex, PoisonError};
+ 
+ /// The sets of a pool.
+@@ -137,7 +148,7 @@ impl Kind {
+ /// A pool, its sets, each of its kind's layout, and how many of them are handed out.
+ struct Pool {
+     pool: vk::DescriptorPool,
+-    sets: Arc<[vk::DescriptorSet]>,
++    sets: Arc<[Pooled]>,
+     /// The next set handed out: every one before it was.
+     next: u32,
+     /// Its sets that command buffers hold: handed out and not given back.
+@@ -172,10 +183,38 @@ struct Pools {
+ 
+ /// Sets of one pool a command buffer took: the pool's sets, and how many of them.
+ struct Taken {
+-    sets: Arc<[vk::DescriptorSet]>,
++    sets: Arc<[Pooled]>,
+     count: u32,
+ }
+ 
++/// One set of a pool, and the bindings of set 0 its last write left naming a buffer
++/// ([`Held::bind`]), bit `b` for binding `b`: the next write of the set nulls each of them it does
++/// not write. A set of set 3 keeps 0: its bindings are partially bound, so a descriptor its draws
++/// do not read names nothing they use, and its writes leave the others as they are. Only the
++/// command buffer that holds the set reads or writes the bindings, and a set passes from one
++/// command buffer to the next under the pools' lock, so a relaxed access sees the last holder's.
++struct Pooled {
++    set: vk::DescriptorSet,
++    named: AtomicU64,
++}
++
++/// The bindings of set 0, every storage buffer's and every uniform buffer's, fit [`Pooled::named`].
++const _: () = assert!(2 * KERNEL_BUFFER_BINDINGS <= u64::BITS);
++
++/// The null descriptors a set-0 write gives the bindings the set's last write named a buffer at
++/// and it does not write: one for each binding of a run of one type.
++static NULLS: [vk::DescriptorBufferInfo; KERNEL_BUFFER_BINDINGS as usize] =
++    [vk::DescriptorBufferInfo {
++        buffer: vk::Buffer::null(),
++        offset: 0,
++        range: vk::WHOLE_SIZE,
++    }; KERNEL_BUFFER_BINDINGS as usize];
++
++/// Bit `b` for each binding `b` of the `run` bindings from `binding`, `run` at least 1.
++fn bindings(binding: u32, run: u32) -> u64 {
++    (u64::MAX >> (u64::BITS - run)) << binding
++}
++
+ impl SetPools {
+     pub(crate) fn new(kind: Kind) -> SetPools {
+         SetPools {
+@@ -198,7 +237,7 @@ impl SetPools {
+     /// is a free one, else a new one.
+     ///
+     /// Err: [`Error::Vulkan`] where the device makes no pool.
+-    fn take(&self, core: &Core, want: u32) -> Result<(Arc<[vk::DescriptorSet]>, u32, u32), Error> {
++    fn take(&self, core: &Core, want: u32) -> Result<(Arc<[Pooled]>, u32, u32), Error> {
+         let mut pools = lock(&self.pools);
+         let pools = &mut *pools;
+         if pools
+@@ -309,9 +348,13 @@ fn make(core: &Core, kind: Kind) -> Result<Pool, Error> {
+     match unsafe { core.device.allocate_descriptor_sets(&info) } {
+         Ok(sets) => {
+             core.counters.rise(kind.gauge());
++            let sets = sets.into_iter().map(|set| Pooled {
++                set,
++                named: AtomicU64::new(0),
++            });
+             Ok(Pool {
+                 pool,
+-                sets: sets.into(),
++                sets: sets.collect(),
+                 next: 0,
+                 held: 0,
+             })
+@@ -339,15 +382,16 @@ pub(crate) struct Sets {
+ }
+ 
+ impl Sets {
+-    /// The next set: of its last run, or the first of a run taken now where it used that run's
+-    /// every set; the run as long as all it took before, at least 1 and at most [`RUN_SETS`].
++    /// The next set, with the bindings its last write left naming a buffer ([`Pooled::named`]):
++    /// of its last run, or the first of a run taken now where it used that run's every set; the
++    /// run as long as all it took before, at least 1 and at most [`RUN_SETS`].
+     ///
+     /// Err: [`Error::Vulkan`] where the device makes no pool.
+     pub(crate) fn take(
+         &mut self,
+         core: &Core,
+         pools: &SetPools,
+-    ) -> Result<vk::DescriptorSet, Error> {
++    ) -> Result<(vk::DescriptorSet, &AtomicU64), Error> {
+         if self.next == self.end {
+             let want = self.count.clamp(1, RUN_SETS);
+             let (sets, first, count) = pools.take(core, want)?;
+@@ -359,9 +403,9 @@ impl Sets {
+             }
+         }
+         let last = self.taken.last().expect("a run was taken");
+-        let set = last.sets[self.next as usize];
++        let pooled = &last.sets[self.next as usize];
+         self.next += 1;
+-        Ok(set)
++        Ok((pooled.set, &pooled.named))
+     }
+ 
+     /// As its command buffer retires, or drops uncommitted: gives every set back to `pools`, the
+@@ -389,7 +433,9 @@ impl Held {
+     /// Binds a set whose first bindings hold `descriptors` into `command` at set 0 of the
+     /// device's layout: the held set where its descriptors begin with them (bound again where
+     /// `command` does not hold it), else the next of `sets`, written in one call, the bindings
+-    /// that name a buffer before the null ones. Whether a set was written.
++    /// that name a buffer before the null ones, which end with a null at each binding the set's
++    /// last write named a buffer at and this one does not write ([`Pooled::named`]): the set then
++    /// names a buffer only where `descriptors` do. Whether a set was written.
+     ///
+     /// # Safety
+     ///
+@@ -408,7 +454,7 @@ impl Held {
+             Some(_) if self.bound => return Ok(false),
+             Some(set) => (set, false),
+             None => {
+-                let set = sets.take(core, &core.buffer_sets)?;
++                let (set, named) = sets.take(core, &core.buffer_sets)?;
+                 let mut infos =
+                     [vk::DescriptorBufferInfo::default(); KERNEL_BUFFER_BINDINGS as usize];
+                 for (info, &(buffer, offset, range, _)) in infos.iter_mut().zip(descriptors) {
+@@ -427,6 +473,8 @@ impl Held {
+                 let mut writes =
+                     [vk::WriteDescriptorSet::default(); KERNEL_BUFFER_BINDINGS as usize];
+                 let mut count = 0;
++                // The bindings this write writes, and of them those it names a buffer at.
++                let (mut writing, mut naming) = (0, 0);
+                 #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+                 let mut recorded = Vec::new();
+                 for nulls in [false, true] {
+@@ -452,6 +500,10 @@ impl Held {
+                                 .descriptor_type(ty)
+                                 .buffer_info(&infos[at..at + run]);
+                             count += 1;
++                            writing |= bindings(binding, run as u32);
++                            if !first {
++                                naming |= bindings(binding, run as u32);
++                            }
+                             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+                             for (k, descriptor) in descriptors[at..at + run].iter().enumerate() {
+                                 recorded.push((binding + k as u32, uniform, null(descriptor)));
+@@ -460,11 +512,51 @@ impl Held {
+                         at += run;
+                     }
+                 }
++                // The bindings the set's last write, an earlier command buffer's, named a buffer at
++                // and this one does not write: buffers this command buffer does not keep, which
++                // Vulkan counts as used by it once it binds the set, as set 0's bindings are not
++                // partially bound, so their destruction before it retires would leave it invalid
++                // (section 6.1). Each gets a null after this write's own null runs, one run for
++                // each run of them of one type, in a call that also holds this write's runs: at
++                // most one run a binding in all.
++                let mut stale = named.load(Relaxed) & !writing;
++                named.store(naming, Relaxed);
++                let mut nulled;
++                let writes = match stale {
++                    0 => &writes[..count],
++                    _ => {
++                        nulled = [vk::WriteDescriptorSet::default();
++                            2 * KERNEL_BUFFER_BINDINGS as usize];
++                        nulled[..count].copy_from_slice(&writes[..count]);
++                        while stale != 0 {
++                            let binding = stale.trailing_zeros();
++                            let (uniform, end) = match binding < KERNEL_BUFFER_BINDINGS {
++                                true => (false, KERNEL_BUFFER_BINDINGS),
++                                false => (true, 2 * KERNEL_BUFFER_BINDINGS),
++                            };
++                            let run = (stale >> binding).trailing_ones().min(end - binding);
++                            let ty = match uniform {
++                                true => vk::DescriptorType::UNIFORM_BUFFER,
++                                false => vk::DescriptorType::STORAGE_BUFFER,
++                            };
++                            nulled[count] = vk::WriteDescriptorSet::default()
++                                .dst_set(set)
++                                .dst_binding(binding)
++                                .descriptor_type(ty)
++                                .buffer_info(&NULLS[..run as usize]);
++                            count += 1;
++                            stale &= !bindings(binding, run);
++                            #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++                            recorded.extend((binding..binding + run).map(|at| (at, uniform, true)));
++                        }
++                        &nulled[..count]
++                    }
++                };
+                 #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+                 lock(&core.buffer_sets.calls).push(recorded);
+                 // SAFETY: the set is the command buffer's, which no pending work names: its pool
+                 // came back from a retired command buffer or is new.
+-                unsafe { core.device.update_descriptor_sets(&writes[..count], &[]) };
++                unsafe { core.device.update_descriptor_sets(writes, &[]) };
+                 self.set = Some(set);
+                 self.descriptors.clear();
+                 self.descriptors.extend_from_slice(descriptors);
+diff --git a/crates/metal2vulkan-runtime/src/cache.rs b/crates/metal2vulkan-runtime/src/cache.rs
+index 405e3bd8c..dbc9d690f 100644
+--- a/crates/metal2vulkan-runtime/src/cache.rs
++++ b/crates/metal2vulkan-runtime/src/cache.rs
+@@ -181,10 +181,11 @@ const WRITE_GROWTH_QUARTERS: u64 = 1;
+ const IDLE_NANOS: u64 = 10_000_000_000;
+ /// (hakios) The longest a creation waits for the seed of the device's blob ([`creation`]).
+ const SEED_WAIT: Duration = Duration::from_millis(1000);
+-/// The age past which a blob's temporary file ([`write_whole`]) is a write's that ended before its
+-/// rename, its process killed or crashed, and the seed's prune removes it ([`prune_blobs`]): a
+-/// write's file lives only for that write. A younger one, of a write another process may still
+-/// rename, stays; where the prune removes one a write still holds, that write fails, a miss.
++/// The age past which a blob's or a stage entry's temporary file ([`write_whole`]) is a write's
++/// that ended before its rename, its process killed or crashed, and the prune of its directory
++/// removes it ([`prune_blobs`], `crate::stage`'s): a write's file lives only for that write. A
++/// younger one, of a write another process may still rename, stays; where a prune removes one a
++/// write still holds, that write fails, a miss.
+ const STALE_TEMP: Duration = Duration::from_secs(60);
+ 
+ /// How often the reaper's last write of the blob ([`Caches::last_write`]) tries again for
+@@ -667,7 +668,8 @@ impl Store {
+             return;
+         }
+         let store = Arc::clone(self);
+-        match crate::device::start("m2v-store-remove", &self.counters, move || store.remove()) {
++        let builder = std::thread::Builder::new().name("m2v-store-remove".to_string());
++        match crate::device::start(builder, &self.counters, move || store.remove()) {
+             // The thread before it has ended its pass, since `removing` was clear: joined here,
+             // where it at most finishes looking for a dead generation.
+             Ok(started) => {
+@@ -916,7 +918,6 @@ pub(crate) fn prune_blobs(dir: &Path, own: &str) {
+     let Ok(entries) = fs::read_dir(dir) else {
+         return;
+     };
+-    let now = SystemTime::now();
+     let mut others: Vec<(SystemTime, PathBuf)> = Vec::new();
+     for entry in entries.flatten() {
+         let name = entry.file_name();
+@@ -948,10 +949,8 @@ pub(crate) fn prune_blobs(dir: &Path, own: &str) {
+             continue;
+         };
+         match temp {
+-            Some(temp) if temp.ends_with(".tmp") => {
+-                if now.duration_since(time).is_ok_and(|age| age > STALE_TEMP) {
+-                    let _ = fs::remove_file(entry.path());
+-                }
++            Some(temp) if is_stale_temp(temp, time) => {
++                let _ = fs::remove_file(entry.path());
+             }
+             None if name != own => others.push((time, entry.path())),
+             _ => {}
+@@ -963,6 +962,13 @@ pub(crate) fn prune_blobs(dir: &Path, own: &str) {
+     }
+ }
+ 
++/// Whether a file named as another, a dot and then `rest`, last written at `written`, is a
++/// temporary file of [`write_whole`]'s older than [`STALE_TEMP`].
++pub(crate) fn is_stale_temp(rest: &str, written: SystemTime) -> bool {
++    rest.ends_with(".tmp")
++        && (SystemTime::now().duration_since(written)).is_ok_and(|age| age > STALE_TEMP)
++}
++
+ /// Writes `parts`, one after another, to `path` through a temporary file beside it, named for this
+ /// process and this write, then renamed over it.
+ pub(crate) fn write_whole(path: &Path, parts: &[&[u8]]) -> io::Result<()> {
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index 4e5ddc2c5..40f20ad6d 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -2304,10 +2304,12 @@ impl Building {
+ 
+     /// The next set of set 3, the input attachments, of the command buffer's runs from the
+     /// device's pools (`crate::bound`), which it keeps until it retires: no pending work names it.
++    /// Its bindings are partially bound, so those its pass does not write name nothing its draws
++    /// use, and no binding of it is nulled.
+     ///
+     /// Err: [`Error::Vulkan`] where the device makes no pool.
+     pub(crate) fn input_set(&mut self, core: &Core) -> Result<vk::DescriptorSet, Error> {
+-        self.gpu.input_sets.take(core, &core.input_sets)
++        (self.gpu.input_sets.take(core, &core.input_sets)).map(|(set, _)| set)
+     }
+ 
+     /// Binds a set of set 0 whose first bindings hold `descriptors` into `command`, the current
+diff --git a/crates/metal2vulkan-runtime/src/complete.rs b/crates/metal2vulkan-runtime/src/complete.rs
+index 45a39195d..c89f3cc5a 100644
+--- a/crates/metal2vulkan-runtime/src/complete.rs
++++ b/crates/metal2vulkan-runtime/src/complete.rs
+@@ -51,11 +51,14 @@ use std::time::{Duration, Instant};
+ /// its retry (`crate::submit`, `crate::record`).
+ pub(crate) const LOSS_POLL: Duration = Duration::from_millis(100);
+ 
+-/// Calls `wait`, a host wait on what the GPU has pending, again until it succeeds or the device
+-/// is lost: a loss it reports, or one the runtime has seen, leaves nothing pending (Lost Device:
+-/// "a return value of VK_ERROR_DEVICE_LOST is equivalent to VK_SUCCESS"), while a failure for want
+-/// of memory, or `VK_ERROR_UNKNOWN`, says nothing of what is pending, so the next call comes
+-/// [`LOSS_POLL`] later. A failure that lasts on a live device waits as long as it lasts.
++/// Calls `wait`, a host wait on what the GPU has pending, again until it succeeds or the driver
++/// answers it `VK_ERROR_DEVICE_LOST`, after which nothing is pending (Lost Device: "a return value
++/// of VK_ERROR_DEVICE_LOST is equivalent to VK_SUCCESS"). A failure for want of memory, or
++/// `VK_ERROR_UNKNOWN`, says nothing of what is pending, whatever loss the runtime has met: a loss
++/// it only learned of (a submission's failure for want of memory, the consumer's report) leaves
++/// the driver running what it was given. So the next call comes [`LOSS_POLL`] later. A failure
++/// that lasts on a live device waits as long as it lasts; on a lost device, the driver answers
++/// each wait with success or `VK_ERROR_DEVICE_LOST` in finite time (Lost Device).
+ pub(crate) fn wait_through(core: &Core, mut wait: impl FnMut() -> Result<(), vk::Result>) {
+     loop {
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+@@ -66,13 +69,13 @@ pub(crate) fn wait_through(core: &Core, mut wait: impl FnMut() -> Result<(), vk:
+             .is_ok();
+         #[cfg(not(all(test, any(m2v_gpu, m2v_cpu_icd))))]
+         let failed = false;
++        let _ = core;
+         let result = match failed {
+             true => Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY),
+             false => wait(),
+         };
+         match result {
+             Ok(()) | Err(vk::Result::ERROR_DEVICE_LOST) => return,
+-            Err(_) if core.work.lock().lost() => return,
+             Err(_) => std::thread::sleep(LOSS_POLL),
+         }
+     }
+@@ -278,16 +281,27 @@ impl Done {
+     /// Waits until the progress semaphore reaches `value`, a value [`Work::flush`] gave: once
+     /// what that batch carries has completed.
+     ///
+-    /// `vkWaitSemaphores` fails with `VK_ERROR_DEVICE_LOST`, or for want of memory or with
+-    /// `VK_ERROR_UNKNOWN`, which say nothing of the batch: it stays pending, and what it carries
+-    /// may still write after the call returns. Such a call is made again ([`wait_through`]) until
+-    /// it succeeds or the device is lost, so no caller returns while that batch may still run on
+-    /// a live device: a restoring make's write-back of the host's bytes among them
+-    /// (`crate::texture`). A lasting failure on a live device so waits.
++    /// `vkWaitSemaphores` fails for want of memory or with `VK_ERROR_UNKNOWN`, which say nothing
++    /// of the batch: it stays pending, and what it carries may still write after the call
++    /// returns. Such a call is made again ([`wait_through`]) until it succeeds or the driver
++    /// answers `VK_ERROR_DEVICE_LOST`, so no caller returns while that batch may still run on a
++    /// live device: a restoring make's write-back of the host's bytes among them
++    /// (`crate::texture`), and a read's copy into its staging span. A lasting failure on a live
++    /// device so waits.
++    ///
++    /// After a loss the batch's signal may never come: its submission may have failed, or never
++    /// been made. A loss the runtime only learned of (a submission's failure for want of memory,
++    /// the consumer's report) leaves the driver running what it was given, so the loss alone ends
++    /// no wait. Once the submit thread has ended its work at the loss
++    /// ([`WorkState::ended_at_loss`]), nothing more is submitted, and once the device's idle wait
++    /// returns as its driver answers it ([`Core::wait_idle`], at once on a lost device), nothing
++    /// of the batch runs: the wait ends then, as the batch's completion where the semaphore
++    /// reached `value`, else as the loss.
+     ///
+     /// Err: [`Error::Vulkan`] (`VK_ERROR_DEVICE_LOST`) where the device is lost first.
+     ///
+     /// [`Work::flush`]: crate::submit::Work::flush
++    /// [`WorkState::ended_at_loss`]: crate::submit::WorkState::ended_at_loss
+     pub(crate) fn wait(&self, core: &Core, value: u64) -> Result<(), Error> {
+         let semaphores = [self.progress];
+         let values = [value];
+@@ -305,9 +319,18 @@ impl Done {
+                     reached = true;
+                     return Ok(());
+                 }
+-                // A lost device's pending batches never signal: the work side ends them.
+-                Err(vk::Result::TIMEOUT) if core.work.lock().lost() => {
+-                    return Err(vk::Result::ERROR_DEVICE_LOST)
++                // Past a loss, once nothing more is submitted and the device is idle as its
++                // driver answers, nothing of the batch runs.
++                Err(vk::Result::TIMEOUT) if core.work.lock().ended_at_loss() => {
++                    core.wait_idle();
++                    reached = matches!(
++                        reached_by_wait(&core.device, self.progress, value),
++                        Ok(true)
++                    );
++                    return match reached {
++                        true => Ok(()),
++                        false => Err(vk::Result::ERROR_DEVICE_LOST),
++                    };
+                 }
+                 Err(vk::Result::TIMEOUT) => {}
+                 Err(result) => return Err(result),
+diff --git a/crates/metal2vulkan-runtime/src/counters.rs b/crates/metal2vulkan-runtime/src/counters.rs
+index a449d5871..1f1b38e37 100644
+--- a/crates/metal2vulkan-runtime/src/counters.rs
++++ b/crates/metal2vulkan-runtime/src/counters.rs
+@@ -4819,13 +4819,15 @@ pub struct Metrics {
+     /// The block-maker thread's reads of the bind that the oldest block over several dma-bufs
+     /// given back waits for, before it frees the block, that found the bind not yet complete on a
+     /// live device: each is followed by another within a millisecond, which no retirement round
+-    /// may wake it for, and none follows once the bind completed or the device is lost.
++    /// may wake it for, and none follows once the bind completed or a read answered the device
++    /// lost (`VK_ERROR_DEVICE_LOST`); a loss the runtime only learned of, such as one the consumer
++    /// reports, ends none.
+     pub sparse_bind_reads: u64,
+     /// The longest time such a block waited for its bind, in nanoseconds of
+     /// [`host_time`](crate::host_time): from the first of those reads that found the bind not yet
+-    /// complete to the read that found it complete, or the device lost; a maximum since the device
+-    /// was made, so the difference of two reads does not apply to it. A record the block-maker
+-    /// thread keeps as it frees the block, read by no part of the runtime.
++    /// complete to the read that found it complete, or that answered the device lost; a maximum
++    /// since the device was made, so the difference of two reads does not apply to it. A record
++    /// the block-maker thread keeps as it frees the block, read by no part of the runtime.
+     pub sparse_bind_pending_max_nanos: u64,
+     /// Resolves of render passes' multisample attachments, each by Vulkan's resolve in the pass's
+     /// rendering as it ends (`MTLStoreActionMultisampleResolve` and
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 250896027..3defdc755 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -1729,13 +1729,14 @@ impl Device {
+     /// call can meet the loss before any call of the runtime's, which otherwise learns of it only
+     /// at its own next submission or wait. The runtime ends the device's work by the path of its
+     /// own loss: the submit thread ends what it holds, the completion thread ends what is in
+-    /// flight once the device is idle, host waits for pending signals end false, and every
+-    /// command buffer the loss reaches, each later commit included, ends
+-    /// [`CommandBufferError::DeviceLost`](crate::CommandBufferError::DeviceLost), as at a loss
+-    /// the runtime meets itself. [`Device::loss`] then answers `loss`, unless the device was
+-    /// already lost: the first loss is kept, and a later report changes nothing. The runtime
+-    /// takes `loss` as given and reads nothing of its result, so a report of a result that is no
+-    /// error, `SUCCESS` included, ends the device's work all the same, and the loss's
++    /// flight once the device is idle as its driver answers (the report itself says nothing of
++    /// what the driver still runs, so nothing that work uses goes back before), host waits for
++    /// pending signals end false, and every command buffer the loss reaches, each later commit
++    /// included, ends [`CommandBufferError::DeviceLost`](crate::CommandBufferError::DeviceLost),
++    /// as at a loss the runtime meets itself. [`Device::loss`] then answers `loss`, unless the
++    /// device was already lost: the first loss is kept, and a later report changes nothing. The
++    /// runtime takes `loss` as given and reads nothing of its result, so a report of a result
++    /// that is no error, `SUCCESS` included, ends the device's work all the same, and the loss's
+     /// [`fault`](DeviceLoss::fault) is the one `loss` carries. As at any loss, the device is not
+     /// recovered.
+     pub fn report_loss(&self, loss: DeviceLoss) {
+@@ -1860,7 +1861,9 @@ impl Device {
+     /// It frees nothing: every allocation's memory and mapping stays valid until the process ends,
+     /// or until the device's last handle drops, which then frees it without the hook. Later calls
+     /// that need a runtime thread return [`Error::Quiesced`]: taking a block, a command buffer,
+-    /// an enqueue or commit, a zeroed Private buffer, and a listener.
++    /// an enqueue or commit, a zeroed Private buffer, and a listener. So does a call already
++    /// waiting in [`CommandQueue::command_buffer`](crate::CommandQueue::command_buffer) for a
++    /// place in its queue.
+     ///
+     /// The consumer then ends the process with `_exit`, whatever it answered: `exit()` with a live
+     /// device is supported on no device (a driver's own exit teardown can fault after work ran;
+@@ -1939,22 +1942,28 @@ impl Device {
+     }
+ }
+ 
+-/// Starts a thread of the runtime's named `name`, which runs `body` holding a slot of the
+-/// device's [`Gauges::threads`](crate::Gauges::threads) until it ends: every thread the runtime
++/// The stack of each thread of the runtime's that may enter `vkCreateGraphicsPipelines` or
++/// `vkCreateComputePipelines`, 8 MiB: the driver's compiler runs on the calling thread, and no
++/// driver states how deep it goes, so such a thread has the main thread's usual stack on Linux and
++/// macOS, not Rust's default of 2 MiB.
++pub(crate) const COMPILE_STACK: usize = 8 << 20;
++
++/// Starts a thread of the runtime's by `builder`, which names it and runs `body` holding a slot of
++/// the device's [`Gauges::threads`](crate::Gauges::threads) until it ends: every thread the runtime
+ /// starts starts here. It returns once the thread holds its slot, so a reading of the gauge
+ /// counts every thread started before it.
+ pub(crate) fn start(
+-    name: &str,
++    builder: thread::Builder,
+     counters: &Counters,
+     body: impl FnOnce() + Send + 'static,
+ ) -> std::io::Result<thread::JoinHandle<()>> {
+-    start_with_setup(name, counters, None, body)
++    start_with_setup(builder, counters, None, body)
+ }
+ 
+ /// [`start`], the consumer's `setup` ([`DeviceOptions::worker_start`]) run first on the new
+ /// thread, before it reports itself started and before its body.
+ fn start_with_setup(
+-    name: &str,
++    builder: thread::Builder,
+     counters: &Counters,
+     setup: Option<Arc<dyn Fn() + Send + Sync>>,
+     body: impl FnOnce() + Send + 'static,
+@@ -1962,28 +1971,31 @@ fn start_with_setup(
+     let counters = counters.clone();
+     // Nothing is sent: the thread drops `holding` once it holds its slot, or as it unwinds.
+     let (holding, held) = mpsc::channel::<()>();
+-    let handle = thread::Builder::new()
+-        .name(name.to_string())
+-        .spawn(move || {
+-            let _slot = counters.thread_started();
+-            if let Some(setup) = setup {
+-                setup();
+-            }
+-            drop(holding);
+-            body();
+-        })?;
++    let handle = builder.spawn(move || {
++        let _slot = counters.thread_started();
++        if let Some(setup) = setup {
++            setup();
++        }
++        drop(holding);
++        body();
++    })?;
+     let _ = held.recv();
+     Ok(handle)
+ }
+ 
+-/// Starts a runtime thread that serves `core` in `role`.
++/// Starts a runtime thread that serves `core` in `role`. One that runs the consumer's handlers or
++/// listeners has [`COMPILE_STACK`], as a handler may make a pipeline state.
+ fn spawn(name: &str, core: &Arc<Core>, role: Role, body: fn(Arc<Core>)) -> Result<Runner, Error> {
+     let ended = Arc::new(Ended::default());
+     let ending = Ending(Arc::clone(&ended));
+     let core = Arc::clone(core);
+     let counters = core.counters.clone();
+     let setup = core.worker_start.clone();
+-    let handle = start_with_setup(name, &counters, setup, move || {
++    let mut builder = thread::Builder::new().name(name.to_string());
++    if matches!(role, Role::Submit | Role::Complete) {
++        builder = builder.stack_size(COMPILE_STACK);
++    }
++    let handle = start_with_setup(builder, &counters, setup, move || {
+         let _ending = ending;
+         SERVES.set((Arc::as_ptr(&core) as usize, role));
+         body(core);
+@@ -2076,6 +2088,11 @@ fn halt(
+         Err(halt) => return (halt == HALTED_IDLE, threads),
+     }
+     core.closed.store(true, Ordering::Release);
++    // A thread waiting for a queue's place finds the device closed.
++    let queues: Vec<_> = core.work.lock().queues().collect();
++    for queue in queues {
++        queue.wake_waiters();
++    }
+     let Threads {
+         blocks,
+         submit,
+diff --git a/crates/metal2vulkan-runtime/src/event.rs b/crates/metal2vulkan-runtime/src/event.rs
+index b5597f306..cb8d2f8d9 100644
+--- a/crates/metal2vulkan-runtime/src/event.rs
++++ b/crates/metal2vulkan-runtime/src/event.rs
+@@ -193,8 +193,17 @@ impl Event {
+     /// signal above `value` is the semaphore's next count, and one at or below it is left out,
+     /// as after a host's set. A command buffer that waits for `value` or below goes at once, and
+     /// a host wait it meets ends.
++    ///
++    /// What the host wrote before the call goes ahead of the command buffers that wait for
++    /// `value`, committed before those writes or after them, as
++    /// [`SharedEvent::set_signaled_value`] says.
+     pub fn restore_signaled_value(&self, value: u64) {
+         let inner = &self.inner;
++        if value <= lock(&inner.state).floor {
++            return;
++        }
++        let work = &inner.core.work;
++        work.host_raises();
+         let reached = {
+             let mut state = lock(&inner.state);
+             if value <= state.floor {
+@@ -226,6 +235,11 @@ impl SharedEvent {
+     /// `setSignaledValue:`: raises the host's floor to `value`; a value not above it changes
+     /// nothing. The semaphore is never signalled from the host. Segments the submit thread holds
+     /// and host waits that the new value meets go on, and listeners it reaches run.
++    ///
++    /// Those segments see what the host wrote before the call, their command buffer's commit
++    /// before the write or after it: a `replaceRegion:`, a new texture, and the commands of an
++    /// indirect command buffer, encoded or reset. Where the call is made in a scheduled handler,
++    /// or the memory for them fails, those commands wait for the next commit instead.
+     pub fn set_signaled_value(&self, value: u64) {
+         self.event.restore_signaled_value(value);
+     }
+diff --git a/crates/metal2vulkan-runtime/src/import.rs b/crates/metal2vulkan-runtime/src/import.rs
+index 2e065bdbf..e4ce92cd4 100644
+--- a/crates/metal2vulkan-runtime/src/import.rs
++++ b/crates/metal2vulkan-runtime/src/import.rs
+@@ -452,15 +452,18 @@ impl Sparse {
+     }
+ 
+     /// Whether the bind that signals `value` completed, read on the host with
+-    /// `vkGetSemaphoreCounterValue`, which does not wait: its buffer is destroyed only once it
+-    /// did (`VUID-vkDestroyBuffer-buffer-00922`). True where a submission waited for it and
+-    /// retired, as each that used the buffer did, and on a lost device, after which nothing is
+-    /// pending: one the read answers `VK_ERROR_DEVICE_LOST` for, or one the runtime met lost
+-    /// elsewhere (a submission's or a wait's loss, or the consumer's report), whatever the
+-    /// counter reads. A counter below `value`, or a read that fails for want of memory or with
+-    /// `VK_ERROR_UNKNOWN`, which says nothing of the bind, is false on a live device, and the
+-    /// block-maker thread reads again (`memory::BIND_POLL_NANOS`), so no buffer whose bind may
+-    /// still be pending is destroyed.
++    /// `vkGetSemaphoreCounterValue`, which does not wait: its buffer is destroyed, and its
++    /// memory freed, only once it did (`VUID-vkDestroyBuffer-buffer-00922`,
++    /// `VUID-vkFreeMemory-memory-00677`). True where the counter reaches `value`, as it does once
++    /// a submission waited for it and retired, as each that used the buffer did, and where the
++    /// read itself answers `VK_ERROR_DEVICE_LOST`: the driver's own answer, after which nothing is
++    /// pending (Lost Device: "a return value of VK_ERROR_DEVICE_LOST is equivalent to
++    /// VK_SUCCESS"). A loss the runtime only learned of (a submission's failure for want of
++    /// memory, the consumer's report) says nothing of the bind: the driver may still be running
++    /// it. So a counter below `value`, or a read that fails for want of memory or with
++    /// `VK_ERROR_UNKNOWN`, is false whatever loss the runtime has met, and the block-maker thread
++    /// reads again (`memory::BIND_POLL_NANOS`), so no buffer whose bind may still be pending is
++    /// destroyed. Its reads end at the device's teardown, whose idle wait the driver answers.
+     pub(crate) fn reached(&self, core: &Core, value: u64) -> bool {
+         let Some(&timeline) = self.timeline.get() else {
+             return true;
+@@ -478,7 +481,7 @@ impl Sparse {
+         match read {
+             Ok(counter) if counter >= value => true,
+             Err(vk::Result::ERROR_DEVICE_LOST) => true,
+-            Ok(_) | Err(_) => core.work.lock().lost(),
++            Ok(_) | Err(_) => false,
+         }
+     }
+ }
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index bfe2c16ef..cb24589c5 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -1013,6 +1013,15 @@ pub(crate) struct Pool {
+     /// The block-maker thread found the device quiet and gave back what it kept ([`QUIET_NANOS`]):
+     /// it makes nothing ahead of need until the next event, which clears this and wakes it.
+     quiet: AtomicBool,
++    /// The block-maker thread sleeps no longer than to the end of the quiet time it read with no
++    /// command buffer in flight, and waits for nothing the end of one changes: at that time it
++    /// reads the last end again, so the last command buffer's end need not wake it
++    /// ([`ended`](Self::ended)). Set under the pool's lock as it goes to sleep, and cleared as a
++    /// pass begins, before the pass reads the command buffers in flight.
++    sleeps_to_quiet: AtomicBool,
++    /// The calls that wait for no command buffer to be in flight
++    /// ([`await_retired`](Self::await_retired)), each counted before it reads whether one is.
++    awaiting_retired: AtomicU64,
+     /// When the last command buffer in flight ended ([`ended`](Self::ended)), on the idle rule's
+     /// clock ([`clock`](Self::clock)): the quiet time runs from it, or from the last event, the
+     /// later.
+@@ -1061,6 +1070,9 @@ pub(crate) struct Pool {
+     /// dropped ([`gate_window`](Self::gate_window)).
+     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+     window: Mutex<Option<WindowGate>>,
++    /// Gate between a take’s first miss and its allocation reservation.
++    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++    miss: Mutex<Option<WindowGate>>,
+     /// For the device tests: the gate an allocation whose first call failed for want of memory
+     /// meets once before its own pass ([`gate_failed`](Self::gate_failed)).
+     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+@@ -1462,6 +1474,14 @@ pub(crate) unsafe fn free(device: &ash::Device, memory: vk::DeviceMemory) {
+     });
+ }
+ 
++/// Reserved under the pool lock, immediately before a foreground make.
++struct Make {
++    block: BlockId,
++    allocation: AllocationId,
++    freed_at: u64,
++    started: u64,
++}
++
+ /// What a block is: a range of an allocation.
+ #[derive(Clone, Copy)]
+ struct Carve {
+@@ -1570,6 +1590,8 @@ impl Pool {
+             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+             rounds: AtomicU64::new(0),
+             awaiting: AtomicBool::new(false),
++            sleeps_to_quiet: AtomicBool::new(false),
++            awaiting_retired: AtomicU64::new(0),
+             mappings,
+             counters,
+             granule: GRANULE.max(granularity.next_power_of_two()),
+@@ -1579,6 +1601,8 @@ impl Pool {
+             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+             window: Mutex::new(None),
+             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++            miss: Mutex::new(None),
++            #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+             failed: Mutex::new(None),
+             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+             give_back_gate: Mutex::new(None),
+@@ -1665,15 +1689,22 @@ impl Pool {
+     /// A command buffer committed retired, completed or ended; `unbound` as it was committed
+     /// ([`committed`](Self::committed)). Each notes when it ended, before it leaves the count, so
+     /// a thread that reads none in flight reads the last one's end too; the last one in flight
+-    /// wakes the calls waiting for none to be ([`await_retired`](Self::await_retired)) and the
+-    /// block-maker thread, whose quiet time may start from then ([`QUIET_NANOS`]).
++    /// wakes the calls waiting for none to be ([`await_retired`](Self::await_retired)), and the
++    /// block-maker thread, whose quiet time may start from then ([`QUIET_NANOS`]), where it does not
++    /// sleep to such a time already ([`sleeps_to_quiet`](Self::sleeps_to_quiet)). The end leaves the
++    /// count before it reads either, and each is set or cleared before its thread reads the count,
++    /// so the end wakes a thread that read it in flight.
+     pub(crate) fn ended(&self, unbound: bool) {
+         if unbound {
+             self.unbound_in_flight.fetch_sub(1, Ordering::SeqCst);
+         }
+         self.last_end.fetch_max(self.clock(), Ordering::SeqCst);
+         let last = self.in_flight.fetch_sub(1, Ordering::SeqCst) == 1;
+-        if last {
++        let wanted = || {
++            !self.sleeps_to_quiet.load(Ordering::SeqCst)
++                || self.awaiting_retired.load(Ordering::SeqCst) != 0
++        };
++        if last && wanted() {
+             let mut state = self.lock();
+             self.wake(&mut state);
+         }
+@@ -1683,6 +1714,7 @@ impl Pool {
+     /// ([`in_flight`](Self::in_flight)): true once none is, false at the deadline. Woken by the
+     /// last one's end ([`ended`](Self::ended)), which takes the pool's lock to wake it.
+     pub(crate) fn await_retired(&self, deadline: Option<Instant>) -> bool {
++        self.awaiting_retired.fetch_add(1, Ordering::SeqCst);
+         let mut state = self.lock();
+         let retired = loop {
+             if self.in_flight() == 0 {
+@@ -1697,6 +1729,7 @@ impl Pool {
+             };
+         };
+         drop(state);
++        self.awaiting_retired.fetch_sub(1, Ordering::SeqCst);
+         retired
+     }
+ 
+@@ -2081,6 +2114,12 @@ impl Pool {
+         *lock(&self.window) = Some(gate);
+     }
+ 
++    /// A foreground take with no fit meets this gate once before reserving a make.
++    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++    pub(crate) fn gate_miss(&self, gate: WindowGate) {
++        *lock(&self.miss) = Some(gate);
++    }
++
+     /// For the device tests: meets the gate of [`gate_window`](Self::gate_window), where one is
+     /// set, and takes it away.
+     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+@@ -2189,11 +2228,11 @@ impl Pool {
+     ) -> Result<Memory, Error> {
+         let started = crate::host_time();
+         let (len, align) = self.shape(len, max)?;
+-        let id = match self.land(class, len, align, site, started)? {
++        let make = match self.land(class, len, align, site, started)? {
+             Ok(memory) => return Ok(memory),
+-            Err(id) => id,
++            Err(make) => make,
+         };
+-        let memory = self.own(core, class, len, align, id, site)?;
++        let memory = self.own(core, class, len, align, make, site)?;
+         let mut state = self.lock();
+         self.settle(&mut state, class);
+         self.wake(&mut state);
+@@ -2211,7 +2250,7 @@ impl Pool {
+ 
+     /// The part of [`take`](Self::take) that needs no device: a block of `len` bytes at a multiple
+     /// of `align`, shaped, landed in the first free range that fits; else, where none does, the
+-    /// block's number, for the caller to make an allocation of its own.
++    /// block and allocation numbers, for the caller to make an allocation of its own.
+     ///
+     /// Err: [`Error::Quiesced`] once the pool is stopped.
+     fn land(
+@@ -2221,7 +2260,7 @@ impl Pool {
+         align: u64,
+         site: Site,
+         started: u64,
+-    ) -> Result<Result<Memory, BlockId>, Error> {
++    ) -> Result<Result<Memory, Make>, Error> {
+         let index = class.index();
+         let mut state = self.lock();
+         let locked = crate::host_time();
+@@ -2243,7 +2282,30 @@ impl Pool {
+         let due = events >= self.due_events.load(Ordering::SeqCst);
+         let quiet = self.quiet.swap(false, Ordering::SeqCst);
+         let texture = matches!(site, Site::TextureBlock);
+-        if let Some((carve, idle_since, long, ahead)) = state.fit(class, len, align, texture) {
++        let mut fit = state.fit(class, len, align, texture);
++        let mut make_started = started;
++        if fit.is_none() {
++            let wakes = state.wakes;
++            drop(state);
++            #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++            meet(&self.miss);
++            make_started = crate::host_time();
++            // Reserve the allocation number under this second lock. A give-back that
++            // emptied an allocation woke the maker. A new unit can also have joined the
++            // pool without a wake. In either case a texture can use the returned memory.
++            state = self.lock();
++            if state.stop {
++                return Err(Error::Quiesced);
++            }
++            if texture
++                && !state.unmapped
++                && state.shares[index].idle >= len
++                && (len <= ALLOCATION_LEN || state.wakes != wakes)
++            {
++                fit = state.fit(class, len, align, texture);
++            }
++        }
++        if let Some((carve, idle_since, long, ahead)) = fit {
+             if ahead {
+                 self.counters.site_take_ahead(site, len);
+             }
+@@ -2270,7 +2332,12 @@ impl Pool {
+                 false,
+             )));
+         }
+-        Ok(Err(id))
++        Ok(Err(Make {
++            block: id,
++            allocation: allocation_number(&mut state),
++            freed_at: state.freed_at[index],
++            started: make_started,
++        }))
+     }
+ 
+     /// For the instruction budget's tests: a take of `len` bytes of `class` that lands in the
+@@ -2321,7 +2388,7 @@ impl Pool {
+         self.settle(&mut state, class);
+     }
+ 
+-    /// Makes block `id` of `len` bytes at a multiple of `align` at the start of an allocation of
++    /// Makes a block of `len` bytes at a multiple of `align` at the start of an allocation of
+     /// its own, of [`ALLOCATION_LEN`] or `len` where that is longer, whose rest later takes share,
+     /// counted at `site`; the consumer maps the allocation first.
+     fn own(
+@@ -2330,12 +2397,19 @@ impl Pool {
+         class: MemoryClass,
+         len: u64,
+         align: u64,
+-        id: BlockId,
++        make: Make,
+         site: Site,
+     ) -> Result<Memory, Error> {
+-        let started = crate::host_time();
++        let started = make.started;
+         let length = len.max(ALLOCATION_LEN);
+-        let mut allocation = make_allocation(core, class, length, Some(site))?;
++        let mut allocation = make_allocation(
++            core,
++            class,
++            length,
++            Some(site),
++            make.allocation,
++            make.freed_at,
++        )?;
+         let made = crate::host_time();
+         allocation.made = (started, made.saturating_sub(started));
+         let bytes = allocation.len;
+@@ -2349,7 +2423,7 @@ impl Pool {
+             return Err(Error::Limit(Limit::AllocationNotMapped { class, len }));
+         }
+         let base = allocation.free.take(len, align).unwrap_or(0);
+-        let memory = allocation.carve(base).block(id, class, len);
++        let memory = allocation.carve(base).block(make.block, class, len);
+         allocation.live = 1;
+         allocation.placed = len;
+         allocation.texture = matches!(site, Site::TextureBlock);
+@@ -2471,12 +2545,11 @@ impl Pool {
+     /// Sets the idle rule's gauges of each class: when the oldest idle allocation the rule weighs
+     /// became idle, and its reserve's bytes ([`State::aging`]). The block-maker thread sets them at
+     /// the start of each pass, which follows each change that moves them (an allocation gone idle,
+-    /// or taken again, wakes it), and the device's making as it stocks the pool, so a take or a
+-    /// give-back sorts no allocations.
++    /// or taken again, wakes it), and the device's making as it stocks the pool.
+     fn age(&self, state: &State) {
+         for class in MemoryClass::ALL {
+             let (weighed, reserve) = state.aging(class, false);
+-            let oldest = weighed.first().map_or(0, |&(since, _)| since.at);
++            let oldest = weighed.map_or(0, |(since, _)| since.at);
+             let shared = class == MemoryClass::Shared;
+             (self.counters).idle_since(shared, oldest);
+             (self.counters).reserve_bytes(shared, reserve);
+@@ -2495,7 +2568,7 @@ impl Pool {
+         if let Some(retiring) = (allocations.iter()).find(|allocation| allocation.retiring) {
+             return Rule::Free(retiring.memory, Cause::Spilled);
+         }
+-        let Some(&(since, memory)) = state.aging(class, pass == Pass::Quiet).0.first() else {
++        let Some((since, memory)) = state.aging(class, pass == Pass::Quiet).0 else {
+             return Rule::Keep;
+         };
+         match pass {
+@@ -2795,8 +2868,8 @@ impl State {
+         Some((allocation.carve(base), idle_since, long, ahead))
+     }
+ 
+-    /// The class's idle allocations the idle rule weighs, as when each became idle and its memory,
+-    /// the oldest first, and the bytes of its reserve. The last idle unit allocation, of
++    /// The oldest idle allocation the idle rule weighs, as when it became idle and its memory,
++    /// and the bytes of the class's reserve. The last idle unit allocation, of
+     /// [`ALLOCATION_LEN`], in the order the allocations were made is the reserve, the class's
+     /// wholly free unit ([`whole`](Self::whole)): while the device is in use the rule neither
+     /// weighs nor frees it. Takes land in the first allocation with room, so the last is the one
+@@ -2806,19 +2879,18 @@ impl State {
+     /// the device's life. Where `quiet`, the device is quiet ([`QUIET_NANOS`]): a class that holds
+     /// a block keeps its reserve, so the take that ends the quiet lands in memory made ahead, and
+     /// a class that holds none has no reserve, and the rule weighs every idle allocation of it.
+-    fn aging(&self, class: MemoryClass, quiet: bool) -> (Vec<(Stamp, vk::DeviceMemory)>, u64) {
++    fn aging(&self, class: MemoryClass, quiet: bool) -> (Option<(Stamp, vk::DeviceMemory)>, u64) {
+         let index = class.index();
+         let idle = (self.allocations[index].iter())
+             .filter(|allocation| allocation.live == 0 && !allocation.retiring);
+         let in_use = self.shares[index].in_use > 0;
+         let reserve =
+             (idle.clone().rfind(|allocation| allocation.unit())).filter(|_| !quiet || in_use);
+-        let mut weighed: Vec<(Stamp, vk::DeviceMemory)> = idle
++        let oldest = idle
+             .filter(|allocation| reserve.is_none_or(|reserve| reserve.memory != allocation.memory))
+             .map(|allocation| (allocation.idle_since, allocation.memory))
+-            .collect();
+-        weighed.sort_unstable_by_key(|&(since, _)| (since.at, since.events));
+-        (weighed, reserve.map_or(0, |reserve| reserve.len))
++            .min_by_key(|&(since, _)| (since.at, since.events));
++        (oldest, reserve.map_or(0, |reserve| reserve.len))
+     }
+ 
+     /// Whether an allocation of the pool holds a block: the device holds a block of the pool (a
+@@ -2953,7 +3025,11 @@ pub(crate) fn buffer_alignment(device: &ash::Device) -> u64 {
+ /// limit refused it ([`Limit::HostMemory`]).
+ fn ahead(core: &Core, class: MemoryClass) -> Result<Allocation, Option<u64>> {
+     let started = crate::host_time();
+-    let mut allocation = match make_allocation(core, class, ALLOCATION_LEN, None) {
++    let (id, freed_at) = {
++        let mut state = core.pool.lock();
++        (allocation_number(&mut state), state.freed_at[class.index()])
++    };
++    let mut allocation = match make_allocation(core, class, ALLOCATION_LEN, None, id, freed_at) {
+         Ok(allocation) => allocation,
+         Err(Error::Limit(Limit::HostMemory { held, .. })) => return Err(Some(held)),
+         Err(_) => return Err(None),
+@@ -3051,6 +3127,8 @@ pub(crate) fn run(core: Arc<Core>) {
+         let passes = state.passes_asked;
+         // Awake, the thread weighs every event as it looks: none needs to wake it.
+         pool.due_events.store(u64::MAX, Ordering::SeqCst);
++        // Before the command buffers in flight are read: the end of one read here wakes the thread.
++        pool.sleeps_to_quiet.store(false, Ordering::SeqCst);
+         // The device's events counted, and whether the device is quiet: no command buffer in
+         // flight, and no event for the quiet time since the later of the last event's time and
+         // the last command buffer's end. The time is read after the count, so it is no older than
+@@ -3211,7 +3289,7 @@ pub(crate) fn run(core: Arc<Core>) {
+         let step;
+         (state, step) = idle_step(&core, state, pass, &mut held);
+         let mut wake = match step {
+-            Idle::Freed => continue,
++            Idle::Freed | Idle::Recheck => continue,
+             Idle::Wake(wake) => wake,
+         };
+         if binding {
+@@ -3236,7 +3314,8 @@ pub(crate) fn run(core: Arc<Core>) {
+         }
+         // In use, the device is quiet at `quiet_at` where nothing changes; quiet, the next event
+         // wakes the thread ([`Pool::event`]).
+-        if let Some(at) = quiet_at.filter(|_| !quiet) {
++        let to_quiet = quiet_at.filter(|_| !quiet);
++        if let Some(at) = to_quiet {
+             wake = wake.min(Wake {
+                 at: Some(at),
+                 events: None,
+@@ -3261,6 +3340,10 @@ pub(crate) fn run(core: Arc<Core>) {
+         // read, so a round before that store is seen by that read, and a round after it takes the
+         // lock in `Pool::retired` and wakes the thread, counted.
+         pool.awaiting.store(held, Ordering::SeqCst);
++        // A class whose make the host-memory limit refused is looked at again as the device's work
++        // ends: what the work held may have left the charge.
++        let limited = state.limited.iter().any(Option::is_some);
++        (pool.sleeps_to_quiet).store(to_quiet.is_some() && !limited, Ordering::SeqCst);
+         state = match wake.at {
+             Some(at) => {
+                 let timeout = Duration::from_nanos(at.saturating_sub(pool.clock()));
+@@ -3376,6 +3459,9 @@ enum Idle {
+     /// It freed one thing: a preprocess region, a parameter ring block, an idle allocation or a
+     /// staging region.
+     Freed,
++    /// The selection changed during the wait. The next pass checks its own candidate before
++    /// answering a request to free idle memory.
++    Recheck,
+     /// It freed nothing: the next is due at this wake, or nothing it weighs is idle (no part).
+     Wake(Wake),
+ }
+@@ -3388,9 +3474,9 @@ enum Idle {
+ /// has had no span live for the quiet time, or at once for a call short of memory, and, once the
+ /// device is quiet and holds no block of the pool, the first too. The pool's lock is dropped for
+ /// each free, and to learn whether an allocation's wait is over (`Wait::over`): the allocation goes
+-/// only where it is still in the idle time whose wait was checked, by its stamp, so one that a take
+-/// landed in meanwhile and whose last block came back is weighed again in a later pass, by the wait
+-/// that give-back noted, and the older wait is never written over it. In the block-maker thread's
++/// only where it is still in the idle time whose wait was checked, by its stamp, and the rule
++/// still selects it. A change of candidate starts a new pass with that candidate's wait, even
++/// where the previous wait has not finished. In the block-maker thread's
+ /// pass ([`run`]), and in the pass of an allocation that failed for want of memory, on its own
+ /// thread ([`free_idle_inline`]).
+ fn idle_step<'a>(
+@@ -3430,9 +3516,9 @@ fn idle_step<'a>(
+     let mut gone = None;
+     for class in MemoryClass::ALL {
+         let due = match pool.rule(&state, class, pass) {
+-            Rule::Free(memory, cause) => {
+-                let Some((since, mut wait)) =
+-                    (state.find(class, memory)).map(|a| (a.idle_since, a.wait))
++            Rule::Free(memory, _) => {
++                let Some((id, since, mut wait)) =
++                    (state.find(class, memory)).map(|a| (a.id, a.idle_since, a.wait))
+                 else {
+                     continue;
+                 };
+@@ -3446,20 +3532,24 @@ fn idle_step<'a>(
+                 // Its idle time is the one the wait was read in while its stamp is the same: a
+                 // take counts one of the device's events under the lock, so the give-back that
+                 // makes it idle again stamps a later idle time, with the wait it noted.
+-                match state.find(class, memory) {
+-                    // Idle since the wait was read, and the work it waits for completed.
+-                    Some(allocation)
+-                        if allocation.idle_since == since && allocation.live == 0 && over => {}
+-                    // The same idle time, its work not complete, or a take that still holds a
+-                    // block in it: the wait checked is this idle time's, moved on by the check.
+-                    Some(allocation) if allocation.idle_since == since => {
+-                        allocation.wait = wait;
+-                        *held |= allocation.live == 0;
+-                        continue;
+-                    }
+-                    // A take landed in it and its last block came back while the lock was
+-                    // dropped: a later idle time, whose own wait stays and the next pass weighs.
+-                    Some(_) | None => continue,
++                let Some(allocation) = state.find(class, memory) else {
++                    return (state, Idle::Recheck);
++                };
++                if allocation.id != id || allocation.idle_since != since || allocation.live != 0 {
++                    return (state, Idle::Recheck);
++                }
++                allocation.wait = wait;
++                // A take elsewhere can make this the reserve or bring the idle bytes below
++                // the bound. A returned spill takes priority even over an unfinished wait.
++                let Rule::Free(current, cause) = pool.rule(&state, class, pass) else {
++                    return (state, Idle::Recheck);
++                };
++                if current != memory {
++                    return (state, Idle::Recheck);
++                }
++                if !over {
++                    *held = true;
++                    continue;
+                 }
+                 gone = (state.take_out(class, memory)).map(|allocation| (allocation, cause));
+                 pool.settle(&mut state, class);
+@@ -3787,12 +3877,10 @@ fn make_allocation(
+     class: MemoryClass,
+     len: u64,
+     site: Option<Site>,
++    id: AllocationId,
++    freed_at: u64,
+ ) -> Result<Allocation, Error> {
+     let device = &core.device;
+-    let (id, freed_at) = {
+-        let mut state = core.pool.lock();
+-        (allocation_number(&mut state), state.freed_at[class.index()])
+-    };
+     let info = vk::BufferCreateInfo::default()
+         .size(len)
+         .usage(floor::BUFFER_USAGE)
+@@ -4771,3 +4859,7 @@ pub(crate) fn free_all(core: &mut Core) {
+         free_allocation(core, allocation);
+     }
+ }
++
++#[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++#[path = "tests/retirement.rs"]
++mod retirement_tests;
+diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
+index 4d86315c9..b7c5464ce 100644
+--- a/crates/metal2vulkan-runtime/src/pass.rs
++++ b/crates/metal2vulkan-runtime/src/pass.rs
+@@ -9,7 +9,7 @@
+ //! ([`PrecisionNote::DeviceColorConversion`], [`RenderPassDescriptor::precision_notes`]).
+ //! An encoder can interrupt a rendering to record a copy or a memory barrier. Such a rendering
+ //! must store even `DontCare` and `MultisampleResolve` attachments so a resume can load them. An
+-//! eligible pass with cleared or `DontCare`-loaded memoryless `DontCare` or direct
++//! eligible pass with cleared or `DontCare`-loaded memoryless `DontCare` or
+ //! `MultisampleResolve` colour, depth, or stencil attachments can defer its first begin until the
+ //! encoder ends or interrupts, on both render pass objects (`crate::render_pass`) and dynamic
+ //! rendering. Only the uninterrupted case discards those memoryless attachments. Unknown and late
+@@ -47,8 +47,9 @@
+ //! action normally stores the multisample texels too, as a `DontCare` store does: a rendering the
+ //! encoder ends early and begins again resolves again as it ends, and its last resolve holds the
+ //! pass's whole result; an uninterrupted pass with a `Memoryless` colour, depth, or stencil
+-//! attachment and `MultisampleResolve` into a direct resolve target (or `DontCare` store) may omit
+-//! the final store of the memoryless attachment while still storing the resolve target. A texture in place
++//! attachment and `MultisampleResolve` (including copy-out and stand-in resolves, whose resolved
++//! image stays stored) or `DontCare` store may omit the final store of the memoryless attachment
++//! while still storing the resolve target. A texture in place
+ //! over a buffer whose linear image takes no attachment usage is
+ //! resolved into through its resolve image (`Resolve::copy`): the pass moves the image from
+ //! undefined, resolves into it, moves it to the transfer source layout as it ends, and the
+@@ -1042,9 +1043,9 @@ impl DiscardMask {
+ 
+ /// Passes with persistent output (stored directly or resolved) and discardable `Memoryless`
+ /// colour, depth, or stencil attachments (`DontCare`, or `MultisampleResolve` whose resolve target
+-/// is stored directly). Excludes visibility queries, late stores, internal copies, layered
+-/// rendering, and extra planes. An interrupted encoder must retain every attachment in memory
+-/// until resumed draws finish.
++/// is stored directly or copied out from the resolved image at encoder end). Excludes visibility
++/// queries, late stores, source stand-ins/YCbCr, layered rendering, and extra planes. An
++/// interrupted encoder must retain every attachment in memory until resumed draws finish.
+ pub(crate) fn discardable(pass: &Pass, desc: &RenderPassDescriptor) -> DiscardMask {
+     if pass.layers != 1 || !pass.planes.is_empty() || desc.visibility_result_buffer.is_some() {
+         return DiscardMask::EMPTY;
+@@ -1078,12 +1079,13 @@ pub(crate) fn discardable(pass: &Pass, desc: &RenderPassDescriptor) -> DiscardMa
+                 )
+             }
+             StoreAction::MultisampleResolve => {
+-                let (Some(resolve), Some(_)) = (t.resolve.as_deref(), resolve_texture) else {
++                // `resolve.copy` and `resolve.stand_in` copy out the 1x resolved image (whose
++                // storeOp remains STORE) after the render pass ends and never read the multisample
++                // source attachment, so an uninterrupted pass may still discard a Memoryless
++                // multisample source attachment.
++                let (Some(_resolve), Some(_)) = (t.resolve.as_deref(), resolve_texture) else {
+                     return None;
+                 };
+-                if resolve.stand_in.is_some() || resolve.copy.is_some() {
+-                    return None;
+-                }
+                 *stored = true;
+                 Some(
+                     matches!(load_action, LoadAction::Clear | LoadAction::DontCare)
+diff --git a/crates/metal2vulkan-runtime/src/places.rs b/crates/metal2vulkan-runtime/src/places.rs
+index c7543d8af..550fb0eb0 100644
+--- a/crates/metal2vulkan-runtime/src/places.rs
++++ b/crates/metal2vulkan-runtime/src/places.rs
+@@ -4,12 +4,13 @@
+ //!
+ //! A place is a resource's bytes at a multiple of its alignment. One no longer than the class's
+ //! block length ([`MemoryClass::block_len`]) is the first that fits in the blocks of that length,
+-//! in the order they were taken; where none fits, the next such block comes from the pool. A
+-//! longer one takes a block of its own length from the pool, which holds no other place, not even
+-//! in the bytes past it, so its memory goes back with it. A place is free again once its resource
+-//! is freed, after every command buffer and upload that used it retired. A block that empties goes
+-//! back to the pool, whose free ranges its bytes join: the pool's idle rule keeps it for the next
+-//! take while the device is in use (`crate::memory::idle_due`).
++//! in the order they were taken; where none fits, the next such block comes from the pool, and goes
++//! back where a block of the set came to have room during the take, so a block of the set always
++//! holds a place. A longer one takes a block of its own length from the pool, which holds no other
++//! place, not even in the bytes past it, so its memory goes back with it. A place is free again
++//! once its resource is freed, after every command buffer and upload that used it retired. A block
++//! that empties goes back to the pool, whose free ranges its bytes join: the pool's idle rule keeps
++//! it for the next take while the device is in use (`crate::memory::idle_due`).
+ //! A place's bytes are what its last resource left; a new texture's move home zeroes its image
+ //! ([`crate::texture::Zero`]), unless the place answers that its bytes read zero: a place in a
+ //! block the pool handed out zeroed, past every place the block held before.
+@@ -50,6 +51,16 @@ impl PlaceBlock {
+         self.live > 0 && self.placed < self.memory.len / SPARSE
+     }
+ 
++    /// A place of `len` bytes at a multiple of `align` in it, and its memory; `None` where it has no
++    /// room.
++    fn take(&mut self, core: &Core, len: u64, align: u64) -> Option<(Place, Memory)> {
++        // The image's alignment holds in the allocation the block is a range of.
++        let offset = self.free.take_from(len, align, self.memory.base())?;
++        self.count(core, len, true);
++        let block = self.memory.id;
++        Some((Place { block, offset, len }, self.memory))
++    }
++
+     /// Takes or frees a place of `len` bytes (`taken`), moving the sparse gauges with it.
+     fn count(&mut self, core: &Core, len: u64, taken: bool) {
+         let was = self.sparse();
+@@ -81,6 +92,20 @@ impl PlaceBlock {
+     }
+ }
+ 
++/// The first place of `len` bytes at a multiple of `align` in `blocks`, a set's, in the order they
++/// were taken, and its memory: in one of the block length, as a longer block is its one place's
++/// alone.
++fn place_in(
++    blocks: &mut [PlaceBlock],
++    core: &Core,
++    len: u64,
++    align: u64,
++) -> Option<(Place, Memory)> {
++    (blocks.iter_mut())
++        .filter(|block| block.memory.len == BLOCK_LEN)
++        .find_map(|block| block.take(core, len, align))
++}
++
+ /// Moves [`Gauges::private_unit_used_bytes`](crate::Gauges::private_unit_used_bytes) with a place
+ /// of `len` bytes taken or freed (`taken`), where it lies in a block of the block length, which
+ /// fills a unit of the pool: a place no longer than that length.
+@@ -118,7 +143,10 @@ impl Places {
+     /// A place of `len` bytes at a multiple of `align`, a power of two, and its block: in a block
+     /// of the block length, or, where `len` is longer, alone in the block taken for it. Where no
+     /// block has room, a Private block is taken from the pool, without the lock: of the block
+-    /// length, or of `len` where that is longer.
++    /// length, or of `len` where that is longer. It joins the set with the place in it; where a
++    /// block of the set came to have room meanwhile, by a place freed or by another thread's take,
++    /// the place goes there and the block taken goes back to the pool, so the set holds no block
++    /// without a place, which no [`release`](Self::release) would give back.
+     ///
+     /// Err: what [`Core::take_memory`] returns.
+     pub(crate) fn place(
+@@ -127,54 +155,41 @@ impl Places {
+         len: u64,
+         align: u64,
+     ) -> Result<(Place, Memory), Error> {
+-        // A place no longer than the block length goes in a block of that length; a longer one
+-        // only in an empty block, the one taken for it, whose bytes past it then stay free.
+-        let serves = |block: &PlaceBlock| match len <= BLOCK_LEN {
+-            true => block.memory.len == BLOCK_LEN,
+-            false => block.live == 0,
+-        };
+-        let mut blocks = lock(&self.blocks);
+-        loop {
+-            for block in blocks.iter_mut().filter(|block| serves(block)) {
+-                // The image's alignment holds in the allocation the block is a range of.
+-                if let Some(offset) = block.free.take_from(len, align, block.memory.base()) {
+-                    block.count(core, len, true);
+-                    let place = Place {
+-                        block: block.memory.id,
+-                        offset,
+-                        len,
+-                    };
+-                    return Ok((place, block.memory));
+-                }
++        if let Some(placed) = place_in(&mut lock(&self.blocks), core, len, align) {
++            return Ok(placed);
++        }
++        let taken = core.take_memory(MemoryClass::Private, len.max(BLOCK_LEN), Site::TextureBlock);
++        let memory = match taken {
++            Ok(memory) => memory,
++            // Its spill, which would hold no place, refused by the consumer's host-memory
++            // limit: no place, as for a block that spilled.
++            Err(Error::Limit(Limit::HostMemory { .. })) => {
++                return Err(Error::out_of_device_memory());
+             }
+-            drop(blocks);
+-            let taken =
+-                core.take_memory(MemoryClass::Private, len.max(BLOCK_LEN), Site::TextureBlock);
+-            let memory = match taken {
+-                Ok(memory) => memory,
+-                // Its spill, which would hold no place, refused by the consumer's host-memory
+-                // limit: no place, as for a block that spilled.
+-                Err(Error::Limit(Limit::HostMemory { .. })) => {
+-                    return Err(Error::out_of_device_memory());
++            Err(error) => return Err(error),
++        };
++        // A block that spilled out of device-local memory holds no place: textures then take
++        // memory of their own, and a Managed buffer's device copy a Private block of its own.
++        let mut placed = None;
++        if !memory.spilled() {
++            let mut blocks = lock(&self.blocks);
++            placed = place_in(&mut blocks, core, len, align);
++            if placed.is_none() {
++                let mut block = PlaceBlock {
++                    memory,
++                    free: Ranges::new(memory.len),
++                    live: 0,
++                    placed: 0,
++                };
++                if let Some(first) = block.take(core, len, align) {
++                    (core.counters).rise_by(Gauge::TextureBlockHeldBytes, memory.len);
++                    blocks.push(block);
++                    return Ok(first);
+                 }
+-                Err(error) => return Err(error),
+-            };
+-            // A block that spilled out of device-local memory holds no place: textures then take
+-            // memory of their own, and a Managed buffer's device copy a Private block of its own.
+-            if memory.spilled() {
+-                core.pool.give_back(memory);
+-                return Err(Error::out_of_device_memory());
+             }
+-            blocks = lock(&self.blocks);
+-            core.counters
+-                .rise_by(Gauge::TextureBlockHeldBytes, memory.len);
+-            blocks.push(PlaceBlock {
+-                memory,
+-                free: Ranges::new(memory.len),
+-                live: 0,
+-                placed: 0,
+-            });
+         }
++        core.pool.give_back(memory);
++        placed.ok_or_else(Error::out_of_device_memory)
+     }
+ 
+     /// Frees `place`. Where its block empties, the block goes back to the pool.
+diff --git a/crates/metal2vulkan-runtime/src/queue.rs b/crates/metal2vulkan-runtime/src/queue.rs
+index eb492a4d9..52f312f66 100644
+--- a/crates/metal2vulkan-runtime/src/queue.rs
++++ b/crates/metal2vulkan-runtime/src/queue.rs
+@@ -100,8 +100,9 @@ impl Device {
+ 
+ impl CommandQueue {
+     /// `commandBuffer`: waits, as Metal does, while the queue's maximum count of its command
+-    /// buffers are made and not yet completed. `commandBufferWithUnretainedReferences` is the same
+-    /// call: what a command buffer keeps is one reference per object it uses.
++    /// buffers are made and not yet completed, or until [`Device::quiesce`], which ends the wait.
++    /// `commandBufferWithUnretainedReferences` is the same call: what a command buffer keeps is one
++    /// reference per object it uses.
+     ///
+     /// Err: [`Error::Quiesced`]; [`Refusal::WaitOnOwnThread`] in a handler or a listener of its
+     /// device where the queue's maximum count are made and not yet completed.
+@@ -209,6 +210,14 @@ impl QueueInner {
+         self.core.upgrade()
+     }
+ 
++    /// The device closed: every thread waiting in [`CommandQueue::command_buffer`] for a place
++    /// looks again, and finds it so. The lock is taken once, so one that read the device open is
++    /// asleep by the wake.
++    pub(crate) fn wake_waiters(&self) {
++        drop(lock(&self.live));
++        self.room.notify_all();
++    }
++
+     /// A command buffer of the queue retired, or was dropped uncommitted: its place goes back,
+     /// and `kept`, its kept-object lists emptied, for the next command buffer made. Its gauge
+     /// falls first, so a command buffer made in the freed place never reads one more live than
+diff --git a/crates/metal2vulkan-runtime/src/reaper.rs b/crates/metal2vulkan-runtime/src/reaper.rs
+index ed62a7b77..9c62fb3e3 100644
+--- a/crates/metal2vulkan-runtime/src/reaper.rs
++++ b/crates/metal2vulkan-runtime/src/reaper.rs
+@@ -28,6 +28,9 @@ use std::time::Instant;
+ pub(crate) struct Reaper {
+     state: Mutex<State>,
+     changed: Condvar,
++    /// For the device tests: the wakes [`Reaper::give`] made.
++    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++    pub(crate) wakes: std::sync::atomic::AtomicU64,
+     /// The device's counters: a free or a released image queued counts in
+     /// [`Gauges::releases_waiting`](crate::Gauges::releases_waiting) until the reaper has done
+     /// it.
+@@ -41,6 +44,12 @@ struct State {
+     /// The deadline the stop gives the reaper's last write of the pipeline cache's blob
+     /// ([`Caches::last_write`](crate::cache::Caches::last_write)): a quiesce's; None for none.
+     until: Option<Instant>,
++    /// The reaper waits on [`Reaper::changed`] and no job given since has woken it. A job given
++    /// while the reaper is awake needs no wake: it takes the whole queue before it waits again.
++    /// Without this, every free woke the reaper with a futex call of its own, and the reaper,
++    /// taking one job a wake, slept and was woken again for the next: in a frame that drops a few
++    /// dozen textures and framebuffers, that was a few dozen wakes of a thread on each side.
++    asleep: bool,
+ }
+ 
+ pub(crate) enum Job {
+@@ -143,8 +152,11 @@ impl Reaper {
+                 jobs: VecDeque::new(),
+                 stop: false,
+                 until: None,
++                asleep: false,
+             }),
+             changed: Condvar::new(),
++            #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++            wakes: std::sync::atomic::AtomicU64::new(0),
+             counters,
+         }
+     }
+@@ -155,8 +167,17 @@ impl Reaper {
+         if !matches!(job, Job::Teardown(_) | Job::PublishCache(_)) {
+             self.counters.rise(Gauge::ReleasesWaiting);
+         }
+-        lock(&self.state).jobs.push_back(job);
+-        self.changed.notify_one();
++        let wake = {
++            let mut state = lock(&self.state);
++            state.jobs.push_back(job);
++            std::mem::take(&mut state.asleep)
++        };
++        if wake {
++            #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++            self.wakes
++                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++            self.changed.notify_one();
++        }
+     }
+ 
+     /// A free or a released image [`Reaper::give`] queued is done: its objects' gauges fell
+@@ -411,7 +432,8 @@ pub(crate) fn free(core: &Core, object: Free) {
+ 
+ /// What the reaper does next.
+ enum Next {
+-    Job(Job),
++    /// Every job queued, in the order given.
++    Jobs(VecDeque<Job>),
+     /// Look at the pipeline cache, creation being quiet.
+     Look,
+     /// Write a lowering, refusal or record to the store.
+@@ -421,6 +443,32 @@ enum Next {
+     End(Option<Instant>),
+ }
+ 
++/// Does one job the reaper was given.
++fn do_job(core: &Arc<Core>, job: Job) {
++    let reaper = &core.reaper;
++    match job {
++        Job::Free(object) => {
++            free(core, object);
++            reaper.done();
++        }
++        Job::Released(image, bytes) => {
++            if let Some(image) = image.upgrade() {
++                // Where this is the image's last holder, it goes here, after the work lock.
++                let held = Held::Texture(image);
++                core.work.release(core, &held, bytes);
++            }
++            reaper.done();
++        }
++        Job::Teardown(teardown) => teardown(core),
++        Job::PublishCache(reply) => {
++            while let Some((file, bytes)) = core.caches.next_write() {
++                core.caches.write_kept(&file, &bytes, &core.counters);
++            }
++            let _ = reply.send(core.caches.publish(&core.device, &core.counters));
++        }
++    }
++}
++
+ /// The reaper thread, until it is stopped and its queue is empty: the pipeline cache first.
+ pub(crate) fn run(core: Arc<Core>) {
+     // SAFETY: the caches are the core's device's.
+@@ -430,8 +478,8 @@ pub(crate) fn run(core: Arc<Core>) {
+         let next = {
+             let mut state = lock(&reaper.state);
+             loop {
+-                if let Some(job) = state.jobs.pop_front() {
+-                    break Next::Job(job);
++                if !state.jobs.is_empty() {
++                    break Next::Jobs(std::mem::take(&mut state.jobs));
+                 }
+                 // Before the end, so a teardown writes every lowering handed over.
+                 if let Some((file, bytes)) = core.caches.next_write() {
+@@ -441,37 +489,29 @@ pub(crate) fn run(core: Arc<Core>) {
+                     break Next::End(state.until);
+                 }
+                 // A creation that ends after this read sets its mark and then pokes under the
+-                // lock, which this thread holds until it waits.
+-                state = match core.caches.look_in(host_time()) {
+-                    Some(due) if due.is_zero() => break Next::Look,
++                // lock, which this thread holds until it waits. A job given meanwhile sees the
++                // reaper asleep, under the same lock, and wakes it.
++                let due = core.caches.look_in(host_time());
++                if due.is_some_and(|due| due.is_zero()) {
++                    break Next::Look;
++                }
++                state.asleep = true;
++                state = match due {
+                     Some(due) => match reaper.changed.wait_timeout(state, due) {
+                         Ok((state, _)) => state,
+                         Err(poisoned) => poisoned.into_inner().0,
+                     },
+                     None => (reaper.changed.wait(state)).unwrap_or_else(PoisonError::into_inner),
+                 };
++                state.asleep = false;
+             }
+         };
+         match next {
+-            Next::Job(Job::PublishCache(reply)) => {
+-                while let Some((file, bytes)) = core.caches.next_write() {
+-                    core.caches.write_kept(&file, &bytes, &core.counters);
+-                }
+-                let _ = reply.send(core.caches.publish(&core.device, &core.counters));
+-            }
+-            Next::Job(Job::Free(object)) => {
+-                free(&core, object);
+-                reaper.done();
+-            }
+-            Next::Job(Job::Released(image, bytes)) => {
+-                if let Some(image) = image.upgrade() {
+-                    // Where this is the image's last holder, it goes here, after the work lock.
+-                    let held = Held::Texture(image);
+-                    core.work.release(&core, &held, bytes);
++            Next::Jobs(jobs) => {
++                for job in jobs {
++                    do_job(&core, job);
+                 }
+-                reaper.done();
+             }
+-            Next::Job(Job::Teardown(teardown)) => teardown(&core),
+             // SAFETY: the caches are the core's device's.
+             Next::Look => unsafe { core.caches.look(&core.device, &core.counters) },
+             Next::Write(file, bytes) => core.caches.write_kept(&file, &bytes, &core.counters),
+diff --git a/crates/metal2vulkan-runtime/src/record.rs b/crates/metal2vulkan-runtime/src/record.rs
+index 589764c7a..a6d6e1369 100644
+--- a/crates/metal2vulkan-runtime/src/record.rs
++++ b/crates/metal2vulkan-runtime/src/record.rs
+@@ -184,9 +184,10 @@ pub(crate) fn fails(left: &std::sync::atomic::AtomicU32) -> bool {
+ #[derive(Clone, Copy)]
+ pub(crate) enum Reach {
+     /// Within a segment: the dispatches after it after the dispatches before it, their shader
+-    /// reads and writes seeing the earlier shader writes, and where `indirect` (the dispatch that
+-    /// follows it reads its arguments from a buffer), their indirect argument reads too. The
+-    /// other commands a segment records that read or write memory, blit copies and render
++    /// reads and writes seeing the earlier shader writes, uniform reads (`Core::constant_views`)
++    /// among them, which Vulkan's shader read access leaves out, and where `indirect` (the
++    /// dispatch that follows it reads its arguments from a buffer), their indirect argument reads
++    /// too. The other commands a segment records that read or write memory, blit copies and render
+     /// passes, order themselves against every command before and after them with barriers of
+     /// their own, a pass's after it owed where it moves no attachment and recorded as
+     /// [`Reach::Commands`] whatever reach pays it (`Building::owe_pass`), so it orders the
+@@ -245,13 +246,16 @@ pub(crate) fn memory_barrier(reach: Reach) -> vk::MemoryBarrier2<'static> {
+             vk::PipelineStageFlags2::COMPUTE_SHADER,
+             vk::AccessFlags2::SHADER_WRITE,
+             vk::PipelineStageFlags2::COMPUTE_SHADER,
+-            vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
++            vk::AccessFlags2::SHADER_READ
++                | vk::AccessFlags2::UNIFORM_READ
++                | vk::AccessFlags2::SHADER_WRITE,
+         ),
+         Reach::Dispatches { indirect: true } => (
+             vk::PipelineStageFlags2::COMPUTE_SHADER,
+             vk::AccessFlags2::SHADER_WRITE,
+             vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::DRAW_INDIRECT,
+             vk::AccessFlags2::SHADER_READ
++                | vk::AccessFlags2::UNIFORM_READ
+                 | vk::AccessFlags2::SHADER_WRITE
+                 | vk::AccessFlags2::INDIRECT_COMMAND_READ,
+         ),
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 2a0ae0feb..93d46f654 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -3189,7 +3189,8 @@ impl RenderCompiled {
+     /// pass of either form makes nothing a draw of the other would not, and a state's
+     /// `finish_pipeline` makes both forms' main `VkPipeline`s. The two forms' makes share nothing
+     /// but the device's pipeline cache, which creating threads share (`crate::cache`), so the
+-    /// other form's runs on one helper thread that lives only for this make, beside this form's
++    /// other form's runs on one helper thread that lives only for this make, with
++    /// [`COMPILE_STACK`](crate::device::COMPILE_STACK), beside this form's
+     /// on the calling thread, and the make takes as long as the longer of the two. Where the
+     /// helper cannot start, the calling thread makes the other form after its own. Where the
+     /// other's fails permanently, that refusal stays cached on the other form's cell without
+@@ -3210,8 +3211,10 @@ impl RenderCompiled {
+             self.ahead(cells, (class, raster), make)
+         };
+         let (made, other) = std::thread::scope(|scope| {
+-            let helper =
+-                (std::thread::Builder::new().name("m2v-form".into())).spawn_scoped(scope, other);
++            let helper = std::thread::Builder::new()
++                .name("m2v-form".into())
++                .stack_size(crate::device::COMPILE_STACK)
++                .spawn_scoped(scope, other);
+             let made = self.formed(|| self.make_twinned(class, raster, inputs));
+             let other = match helper {
+                 Ok(helper) => {
+diff --git a/crates/metal2vulkan-runtime/src/stage.rs b/crates/metal2vulkan-runtime/src/stage.rs
+index 04ca374cd..fd7724251 100644
+--- a/crates/metal2vulkan-runtime/src/stage.rs
++++ b/crates/metal2vulkan-runtime/src/stage.rs
+@@ -28,7 +28,8 @@
+ //! what the helper's compile met ([`StageBreach`]). A file that does not check, names another key,
+ //! or holds data that does not begin with the device's header is a miss and is removed. A hit
+ //! touches the file's modification time; each write removes the entries past [`STAGE_BOUNDS`],
+-//! oldest use first. Nothing of an entry stays in memory past the call that reads or writes it.
++//! oldest use first, and the temporary files over a minute old that writes cut short left. Nothing
++//! of an entry stays in memory past the call that reads or writes it.
+ //!
+ //! **A breach is final for its driver.** An entry that holds a breach refuses the pipeline
+ //! ([`Gap::StageSize`]) with no helper asked again, and so does one whose cache data the driver
+@@ -49,7 +50,7 @@
+ //! frame back: each the magic `m2vstage`, the wire version, the payload's length and its checksum,
+ //! then the payload. A reply of another wire version is [`StageFill::Version`].
+ 
+-use crate::cache::{checksum, frame, hex, read_whole, unframe, write_whole};
++use crate::cache::{checksum, frame, hex, is_stale_temp, read_whole, unframe, write_whole};
+ use crate::counters::{Gauge, Metric};
+ use crate::device::{Core, Device, DeviceOptions};
+ use crate::error::{Error, Gap, StageGap};
+@@ -933,7 +934,8 @@ pub(crate) fn keep_entry(dir: &Path, key: &[u8; 32], entry: &Entry, bounds: Stag
+     written
+ }
+ 
+-/// Removes the entries of `dir` past `bounds`: keeping the most recently used while they fit.
++/// Removes the entries of `dir` past `bounds`, keeping the most recently used while they fit, and
++/// each entry's temporary file a write cut short left, once it is a minute old.
+ fn prune(dir: &Path, bounds: StageBounds) {
+     let Ok(listed) = fs::read_dir(dir) else {
+         return;
+@@ -941,10 +943,20 @@ fn prune(dir: &Path, bounds: StageBounds) {
+     let mut entries: Vec<(SystemTime, u64, PathBuf)> = (listed.flatten())
+         .filter_map(|entry| {
+             let name = entry.file_name();
+-            let name = name.to_str()?;
+-            (name.len() == 64 && name.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(())?;
++            let (key, temp) = match name.to_str()?.split_once('.') {
++                Some((key, temp)) => (key, Some(temp)),
++                None => (name.to_str()?, None),
++            };
++            (key.len() == 64 && key.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(())?;
+             let meta = entry.metadata().ok()?;
+-            Some((meta.modified().ok()?, meta.len(), entry.path()))
++            let written = meta.modified().ok()?;
++            let Some(temp) = temp else {
++                return Some((written, meta.len(), entry.path()));
++            };
++            if is_stale_temp(temp, written) {
++                let _ = fs::remove_file(entry.path());
++            }
++            None
+         })
+         .collect();
+     entries.sort_unstable_by_key(|(used, _, _)| std::cmp::Reverse(*used));
+diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
+index 1b515a20c..240112940 100644
+--- a/crates/metal2vulkan-runtime/src/submit.rs
++++ b/crates/metal2vulkan-runtime/src/submit.rs
+@@ -302,6 +302,10 @@ pub(crate) struct WorkState {
+     /// How many of `sealed`, from the oldest, the next submission takes whatever its command
+     /// buffers, alone where no group goes ([`flush`](WorkState::flush)); 0 for none.
+     flush: usize,
++    /// The number of the last upload begun before the host last raised an event's value
++    /// ([`Work::host_raises`]), 0 before the first: a group takes every upload up to it, whatever
++    /// its command buffers' numbers.
++    raised: u64,
+     /// Whether the host waits for the uploads `flush` sends ([`Work::flush`]): where a group goes,
+     /// they then end a batch of their own ahead of the group's, which signals a progress value of
+     /// its own ([`close`](WorkState::close)).
+@@ -316,6 +320,9 @@ pub(crate) struct WorkState {
+     closed: bool,
+     /// The device's first loss, from which it is lost ([`Work::lose`]).
+     loss: Option<DeviceLoss>,
++    /// The submit thread has ended its work at the loss: no submission is made after it
++    /// ([`WorkState::ended_at_loss`]).
++    ended: bool,
+     /// The command buffers scheduled while held for room so far ([`WorkState::hold`]).
+     holds: u64,
+     /// The textures over a buffer no host write reaches in an image of their own, and what each
+@@ -783,15 +790,24 @@ impl Upload {
+         hand: Hand,
+         hands: &mut Option<Recorder>,
+     ) -> Result<Upload, DeviceLoss> {
+-        record::retried(core, || Upload::handing(core, handed, hand, hands))
++        // A making's images move out of the undefined layout first, within the runtime's queue
++        // family, so that its release names the general layout. The moves are taken once, for
++        // whichever recording is submitted.
++        let moves = match hand {
++            Hand::Make => handed::moves(handed),
++            _ => Vec::new(),
++        };
++        record::retried(core, || Upload::handing(core, handed, hand, &moves, hands))
+     }
+ 
+-    /// One recording of [`hand_over`](Self::hand_over)'s upload, ended, and only then counted;
+-    /// where a call fails, the upload begun retires, its command buffer spent in `hands`.
++    /// One recording of [`hand_over`](Self::hand_over)'s upload, `moves` ahead of the hand-over,
++    /// ended, and only then counted; where a call fails, the upload begun retires, its command
++    /// buffer spent in `hands`.
+     fn handing(
+         core: &Core,
+         handed: &[Handed],
+         hand: Hand,
++        moves: &[vk::ImageMemoryBarrier2<'static>],
+         hands: &mut Option<Recorder>,
+     ) -> Result<Upload, Error> {
+         let recorder = match hands.take() {
+@@ -807,14 +823,8 @@ impl Upload {
+             record::barrier(device, upload.command, Reach::Commands);
+             barriers += 1;
+         }
+-        // A making's images move out of the undefined layout first, within the runtime's queue
+-        // family, so that its release names the general layout.
+-        let moves = match hand {
+-            Hand::Make => handed::moves(handed),
+-            _ => Vec::new(),
+-        };
+         if !moves.is_empty() {
+-            let dependency = vk::DependencyInfo::default().image_memory_barriers(&moves);
++            let dependency = vk::DependencyInfo::default().image_memory_barriers(moves);
+             // SAFETY: the upload's command buffer is recording, and only the submit thread has
+             // it; each image is the device's, held by the submission until it retires, undefined
+             // and not yet used.
+@@ -836,7 +846,7 @@ impl Upload {
+             core.counters.count(Metric::UploadBarriers);
+         }
+         core.counters
+-            .count_by(Metric::HomeMoves, home_moves(&moves) + home_moves(&images));
++            .count_by(Metric::HomeMoves, home_moves(moves) + home_moves(&images));
+         core.counters.count_by(Metric::SubmitBarriers, barriers);
+         core.counters.count(match acquire {
+             true => Metric::ExternalAcquires,
+@@ -1028,12 +1038,14 @@ impl Work {
+                 upload: None,
+                 sealed: VecDeque::new(),
+                 flush: 0,
++                raised: 0,
+                 awaited: false,
+                 changes: Changes::default(),
+                 dirty: false,
+                 stop: false,
+                 closed: false,
+                 loss: None,
++                ended: false,
+                 holds: 0,
+                 private_overs: PrivateOvers::default(),
+                 #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+@@ -1226,6 +1238,19 @@ impl Work {
+         self.changed.notify_one();
+     }
+ 
++    /// The host is about to raise an event's value: the uploads of the calls it made so far go
++    /// ahead of every command buffer that waits for it, those committed before the calls among
++    /// them, as each such call ended before the value rose. The next group to go takes them,
++    /// whichever queue's: nothing it holds waits for them, and what the value lets go, itself or
++    /// through another queue's signal, goes in it or after it.
++    pub(crate) fn host_raises(&self) {
++        let mut state = self.lock();
++        let last = state.upload.as_ref().or(state.sealed.back());
++        if let Some(number) = last.map(|upload| upload.number) {
++            state.raised = number;
++        }
++    }
++
+     /// A host value rose: held segments may go.
+     pub(crate) fn poke(&self) {
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+@@ -1281,7 +1306,8 @@ impl Work {
+     /// whose command buffers' last was committed after the call. The upload keeps each of `held`
+     /// until it retires, and `stage`, the staging of a copy [`stage`](Self::stage) gave, its span
+     /// of a region until the submission completes. A texture of `held` not yet in its home
+-    /// layout is moved there first.
++    /// layout is moved there first, in the upload that goes ahead of every command buffer
++    /// committed since it was made ([`WorkState::current_holding`]).
+     ///
+     /// Where the uploads not yet submitted are full ([`UPLOAD_ENTRIES`], [`UPLOAD_BYTES`]),
+     /// they are submitted and the call waits for them to complete first, without the lock. Where
+@@ -1433,13 +1459,7 @@ impl Work {
+     ) -> Result<(), Error> {
+         let mut state = self.room(core)?;
+         let device = &core.device;
+-        let upload = state.current(core)?;
+-        let homes: Vec<Homing> = (held.iter())
+-            .filter_map(|item| match item {
+-                Held::Texture(image) => image.homing(),
+-                _ => None,
+-            })
+-            .collect();
++        let (upload, homes) = state.current_holding(core, &held)?;
+         upload.home(core, &homes);
+         record(device, upload);
+         upload.entries += 1;
+@@ -2164,6 +2184,14 @@ impl WorkState {
+         self.loss.is_some()
+     }
+ 
++    /// Whether the submit thread has ended its work at the device's loss: from then on it makes no
++    /// `vkQueueSubmit2`, as no other thread does, so the driver holds no batch of the runtime's
++    /// but those it was given by then. Not at the loss itself, after which a submission already
++    /// on its way may still be made.
++    pub(crate) fn ended_at_loss(&self) -> bool {
++        self.ended
++    }
++
+     /// The device's first loss, None while it is not lost.
+     pub(crate) fn loss(&self) -> Option<DeviceLoss> {
+         self.loss.clone()
+@@ -2222,7 +2250,8 @@ impl WorkState {
+     /// The upload a call made now records into: the one of the next commit, numbered as that
+     /// commit will be. Where the upload recording holds calls made before the last commit, the
+     /// call ends its recording ([`sealed`](WorkState::sealed)): it goes in the first submission
+-    /// whose command buffers' last was committed at or after its number, and the call begins the
++    /// whose command buffers' last was committed at or after its number, or in the next group
++    /// behind the host's raise of an event's value ([`Work::host_raises`]), and the call begins the
+     /// next. So what each upload holds follows the program's calls and commits alone, whenever
+     /// the submit thread takes it. A commit only takes its number ([`seq`](Self::seq)).
+     ///
+@@ -2238,6 +2267,46 @@ impl WorkState {
+         Ok(self.upload.insert(upload))
+     }
+ 
++    /// The upload a call made now that holds `held` records into ([`current`](Self::current)), and
++    /// the moves home it records ahead of the call: those of the images of `held` made since the
++    /// last commit. An image made before it moves in the upload sealed at that commit, which lists
++    /// it ([`Upload::homes`]) and goes ahead of the committed command buffers: the move and its
++    /// zeroing may discard every byte of the image, those a command buffer committed since writes
++    /// among them, so it never waits for a later upload.
++    ///
++    /// Err: as [`current`](Self::current).
++    fn current_holding(
++        &mut self,
++        core: &Core,
++        held: &[Held],
++    ) -> Result<(&mut Upload, Vec<Homing>), Error> {
++        self.current(core)?;
++        let mut homes = Vec::new();
++        for item in held {
++            let Held::Texture(image) = item else {
++                continue;
++            };
++            let Some(homing) = image.homing() else {
++                continue;
++            };
++            let listed = Arc::as_ptr(image);
++            // The newest, as a drawable's image is listed once for each acquire. An upload in
++            // `sealed` still records: only the submission that takes it from there, under this
++            // lock, ends its command buffer (`submit`).
++            let sealed = (self.sealed.iter_mut().rev())
++                .find(|upload| (upload.homes.iter()).any(|home| home.as_ptr() == listed));
++            match sealed {
++                Some(upload) => {
++                    upload.home(core, &[homing]);
++                    upload.entries += 1;
++                    upload.held.push(Held::Texture(Arc::clone(image)));
++                }
++                None => homes.push(homing),
++            }
++        }
++        Ok((self.current(core)?, homes))
++    }
++
+     /// The uploads not yet submitted, oldest first.
+     fn unsent(&self) -> impl Iterator<Item = &Upload> {
+         self.sealed.iter().chain(&self.upload)
+@@ -2262,7 +2331,8 @@ impl WorkState {
+ 
+     /// Takes the uploads the submission of progress `value` carries, oldest first: each whose
+     /// calls came before the commit numbered `through`, the last of its command buffers' (0 for
+-    /// none), and those a flush sends ([`flush`](Self::flush)). Their spans of the staging regions
++    /// none), or before the host raised an event's value, and those a flush sends
++    /// ([`flush`](Self::flush)). Their spans of the staging regions
+     /// are free once `value` completes. The moves to their home layouts of the textures they keep
+     /// that still live go to the last, which holds each texture from then, and [`submit`] records
+     /// them there, in one barrier, off the work lock. `released` starts again once no upload is
+@@ -2988,6 +3058,7 @@ impl WorkState {
+                 .filter(|(_, pending, _)| pending.gpu.unbound.is_some())
+                 .map(|(_, pending, _)| (pending.seq, pending.value)),
+         );
++        let through = through.max(self.raised);
+         let uploads = self.take_uploads(core, released, uploaded, through);
+         Some((value, alone.then_some(uploaded), uploads, batch))
+     }
+@@ -3076,6 +3147,19 @@ impl Fifo {
+         })
+     }
+ 
++    /// Whether its head, with no group held, waits for room or may since have waited for it
++    /// ([`WorkState::waits_for_room`]): committed, no segment of it staged, one that signals an
++    /// event, behind two submissions or more. It asks nothing of the queue's expected run, which the
++    /// completion thread changes at any time: a head found waiting is one of these still at the
++    /// pass's end.
++    fn may_wait(&self) -> bool {
++        self.in_flight.len() >= 2
++            && self.head().is_some_and(|head| {
++                let mut segments = head.gpu.segments.iter();
++                head.next == 0 && segments.any(|segment| !segment.signals.is_empty())
++            })
++    }
++
+     /// The place in the commit order of the first command buffer its group holds: the first that
+     /// finished in it, else its head, whose segments it holds; `u64::MAX` with no group.
+     fn first_committed(&self) -> u64 {
+@@ -3232,6 +3316,11 @@ pub(crate) fn run(core: Arc<Core>) {
+     let work = &core.work;
+     let mut state = work.lock();
+     loop {
++        // Read before the pass: only a pass that began with the stop set sends every group a queue
++        // holds. One that comes while a pass has given the lock up (for scheduled handlers, or
++        // around a submission) is the next round's, and so are the uploads a flush asks for then,
++        // for a call that waits for them: each sets `dirty`, so that round follows at once.
++        let stop = state.stop;
+         if state.lost() {
+             let submitted = state.progress;
+             let error = |pending: Option<&Pending>| CommandBufferError::DeviceLost {
+@@ -3241,15 +3330,23 @@ pub(crate) fn run(core: Arc<Core>) {
+             for fifo in state.fifos.drain(..) {
+                 // A group held never reached the GPU: its command buffers end as in flight only
+                 // where an earlier segment of theirs did.
++                let first = ended.len();
+                 for (cb, pending, own) in fifo.group.into_iter().flat_map(|group| group.finished) {
+                     let error = own.unwrap_or_else(|| error(Some(&pending)));
+                     ended.push((cb, pending, Some(error)));
+                 }
+                 ended.extend(end(fifo.entries, error));
++                // They retire behind the queue's submissions in flight, as a queue's command
++                // buffers complete in their order.
++                let last = (fifo.in_flight.back()).map_or(0, |&(value, _)| value);
++                for (_, pending, _) in &mut ended[first..] {
++                    pending.value = pending.value.max(last).max(fifo.behind);
++                }
+             }
+             state.count_unsubmitted(&core.counters);
+             // Nothing more runs: the textures awaiting their home layout need none.
+             let uploads = state.drop_uploads(&core);
++            state.ended = true;
+             drop(state);
+             for upload in uploads {
+                 upload.retire(&core, times::OwnEnd::Unsent);
+@@ -3258,8 +3355,14 @@ pub(crate) fn run(core: Arc<Core>) {
+             state = work.lock();
+         } else {
+             state = pass(&core, state);
++            // A pass that met the loss left the groups its queues hold: the next round, begun with
++            // the device lost, ends them with the rest, before a stop's end below, which looks
++            // for none.
++            if state.lost() {
++                continue;
++            }
+         }
+-        if state.stop {
++        if stop && state.flush == 0 {
+             let ended: Vec<Ended> = (state.fifos.drain(..))
+                 .flat_map(|fifo| end(fifo.entries, |_| CommandBufferError::NotRun))
+                 .collect();
+@@ -3315,6 +3418,12 @@ fn pass<'a>(core: &'a Core, mut state: MutexGuard<'a, WorkState>) -> MutexGuard<
+     // passes it, so no waiter goes ahead of a signal it staged.
+     let mut then: Option<usize> = None;
+     loop {
++        // At a loss, a submission of this pass's or one any other thread met, the pass ends: each
++        // is set under this lock (`Work::lose`), as each commit is taken under it, so what is
++        // committed after a loss is given to no submission, and `run` ends it as never in flight.
++        if state.lost() {
++            break;
++        }
+         let now = times::host_time();
+         let step = match then.take() {
+             Some(index) => Step::Goes(index),
+@@ -3355,7 +3464,7 @@ fn pass<'a>(core: &'a Core, mut state: MutexGuard<'a, WorkState>) -> MutexGuard<
+         state = work.lock();
+         state.withdrawn(core, &withdrawn);
+     }
+-    if state.flush > 0 && !sent {
++    if state.flush > 0 && !sent && !state.lost() {
+         let (earlier, value) = (state.progress, state.progress + 1);
+         let uploads = state.take_uploads(core, &work.released, value, 0);
+         if !uploads.is_empty() {
+@@ -3365,16 +3474,12 @@ fn pass<'a>(core: &'a Core, mut state: MutexGuard<'a, WorkState>) -> MutexGuard<
+             state = work.lock();
+         }
+     }
+-    let holds = |fifo: &Fifo| {
+-        fifo.entries
+-            .front()
+-            .is_some_and(|entry| entry.held.is_some())
+-    };
+     // What a queue holds goes once its first submission in flight completes, so completions
+     // short of that one, as a group's members before its last, wake nothing. One during the pass
+-    // saw the mark of 0 and wakes the thread again.
++    // saw the mark of 0 and wakes the thread again. A head that waits for room counts scheduled or
++    // not (`WorkState::hold`): a wait of a later segment of its may be one its own signal answers.
+     let wake_at = (state.fifos.iter())
+-        .filter(|fifo| fifo.group.is_some() || holds(fifo))
++        .filter(|fifo| fifo.group.is_some() || fifo.may_wait())
+         .map(|fifo| (fifo.in_flight.front()).map_or(0, |&(value, _)| value))
+         .min()
+         .unwrap_or(u64::MAX);
+@@ -4121,19 +4226,6 @@ fn submit(
+             complete::lose(core, fault::report(core, loss), timed);
+         }
+     }
+-    core.done.submitted(
+-        core,
+-        complete::Sent {
+-            value,
+-            held,
+-            #[cfg(any(target_os = "linux", target_os = "android"))]
+-            sync_fd,
+-        },
+-        uploads,
+-        copy_ins,
+-        finished,
+-        watch,
+-    );
+     // Device work of the submission wrote these Managed buffers: their textures over their device
+     // copies owe their copies in from the next submission (`crate::over::ManagedOvers`). A command
+     // buffer withdrawn wrote nothing.
+@@ -4144,7 +4236,9 @@ fn submit(
+     }
+     // Its writes of textures over a Managed buffer's device copy are submitted: the upload that
+     // leads a later submission may take their copies back. A withdrawn command buffer's owe
+-    // nothing.
++    // nothing. Settled before the completion thread learns of the submission, so what an idle
++    // device owes is noted once `Device::wait_idle` says it is idle
++    // (`Device::settle_managed_copies`).
+     for (texture, owes, seq) in wrote {
+         if let Some(buffer) = texture.managed_over() {
+             match withdrawn.contains(&seq) {
+@@ -4153,6 +4247,19 @@ fn submit(
+             }
+         }
+     }
++    core.done.submitted(
++        core,
++        complete::Sent {
++            value,
++            held,
++            #[cfg(any(target_os = "linux", target_os = "android"))]
++            sync_fd,
++        },
++        uploads,
++        copy_ins,
++        finished,
++        watch,
++    );
+     withdrawn
+ }
+ 
+diff --git a/crates/metal2vulkan-runtime/src/tests/command.rs b/crates/metal2vulkan-runtime/src/tests/command.rs
+index a088ada43..ec628f231 100644
+--- a/crates/metal2vulkan-runtime/src/tests/command.rs
++++ b/crates/metal2vulkan-runtime/src/tests/command.rs
+@@ -4059,6 +4059,46 @@ pub(crate) mod on_device {
+         }
+     }
+ 
++    /// Jobs given while the reaper is awake wake it no more: it takes its whole queue before it
++    /// waits again. The reaper is held at a job, awake, and given 64 releases of images already
++    /// gone; none of the gives wakes it, and once it goes on it does all 64 without being woken.
++    #[test]
++    fn every_device_wakes_the_reaper_only_while_it_sleeps() {
++        each_device(Label::ReaperWakes, |name, _, device| {
++            let counters = device.counters();
++            let reaper = &device.core().reaper;
++            // The reaper holds at this job until `resume` drops, at the end or in a panic.
++            let (resume, parked) = mpsc::channel::<()>();
++            let (entered, holding) = mpsc::channel::<()>();
++            reaper.give(crate::reaper::Job::Teardown(Box::new(
++                move |_: &Arc<crate::device::Core>| {
++                    let _ = entered.send(());
++                    let _ = parked.recv();
++                },
++            )));
++            holding
++                .recv_timeout(PATIENCE)
++                .unwrap_or_else(|_| panic!("{name}: the reaper at the held job"));
++            let woken = reaper.wakes.load(Ordering::Relaxed);
++            for _ in 0..64 {
++                reaper.give(crate::reaper::Job::Released(std::sync::Weak::new(), 0));
++            }
++            let given = reaper.wakes.load(Ordering::Relaxed) - woken;
++            assert!(
++                counters.gauges().releases_waiting >= 64,
++                "{name}: the releases wait for the held reaper"
++            );
++            drop(resume);
++            within("the reaper's releases", || {
++                counters.gauges().releases_waiting == 0
++            });
++            let after = reaper.wakes.load(Ordering::Relaxed) - woken;
++            println!("{name}: 64 releases given to the awake reaper woke it {given} times, {after} in all");
++            assert_eq!(given, 0, "{name}: wakes of the awake reaper");
++            assert_eq!(after, 0, "{name}: wakes once it went on");
++        });
++    }
++
+     /// The last handle dropped in a scheduled handler, on the submit thread: the reaper runs the
+     /// teardown once the handler returns, the command buffer still completes, and the instance's
+     /// wait for its devices answers true once the device is destroyed, every gauge reading zero as
+diff --git a/crates/metal2vulkan-runtime/src/tests/device.rs b/crates/metal2vulkan-runtime/src/tests/device.rs
+index 9d6b44cd9..6969bbf37 100644
+--- a/crates/metal2vulkan-runtime/src/tests/device.rs
++++ b/crates/metal2vulkan-runtime/src/tests/device.rs
+@@ -33,6 +33,30 @@ fn the_handles_cross_threads() {
+     send_sync::<SharedEvent>();
+ }
+ 
++/// Each thread of the runtime's that may enter a driver's compiler has `COMPILE_STACK`: the helper
++/// that makes a render state's other form, the one thread `render.rs` starts, and in `device.rs`
++/// the threads that run the consumer's handlers and listeners, which may make a pipeline state. The
++/// sources are read, as no call answers a running thread's stack on every OS.
++#[test]
++fn the_threads_that_may_compile_have_the_compile_stack() {
++    let render = include_str!("../render.rs");
++    let device = include_str!("../device.rs");
++    let helper = (render.split_once("thread::Builder::new()"))
++        .and_then(|(_, rest)| rest.split_once("spawn_scoped"))
++        .expect("the helper's start");
++    assert!(helper
++        .0
++        .contains(".stack_size(crate::device::COMPILE_STACK)"));
++    assert!(!helper.1.contains("thread::Builder::new()"), "one thread");
++    let handlers = (device.split_once("fn spawn(name"))
++        .and_then(|(_, rest)| rest.split_once("start(builder"))
++        .expect("a runtime thread's start");
++    assert!(handlers
++        .0
++        .contains("if matches!(role, Role::Submit | Role::Complete)"));
++    assert!(handlers.0.contains("stack_size(COMPILE_STACK)"));
++}
++
+ /// A buffer's, a texture's and a sampler state's handle is two words, the object and the device,
+ /// as an event's and a queue's are: what a command buffer keeps of them is the object alone.
+ #[test]
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index f2249f565..584101b94 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -857,6 +857,7 @@ labels! {
+     ReadWriteBeyond = "read_write_beyond",
+     ReadWriteTier = "read_write_tier",
+     ReadbackUnwrittenPair = "readback_unwritten_pair",
++    ReaperWakes = "reaper_wakes",
+     RealSizeAttachmentLoops = "real_size_attachment_loops",
+     RealSizeBlockRenders = "real_size_block_renders",
+     RealSizeD3d11 = "real_size_d3d11",
+diff --git a/crates/metal2vulkan-runtime/src/tests/stage.rs b/crates/metal2vulkan-runtime/src/tests/stage.rs
+index 292ff3132..12bcbc534 100644
+--- a/crates/metal2vulkan-runtime/src/tests/stage.rs
++++ b/crates/metal2vulkan-runtime/src/tests/stage.rs
+@@ -1,15 +1,16 @@
+ //! Kernels past the stage bound: the `stages/` directory holds at most its bounds, the most
+-//! recently used kept; an entry cut short, of another key or another driver's header is a miss and
+-//! removed; a memory breach holds up to the memory ceiling it was kept under, and a helper's own
+-//! end down to the helper version it was kept under; the wire reads its own version alone; and on
+-//! a device, a kernel past the bound is refused until its helper fills its entry, then made from
+-//! that entry alone, leaving the device's own pipeline cache as it was and its content holding no
+-//! shader module, and a breach refuses it with no helper asked again, a memory breach on a device
+-//! given its ceiling or a lower one, and a helper that ended before its reply once kept; a time
+-//! breach counts the device lives that met it, refusing in its own life alone at 1 and in every
+-//! life at 2, a fill clearing it and a time breach of the old format dropped; a helper killed
+-//! mid-reply ends its fill at once, and the memory or time breach kept for the kill refuses every
+-//! make at once, on threads at once, a time breach in a later life only once kept there too.
++//! recently used kept, and no temporary file a killed write left; an entry cut short, of another
++//! key or another driver's header is a miss and removed; a memory breach holds up to the memory
++//! ceiling it was kept under, and a helper's own end down to the helper version it was kept under;
++//! the wire reads its own version alone; and on a device, a kernel past the bound is refused until
++//! its helper fills its entry, then made from that entry alone, leaving the device's own pipeline
++//! cache as it was and its content holding no shader module, and a breach refuses it with no helper
++//! asked again, a memory breach on a device given its ceiling or a lower one, and a helper that
++//! ended before its reply once kept; a time breach counts the device lives that met it, refusing in
++//! its own life alone at 1 and in every life at 2, a fill clearing it and a time breach of the old
++//! format dropped; a helper killed mid-reply ends its fill at once, and the memory or time breach
++//! kept for the kill refuses every make at once, on threads at once, a time breach in a later life
++//! only once kept there too.
+ 
+ use crate::stage::{
+     keep_entry, read_entry, read_frame, timed, write_frame, Entry, Framing, StageBounds, Timed,
+@@ -131,6 +132,36 @@ fn the_stage_directory_keeps_its_bounds_oldest_use_out_first() {
+     assert_eq!(read_entry(dir, &key(6), &HEADER, 0, LIFE), Some(breach));
+ }
+ 
++/// A killed write's temporary file beside the entries (its process ended between the write and the
++/// rename) is removed by the next write once it is older than a minute; one younger, which a write
++/// in another process may still rename, stays, and so does a file that is no entry's.
++#[test]
++fn the_stage_directory_removes_a_killed_write_s_temporary_file() {
++    let scratch = Scratch::new("stage-stale-temps");
++    let dir = &scratch.0;
++    fs::create_dir_all(dir).expect("the directory");
++    let old = SystemTime::now() - Duration::from_secs(600);
++    let entry = crate::cache::hex(&key(1));
++    let left = |name: &str| {
++        let file = File::create(dir.join(name)).expect("a file");
++        file.set_modified(old).expect("its time");
++    };
++    let (stale, foreign) = (format!("{entry}.4321.7.tmp"), "notes.4321.0.tmp");
++    left(&stale);
++    left(foreign);
++    let young = format!("{entry}.4322.0.tmp");
++    fs::write(dir.join(&young), b"half").expect("a write's temporary file");
++    let bounds = crate::stage::STAGE_BOUNDS;
++    assert!(keep_entry(dir, &key(2), &Entry::Data(data(64)), bounds));
++    assert!(!dir.join(&stale).exists(), "the killed write's is removed");
++    assert!(dir.join(&young).exists(), "a young one stays");
++    assert!(dir.join(foreign).exists(), "another file's stays");
++    assert_eq!(
++        read_entry(dir, &key(2), &HEADER, 0, LIFE),
++        Some(Entry::Data(data(64)))
++    );
++}
++
+ /// An entry cut short, one under another key's name, one whose data begins with another driver's
+ /// header, and one of an unknown breach are each a miss, and removed.
+ #[test]
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index b9b89861b..d39c6fac6 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -934,9 +934,10 @@ pub(crate) enum Zero {
+     DepthStencil,
+     /// Copies from the zero source ([`crate::fill::zero_regions`]) for a single-sampled format no
+     /// clear writes: a block-compressed one, or one of texel blocks wider than a texel
+-    /// (`VUID-vkCmdClearColorImage-image-00007`, `-01545`).
++    /// (`VUID-vkCmdClearColorImage-image-00007`, `-01545`); and for each plane of a format of depth
++    /// and stencil both whose image no pass renders to ([`Zero::of`]).
+     Copy {
+-        unit: CopyUnit,
++        units: [Option<CopyUnit>; 2],
+         extent: [u32; 3],
+         levels: u32,
+         layers: u32,
+@@ -947,23 +948,50 @@ pub(crate) enum Zero {
+ impl Zero {
+     /// The zeroing of an image of `plan`, of `levels` and of `shape`.
+     fn of(plan: &Plan, levels: u32, shape: &Shape) -> Zero {
++        let copy = |units| Zero::Copy {
++            units,
++            extent: shape.extent,
++            levels,
++            layers: shape.layers,
++            volume: shape.image_type == vk::ImageType::TYPE_3D,
++        };
+         if plan
+             .aspects
+             .intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL)
+         {
+-            return Zero::DepthStencil;
++            // RADV (Mesa 26.3.2) lays an image of depth and stencil both out in another way on a
++            // Polaris card where its usage has no attachment, one it cannot render into, and its
++            // clear renders into it all the same: texels of either plane were not zero. Its copies
++            // from a buffer hold there. A multisample one, which no buffer copies into, has the
++            // usage (`plan`).
++            let unrendered = !(plan.usage).contains(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT);
++            return match Zero::planes(plan).filter(|_| unrendered) {
++                Some(units) => copy(units.map(Some)),
++                None => Zero::DepthStencil,
++            };
+         }
+         match plan.unit {
+-            Some(unit) if unit.block != [1, 1] => Zero::Copy {
+-                unit,
+-                extent: shape.extent,
+-                levels,
+-                layers: shape.layers,
+-                volume: shape.image_type == vk::ImageType::TYPE_3D,
+-            },
++            Some(unit) if unit.block != [1, 1] => copy([Some(unit), None]),
+             _ => Zero::Color,
+         }
+     }
++
++    /// The units of the copies of each plane of a single-sampled image of depth and stencil both.
++    fn planes(plan: &Plan) -> Option<[CopyUnit; 2]> {
++        use vk::ImageAspectFlags as A;
++        let single = plan.samples == vk::SampleCountFlags::TYPE_1;
++        (single && plan.aspects == A::DEPTH | A::STENCIL).then(|| {
++            let depth = match plan.format {
++                vk::Format::D16_UNORM_S8_UINT => 2,
++                _ => 4,
++            };
++            [(A::DEPTH, depth), (A::STENCIL, 1)].map(|(aspect, bytes)| CopyUnit {
++                aspect,
++                bytes,
++                block: [1, 1],
++            })
++        })
++    }
+ }
+ 
+ /// A new image's move home, as an upload records it ([`Image::homing`]).
+@@ -1079,7 +1107,7 @@ impl Zeroing {
+                     &range,
+                 ),
+                 Zero::Copy {
+-                    unit,
++                    units,
+                     extent,
+                     levels,
+                     layers,
+@@ -1089,7 +1117,11 @@ impl Zeroing {
+                     zeros,
+                     self.image,
+                     layout,
+-                    &crate::fill::zero_regions(unit, extent, levels, layers, volume),
++                    &(units.iter().flatten())
++                        .flat_map(|&unit| {
++                            crate::fill::zero_regions(unit, extent, levels, layers, volume)
++                        })
++                        .collect::<Vec<_>>(),
+                 ),
+             }
+         }
+@@ -4726,6 +4758,12 @@ fn form(
+             false => vk::ImageUsageFlags::COLOR_ATTACHMENT,
+         };
+     }
++    // A multisample image of depth and stencil both is renderable whatever the texture's usage, for
++    // its zeroing ([`Zero::of`]).
++    let both = vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL;
++    if aspects == both && d.sample_count > 1 {
++        image_usage |= vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT & supported;
++    }
+     let home = match (storage, read, render) {
+         (true, _, _) => vk::ImageLayout::GENERAL,
+         (false, true, _) => vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
