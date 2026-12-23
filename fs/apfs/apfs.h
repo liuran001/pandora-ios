@@ -67,6 +67,7 @@ struct apfs_mount {
 	uint32_t           am_devblock;
 	bool               am_owns_devvp;  /* we opened it, so we close it */
 	bool               am_shares_devvp; /* another container of a device one of ours has open: not opened again */
+	bool               am_refs_devvp;   /* held by a usecount, not by the lookup's iocount (apfs_devref=1) */
 	dev_t              am_rdev;         /* the device, for those other containers to find (apfs_mounts) */
 	struct apfs_mount *am_next;         /* in apfs_mounts */
 	struct apfs_node  *am_hash[APFS_HASH_BUCKETS];

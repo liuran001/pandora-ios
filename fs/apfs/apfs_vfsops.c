@@ -161,6 +161,8 @@ apfs_device_held(dev_t rdev)
 	return held;
 }
 
+#include <miscfs/apfs/apfs_device.h>    /* (needs apfs_device_held()) */
+
 /*
  * Which volume kern.apfs_stats is about: the root's, when the root is APFS (the Darwin volume on
  * the flash, once init has switched to it); else the one mounted last.
@@ -1280,27 +1282,23 @@ apfs_mount(mount_t mp, vnode_t devvp, user_addr_t data, vfs_context_t ctx)
 		error = ENOTBLK;
 	}
 	if (error == 0) {
-		bool shared = false;
+		bool shared;
+		uint32_t devref = 0;
+		bool ref;
 
-		error = VNOP_OPEN(vp, FREAD, ctx);
-		if (error == EBUSY && apfs_device_held(vnode_specrdev(vp))) {
-			/*
-			 * Mounted already -- by us, another container of it (the root's RAM disk and the
-			 * cryptex after the boot volume): read through it as it is open, not opened
-			 * again.  Anything else mounted on a device stays EBUSY.
-			 */
-			shared = true;
-			error = 0;
-		}
+		/*
+		 * Boot-arg apfs_devref=1: the device is held by a usecount while the volume is mounted, not by the
+		 * lookup's iocount (the default), which a restart waits for without end (apfs_device.h).
+		 */
+		(void)PE_parse_boot_argn("apfs_devref", &devref, sizeof(devref));
+		ref = (devref != 0);
+		error = apfs_device_open(vp, ctx, &ref, &shared);
 		if (error == 0) {
-			/*
-			 * The iocount from the lookup is kept for as long as the volume is
-			 * mounted; apfs_unmount() closes and drops it.
-			 */
 			error = apfs_mount_common(mp, vp, ctx, container, volume);
 			if (error == 0) {
 				APFS_MP(mp)->am_owns_devvp = true;
 				APFS_MP(mp)->am_shares_devvp = shared;
+				APFS_MP(mp)->am_refs_devvp = ref;
 				/* what mount(8) and df show as where it came from */
 				if (vfs_statfs(mp)->f_mntfromname[0] == '\0' || container != 0 || volume >= 0) {
 					char opts[40] = "";
@@ -1313,8 +1311,9 @@ apfs_mount(mount_t mp, vnode_t devvp, user_addr_t data, vfs_context_t ctx)
 					}
 					snprintf(vfs_statfs(mp)->f_mntfromname, MAXPATHLEN, "%s%s", path, opts);
 				}
-			} else if (!shared) {
-				(void)VNOP_CLOSE(vp, FREAD, ctx);
+				apfs_device_mounted(vp, ref);
+			} else {
+				apfs_device_close(vp, ctx, ref, shared);
 			}
 		}
 		if (error != 0) {
@@ -1349,10 +1348,7 @@ apfs_unmount(mount_t mp, int mntflags, vfs_context_t ctx)
 	lck_mtx_unlock(&apfs_pool_lock);
 	vfs_setfsprivate(mp, NULL);
 	if (am->am_owns_devvp && am->am_devvp != NULLVP) {
-		if (!am->am_shares_devvp) {
-			(void)VNOP_CLOSE(am->am_devvp, FREAD, ctx);
-		}
-		vnode_put(am->am_devvp);
+		apfs_device_unmounted(am->am_devvp, ctx, am->am_refs_devvp, am->am_shares_devvp);
 	}
 	apfs_free_mount(am);
 	return 0;
