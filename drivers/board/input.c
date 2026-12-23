@@ -22,6 +22,7 @@
 #include <sys/fcntl.h>
 #include <sys/kauth.h>
 #include <sys/proc.h>
+#include <sys/sysctl.h>
 #include <sys/board/input.h>
 #include <sys/systm.h>
 #include <sys/uio.h>
@@ -165,6 +166,26 @@ hakios_touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y)
 	hakios_touch_last = mach_absolute_time();
 	touch_post(type, finger, x, y, true);
 }
+
+/*
+ * 1 once no finger and no button was there for 3 s (gov_ease.h's time): what moves by itself on the screen may go slower then
+ * (components/metal/plugin/plugin/anim_ease.h). Any program may read it, so it says no more than that: when exactly the screen
+ * is touched would tell how a passcode is typed.
+ */
+static int
+sysctl_untouched SYSCTL_HANDLER_ARGS
+{
+#pragma unused(arg1, arg2, oidp)
+	uint64_t ns;
+	int untouched;
+
+	absolutetime_to_nanoseconds(mach_absolute_time() - hakios_touch_last, &ns);
+	untouched = ns >= 3 * NSEC_PER_SEC;
+	return SYSCTL_OUT(req, &untouched, sizeof(untouched));
+}
+SYSCTL_DECL(_kern_hakios);              /* (the node: battery.c) */
+SYSCTL_PROC(_kern_hakios, OID_AUTO, untouched, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_untouched, "I",
+    "1: neither the screen nor a button was touched for 3 s");
 
 /* the program reading the queue (its process ID), 0: none yet; with touch_lock held */
 static int touch_reader;

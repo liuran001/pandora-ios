@@ -22,6 +22,9 @@ void loader_return(void) { returned++; }
 void hakios_adreno_stop(void) { gpu_stopped++; }
 void hakios_touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y);
 void hakios_input_init(void);
+void loader_log_putc(char c);
+uint32_t hakios_backlight_power(void);
+uint32_t hakios_backlight_power(void) { return 1; }
 
 /* (the loader's log, where the latency lines go, is the fake kernel's loader_log_line: kept where
  * logged() looks) */
@@ -325,6 +328,20 @@ one_reader(void)
 	CHECK(fake_dev_open(NODE, FREAD) == 0, "after it, whoever opens it first");
 }
 
+/* what the wallpapers slow down by: 1 after three seconds without a finger or a button, and no more than that is said */
+static void
+untouched(void)
+{
+	hakios_touch_post(HAKIOS_TOUCH_DOWN, 0, 1, 1);
+	CHECK(get("untouched") == 0, "a finger");
+	hakios_touch_last = mach_absolute_time() - 2900 * NSEC_PER_MSEC;
+	CHECK(get("untouched") == 0, "2.9 s ago");
+	hakios_touch_last = mach_absolute_time() - 3100 * NSEC_PER_MSEC;
+	CHECK(get("untouched") == 1, "3.1 s ago");
+	hakios_touch_post(HAKIOS_BUTTON_DOWN, 0, 0, 0);
+	CHECK(get("untouched") == 0, "a button");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -336,6 +353,7 @@ main(int argc, char **argv)
 		{ "six_and_one_lifted", six_and_one_lifted }, { "finger_32_is_none", finger_32_is_none },
 		{ "fingers_before_the_start", fingers_before_the_start }, { "latency_lines_not_asked", latency_lines_not_asked },
 		{ "latency_lines_zero", latency_lines_zero }, { "only_root_writes", only_root_writes }, { "one_reader", one_reader },
+		{ "untouched", untouched },
 	};
 
 	if (argc < 2) {

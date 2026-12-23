@@ -26,7 +26,6 @@ buttons_driver_test
 adreno_driver_test
 scmi_perf_test
 apple80211_test
-input_queue_test
 drivers_kconfig_test
 lx_base_test            # the host's Linux headers
 # Darwin's side, with stand-ins for Darwin's frameworks
