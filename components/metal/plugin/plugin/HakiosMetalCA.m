@@ -2705,7 +2705,7 @@ static void hmd_unstick(void *layer, uint64_t blocked_ms);
 
 /*
  * (pandora, 2026-12-23) Layer by layer, for the views that draw a frame or two and no more (the Astronomy wallpapers, Weather's
- * moon): the first drawables each layer hands out, and what is in them 0.7 s later. They ask -isDrawableAvailable before every
+ * moon): the first drawables each layer hands out, and what is in them 0.7 s later. Some (not the wallpapers: run auth2) ask -isDrawableAvailable before every
  * frame and leave the frame out where the answer is NO; a NO that lasts 250 ms is helped as a blocked -nextDrawable is.
  */
 static struct hmd_per_layer {
@@ -2799,6 +2799,8 @@ hmd_available(id self, SEL cmd)
 	return yes;
 }
 
+#include "anim_ease.h"
+
 static id
 hmd_next(id self, SEL cmd)
 {
@@ -2806,6 +2808,7 @@ hmd_next(id self, SEL cmd)
 	bool mine = atomic_compare_exchange_strong(&hmd_inflight_since, &none, began);
 	id drawable;
 
+	anim_frame();
 	if (mine) atomic_store(&hmd_inflight_main, pthread_main_np());
 	os_unfair_lock_lock(&hmd_lock);
 	if (hmd_layer != (void *)self) {
@@ -3281,6 +3284,7 @@ hm_own_cache_dir(const char *dir)
 				 object_getClassName(device));
 			if (!hm_window_server()) {
 				hmd_install();   /* (hakios frames) an application's CAMetalLayer drawables counted */
+				anim_install();  /* (heat) its animation slower while nobody touches the screen */
 			}
 			/* QuartzCore's pipeline library opened as for hakios-metal's device (this class's method, onto the
 			 * metal2vulkan device's class: it calls _MTLDevice's own, both devices' base): its pipelines then

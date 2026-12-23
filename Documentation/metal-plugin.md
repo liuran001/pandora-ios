@@ -137,6 +137,9 @@ What made the frames faster, in the order it was found (each commit has its meas
    the plug-in opened the surface's buffer in the kernel and closed it after the frame, and the close waited for
    the GPU's lock with the next frame's wrap waiting behind it. The last four surface buffers are kept now
    (found with `waitstack=1`: the render thread's waits, sampled in backboardd).
+7. **Pictures that move by themselves** (`plugin/anim_ease.h`): an Astronomy wallpaper drew the whole screen 60 times a
+   second for as long as it was lit, 0.9 s of CPU a second against 0.11 s with a still one. 3 s after the last touch
+   the wallpapers get 20 frames a second and Weather 30, at the next touch what they asked for. `anim_ease=0`: not.
 
 To measure: `metal_fps=1` (every two seconds), `metal_fps=timeline` (a heavy frame's passes), `metal_fps=draws`
 (each draw of a sysmem pass timed), `gpu_log=1 touch_lat=1` with `frames.py`. To reproduce a specialisation on
