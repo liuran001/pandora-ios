@@ -108,6 +108,19 @@ GenericARMCPU::start(IOService * provider)
 	info.phys_id = physID;
 	info.cluster_id = topology->cluster_id;
 	info.cluster_type = topology->cluster_type;
+	/*
+	 * Boot-arg delay_spin_us=N (12 is what was measured elsewhere; at most 50): a delay shorter than N microseconds
+	 * is waited out on the spot. Without it the field is 0, which the kernel takes for "not known"
+	 * (ml_delay_should_spin()): every IODelay(1) of a driver is then a timer and two thread switches. The kernel
+	 * also wakes an idle core this much before its next timer and waits the rest awake (SetIdlePop()), and does not
+	 * let it sleep for less: that is what bounds N from above. From iola1999/hackios-xnu-kernel @8df78e8
+	 * (xnu/files/iokit/Kernel/GenericARMPE.cpp), where it is always on.
+	 */
+	uint32_t spin_us = 0;
+
+	if (PE_parse_boot_argn("delay_spin_us", &spin_us, sizeof(spin_us)) && spin_us != 0) {
+		info.powergate_latency = (spin_us < 50 ? spin_us : 50) * (uint32_t)NSEC_PER_USEC;
+	}
 	if (ml_processor_register(&info, &machProcessor, &ipi_handler, &pmi_handler) != KERN_SUCCESS) {
 		IOLog("GenericARMCPU: ml_processor_register failed\n");
 		return false;
@@ -116,6 +129,10 @@ GenericARMCPU::start(IOService * provider)
 	setCPUState(kIOCPUStateUninitalized);
 	registerService();
 	IOLog("GenericARMCPU: cpu %u (phys id 0x%x) registered\n", (unsigned)getCPUNumber(), physID);
+	if (info.powergate_latency != 0) {
+		IOLog("GenericARMCPU: cpu %u: delays under %u us spin (delay_spin_us)\n", (unsigned)getCPUNumber(),
+		    info.powergate_latency / (uint32_t)NSEC_PER_USEC);
+	}
 	return true;
 }
 
