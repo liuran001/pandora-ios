@@ -48,6 +48,7 @@
 #include "cache.h"
 #include "kernel.h"          /* (ml_io_map_unmappable, kvtophys: as XNU defines them) */
 #include "log.h"
+#include "pcie_msi.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 
@@ -2137,6 +2138,7 @@ hakios_pcie_radio_cycle(void)
 	if (!radio_up) {
 		return false;
 	}
+	hakios_pcie_msi_leave();                /* (wifi_irq=1: before the controller's reset) */
 	if (command != 0xffff) {
 		hakios_pcie_config_write(0x04, 2, command & ~4u);
 		sleep_ms(10);
@@ -2155,6 +2157,13 @@ hakios_pcie_radio_cycle(void)
 	config_sid();
 	hakios_say("pcie: the radio is back\n");
 	return true;
+}
+
+/* wifi_irq=1 (pcie_msi.c), for pk.c: the radio's MSIs, which it writes to ADDRESS, as an interrupt */
+bool
+hakios_pcie_radio_msi_listen(uint32_t address, struct hakios_pcie_msi *who)
+{
+	return hakios_pcie_link_ready() && hakios_pcie_msi_listen(dbi, parf, address, who);
 }
 
 /*

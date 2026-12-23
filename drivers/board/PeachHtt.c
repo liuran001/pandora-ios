@@ -270,6 +270,14 @@ int peach_htt_setup_ring(PeachHtt *h, const PeachHttRing *r)
         if (r->id == 1) { command[11] = 0x00400002; command[12] = 0x100; }
         if (r->id == 9) { command[11] = 0x00010000; command[12] = 0x1000; }
     }
+    if (peach_msi_address && r->id == 7 && r->type == PeachHttHwToSw) {
+        /* (HakiOS, wifi_irq=1) the one ring set up here that the host reads.
+         * ath12k's struct htt_srng_setup_cmd: ring_msi_addr_lo/hi, msi_data,
+         * intr_info (timer in 8 us, batch in dwords). */
+        command[8] = peach_msi_address;
+        command[10] = PeachMsiOther;
+        command[11] = (256u >> 3) << 16 | r->entry_dwords;
+    }
     h->setup_pending = 1; h->setup_sent = h->setup_done = 0;
     h->setup_pdev = r->pdev; h->setup_id = r->id; h->setup_status = 0xffffffffu;
     h->htc->ce->ops.barrier(h->htc->ce->ops.context);

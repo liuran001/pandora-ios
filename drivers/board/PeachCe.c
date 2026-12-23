@@ -23,6 +23,7 @@ const PeachCeService peach_ce_services[15] = {
 };
 /* SRNG pointers and lengths are in dwords, never byte addresses. */
 enum { CE_BASE = 0x01b80000, STRIDE = 0x2000, ENABLE = 0x40 };
+uint32_t peach_msi_address;
 #define CTRY(c, expr) do { int err_ = (expr); if (err_) { (c)->error = err_; return err_; } } while (0)
 static uint32_t get32(const void *p) { uint32_t v; memcpy(&v, p, 4); return v; }
 static void put32(void *p, uint32_t v) { memcpy(p, &v, 4); }
@@ -98,6 +99,14 @@ static int start_ring(PeachCe *c, PeachCeRing *r, unsigned status, unsigned ring
     CTRY(c, write32(c, r->base + 0x4c, 0));
     CTRY(c, write32(c, r->base + (status ? 0x24 : 0x30), 0));
     if (!status) CTRY(c, write32(c, r->base + 0x34, 0));
+    if (status && peach_msi_address) {
+        /* (HakiOS) ath12k's ath12k_wifi7_hal_srng_dst_hw_init with the offsets
+         * of hal_qcc2072.c, and ce.c's thresholds: each message, or 4 ms. */
+        CTRY(c, write32(c, r->base + 0x48, peach_msi_address));
+        CTRY(c, write32(c, r->base + 0x50, PeachMsiCe));
+        CTRY(c, write32(c, r->base + 0x4c, 1u << 8));
+        CTRY(c, write32(c, r->base + 0x24, (0x1000u >> 3) << 16 | r->dwords));
+    }
     CTRY(c, write32(c, r->base + (status ? 0x14 : 0x1c), (uint32_t)r->pointer.iova));
     CTRY(c, write32(c, r->base + (status ? 0x18 : 0x20), 0));
     CTRY(c, write32(c, r->doorbell, 0));
@@ -179,6 +188,17 @@ int peach_ce_send(PeachCe *c, unsigned pipe, unsigned metadata, const void *p, s
     put32(d + 8, metadata); put32(d + 12, 0);
     barrier(c); r->wp = next;
     CTRY(c, write32(c, r->doorbell, r->wp * r->dwords));
+    return 0;
+}
+
+int peach_ce_waiting(const PeachCe *c)
+{
+    if (!c || !c->started) return 0;
+    for (unsigned i = 0; i < PEACH_CE_CHANNELS; i++) {
+        const PeachCeRing *s = &c->channel[i].status;
+        if (c->channel[i].receive &&
+            *(const volatile uint32_t *)s->pointer.bytes != s->rp * s->dwords) return 1;
+    }
     return 0;
 }
 

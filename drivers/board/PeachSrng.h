@@ -40,4 +40,6 @@ int peach_srng_seed_idle(PeachSrng *, PeachMhiDma links, unsigned count);
 int peach_srng_start_lmac(PeachSrng *, PeachHtt *, unsigned pdev, unsigned id, unsigned type);
 int peach_srng_push(PeachSrng *, const void *, size_t);
 int peach_srng_pop(PeachSrng *, void *, size_t);
+/* (HakiOS) Is an entry there that was not popped? Reads memory only. */
+int peach_srng_waiting(const PeachSrng *);
 #endif

@@ -53,6 +53,7 @@ extern const char *hakios_peach_board_file(void);      /* board.c: bd_p2.elf, bd
 #include "PeachStation.h"
 #include "PeachRsn.h"
 #include "PeachNet.h"
+#include "pcie_msi.h"
 
 bool hakios_nw_bootarg(const char *name, void *value, int size);
 extern void loader_log_line(const char *line);
@@ -567,6 +568,7 @@ wifi_reset_endpoint(void)
 {
 	uint32_t command;
 
+	hakios_pcie_msi_leave();                /* (wifi_irq=1; begun again once the firmware runs: wifi_irq_sleep) */
 	WIFI_TRY(pk_cfg_rd(4, &command));
 	WIFI_TRY(pk_cfg_wr(4, command & 0xfffbu));
 	wifi_sleep(NULL, 10000);
@@ -1859,6 +1861,64 @@ wifi_mhi_failure(void)
 
 /* ---- the bring-up (pandora_wifi.c's order) ---- */
 
+/*
+ * wifi_irq=1: the thread sleeps until the radio's MSI, or until there is something to send or a request, once the last packet is
+ * WIFI_IRQ_TAIL_US old; in the rush it looks every millisecond as ever. The rings get their MSIs (PeachCe.c, PeachSrng.c, PeachHtt.c) before
+ * they start; the controller's receiver takes them from the first sleep on (pcie_msi.c), until then they go to the word they always went to.
+ * Not asleep: while a network is being joined, with AirDrop's radio or the hotspot on. The slow look (50 ms) stays, and when it finds
+ * a ring whose own vector has not rung three times running, all is as without wifi_irq until the next boot.
+ */
+#define WIFI_IRQ_TAIL_US        3000
+static struct hakios_pcie_msi wifi_msi = { .irq = { .name = "Wi-Fi" } };
+static bool wifi_irq_tried;             /* the receiver was asked for since the firmware started */
+
+static void
+wifi_irq_prepare(void)
+{
+	peach_msi_address = pk_arg("wifi_irq", 0) != 0 && wifi_msi.irq.why == NULL ? (uint32_t)(wifi_arena_iova + WIFI_MSI_OFFSET) : 0;
+	wifi_irq_tried = false;
+}
+
+/* after a slow look: is there anything in the rings that no interrupt told of? */
+static bool
+wifi_irq_work(void)
+{
+	const bool work[HAKIOS_PCIE_MSIS] = {
+		[PeachMsiCe] = peach_ce_waiting(&wifi_ce),
+		[PeachMsiRx] = peach_srng_waiting(&wifi_srng[PeachSrngReoRx]),
+		[PeachMsiTx] = peach_srng_waiting(&wifi_srng[PeachSrngTxCompletion]),
+		[PeachMsiOther] = peach_srng_waiting(&wifi_srng[PeachSrngReoException]) ||
+		    peach_srng_waiting(&wifi_srng[PeachSrngWbmCompletion]) || peach_srng_waiting(&wifi_srng[PeachSrngRxException]),
+	};
+
+	return hakios_pcie_msi_missed(&wifi_msi, work);
+}
+
+/* The pause between two turns, asleep until the interrupt; false: not now, the caller pauses as ever. */
+static bool
+wifi_irq_sleep(uint64_t quiet_us)
+{
+	if (peach_msi_address == 0) {
+		return false;
+	}
+	if (!wifi_irq_tried) {
+		wifi_irq_tried = true;
+		(void)hakios_pcie_radio_msi_listen(peach_msi_address, &wifi_msi);
+	}
+	if (hakios_pcie_msi_listening() && !hakios_irq_live(&wifi_msi.irq)) {
+		hakios_pcie_msi_leave();        /* (it fell back) */
+	}
+	if (!hakios_pcie_msi_listening() || quiet_us < WIFI_IRQ_TAIL_US || wifi_hotspot_holds() ||
+	    (pk_awdl_stage != 0 && pk_awdl_stage != 8 && pk_awdl_stage < 98) || wifi_station.ba_pending || wifi_rsn.tx_action != 0 ||
+	    !(wifi_tx.authorized || (!wifi_tx.bound && wifi_station.phase == PeachStationIdle))) {
+		hakios_irq_looked(&wifi_msi.irq);
+		return false;
+	}
+	hakios_pcie_msi_rearm();
+	hakios_irq_wait(&wifi_msi.irq, 0, wifi_irq_work);
+	return true;
+}
+
 static int
 wifi_boot_firmware(PeachMhiDma calibration)
 {
@@ -1957,6 +2017,7 @@ wifi_mission_start(PeachMhiDma calibration)
 	}
 	wifi_phase = 10;
 	wifi_step = "Peach CE rings";
+	wifi_irq_prepare();
 	err = peach_ce_start(&wifi_ce);
 	if (err) {
 		pk_note("CE setup failed %d at %#x value %#x", err, wifi_ce.last_register, wifi_ce.last_value);
@@ -2715,10 +2776,14 @@ hakios_pk_start(void)
 				packets_seen = packets;
 				packet_at = turn;
 			}
+			if (wifi_irq_sleep(turn - packet_at)) {
+				continue;
+			}
 			wifi_sleep(NULL, wifi_awdl_waits() ? 200 : wifi_hotspot_beat() != 0 ? wifi_hotspot_beat() : wifi_idle_us != 0 && wifi_tx.authorized && turn - packet_at >= WIFI_QUIET_US ?
 			    wifi_idle_us : wifi_tx.bound ? 1000 : 5000);
 		}
 	}
+	hakios_pcie_msi_leave();
 	pk_note("failure: station/RSN/action %u/%u/%u, WMI event %#x", wifi_station.phase, wifi_rsn.phase, wifi_rsn.tx_action,
 	    wifi_wmi.last_event);
 	pk_note("failure: RX %llu/%llu, TX %llu/%llu/%llu", wifi_rx.received, wifi_rx.discarded, wifi_tx.submitted, wifi_tx.acked,
@@ -2793,6 +2858,7 @@ peach_net_request(const PeachNetRequest *request)
 		}
 	}
 	lck_mtx_unlock(&pk_lock);
+	hakios_irq_kick(&wifi_msi.irq);
 	return err;
 }
 
@@ -3048,7 +3114,7 @@ peach_net_recovering(int error)
 static bool
 pk_transmit(mbuf_t packet, size_t length)
 {
-	bool taken = false;
+	bool taken = false, first = false;
 
 	if (pk_txq == NULL || length < 14 || length > HAKIOS_NET_FRAME_MAX) {
 		return false;
@@ -3059,7 +3125,7 @@ pk_transmit(mbuf_t packet, size_t length)
 
 		if (mbuf_copydata(packet, 0, length, pk_txq[at].bytes) == 0) {
 			pk_txq[at].length = (uint16_t)length;
-			pk_tx_count++;
+			first = pk_tx_count++ == 0;
 			taken = true;
 		}
 	}
@@ -3067,6 +3133,9 @@ pk_transmit(mbuf_t packet, size_t length)
 		pk_tx_refused++;
 	}
 	lck_mtx_unlock(&pk_lock);
+	if (first) {
+		hakios_irq_kick(&wifi_msi.irq);         /* (nothing without wifi_irq=1) */
+	}
 	return taken;
 }
 

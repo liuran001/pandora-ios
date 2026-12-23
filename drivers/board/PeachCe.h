@@ -10,6 +10,11 @@
 #define PEACH_CE_DMA_BYTES 0x220000u
 #define PEACH_CE_CHANNELS 5u
 enum { PeachCeFull = -6, PeachCeProtocol = -20 };
+/* (HakiOS, wifi_irq=1) Where the rings the host reads write their MSIs, and
+ * the vector (the MSI's data) of each kind; MHI has 0 to 2. 0: no ring has an
+ * MSI, as ever. Set before the rings are started. */
+extern uint32_t peach_msi_address;
+enum { PeachMsiCe = 3, PeachMsiRx, PeachMsiTx, PeachMsiOther };
 typedef struct { uint32_t pipe, direction, entries, max_bytes, flags; } PeachCeTarget;
 typedef struct { uint32_t service, direction, pipe; } PeachCeService;
 extern const PeachCeTarget peach_ce_target[9];
@@ -50,6 +55,8 @@ typedef struct {
 int peach_ce_prepare(PeachCe *, PeachMhiDma, const PeachCeOps *);
 int peach_ce_start(PeachCe *);
 int peach_ce_poll(PeachCe *, unsigned budget);
+/* (HakiOS) Is a message there that peach_ce_poll has not taken? Reads memory only. */
+int peach_ce_waiting(const PeachCe *);
 /* Copies into retained per-slot DMA; completion is reaped before reuse. */
 int peach_ce_send(PeachCe *, unsigned pipe, unsigned metadata, const void *, size_t);
 #endif

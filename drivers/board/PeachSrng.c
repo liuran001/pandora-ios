@@ -90,6 +90,19 @@ int peach_srng_start_host(PeachSrng *r)
     }
     STRY(r, wr(r, r->base + (r->source ? 0x30 : 0x24), 0));
     if (r->source) STRY(r, wr(r, r->base + 0x34, 0));
+    if (!r->source && peach_msi_address) {
+        /* (HakiOS) as PeachCe.c. The thresholds are ath12k's (hal.h
+         * HAL_SRNG_INT_*), the batches smaller, for there are 256 buffers:
+         * frames after 64 or 0.5 ms, sent ones after 128 or 1 ms, the rest
+         * one by one or 256 us. In dwords, and units of 8 us. */
+        unsigned vector = PeachMsiOther, batch = 1, us = 256;
+        if (r->kind == PeachSrngReoRx) { vector = PeachMsiRx; batch = 64; us = 500; }
+        if (r->kind == PeachSrngTxCompletion) { vector = PeachMsiTx; batch = 128; us = 1000; }
+        STRY(r, wr(r, r->base + 0x48, peach_msi_address));
+        STRY(r, wr(r, r->base + 0x50, vector));
+        STRY(r, wr(r, r->base + 0x4c, 1u << 8));
+        STRY(r, wr(r, r->base + 0x24, (us >> 3) << 16 | batch * r->dwords));
+    }
     /* WBM owns its idle list producer and consumer. Vendor HAL explicitly
      * forbids a remote pointer here because it destabilizes WBM. */
     PeachMhiDma pointer = r->source ? r->tail : r->head;
@@ -186,6 +199,11 @@ int peach_srng_push(PeachSrng *r, const void *descriptor, size_t n)
     r->wp = next;
     STRY(r, publish(r));
     return 0;
+}
+int peach_srng_waiting(const PeachSrng *r)
+{
+    return r && r->started && !r->source &&
+        *(const volatile uint32_t *)r->head.bytes != r->rp * r->dwords;
 }
 int peach_srng_pop(PeachSrng *r, void *descriptor, size_t n)
 {
