@@ -43,6 +43,7 @@ extern struct vc_info vinfo;            /* the boot framebuffer, as the text con
 #include "MiniIOSurface.h"
 #include "../../bsd/dev/board/half_core.h"
 #include "../../bsd/dev/board/comp_core.h"
+#include "../../bsd/dev/board/frame_core.h"
 
 extern "C" void hakios_tl(const char * format, ...) __printflike(1, 2);
 /* (direct display step 1: where a surface's pages are) */
@@ -93,6 +94,7 @@ enum {
 #define SWAP26_SHIFT            0x48                    /* ... with these fields that much further on */
 #define SWAP_LAYERS             4
 
+#define kFBNotifyFrameInfo      3
 #define kFBNotifyVSync          5
 #define kFBNotifyTypes          8
 #define kFBRefreshHz            60                      /* matches the 60 Hz hardware scanout left by DisplayDxe; overridable via fb_hz */
@@ -341,6 +343,25 @@ refreshHz(void)
 {
 	return gRefreshHz >= 1 && gRefreshHz <= 240 ? gRefreshHz : kFBRefreshHz;
 }
+/*
+ * Boot-arg fb_frameinfo=1 (2026-12-24; OFF by default): CoreAnimation is told when each picture was shown, by the panel's own clock
+ * (board/frame_core.h says why and from where). fb_frameinfo_lead_us=N (0 to 8000, default 5000): the time told is so much before
+ * the refresh that took the picture; the window server's heartbeat falls there. Off: no field is offered, as before.
+ */
+static TUNABLE(uint32_t, gFrameInfo, "fb_frameinfo", 0);
+static TUNABLE(uint32_t, gFrameInfoLeadUs, "fb_frameinfo_lead_us", FRAME_LEAD_US);
+extern "C" void hakios_dd_times(void);                 /* board/backlight.c */
+extern "C" bool hakios_dd_reading(bool flushed, struct frame_reading * reading);
+#define FRAME_CLIENTS           4
+#define FRAME_ASKED             8                       /* swaps whose requested time is kept */
+#define FRAME_SAY               1200                    /* pictures from one line of the log to the next */
+enum frame_end {
+	FRAME_LOST,                     /* never shown: given up */
+	FRAME_FLUSHED,                  /* the display took it with a flush (fb_direct, or the pipes back on the panel's memory) */
+	FRAME_COPIED,                   /* the CPU wrote it into the memory the display reads */
+	FRAME_ENDS
+};
+
 static inline uint32_t
 recStep(void)
 {
@@ -525,6 +546,8 @@ struct ColumnGroup {
 	uint32_t first;
 };
 
+class IOMobileFramebufferUserClient;
+
 class IOMobileFramebuffer : public IOService
 {
 	OSDeclareDefaultStructors(IOMobileFramebuffer);
@@ -679,6 +702,19 @@ public:
 	uint32_t        fScanCleanFrames, fStatScanLate, fStatScanFrames;
 	void scanCalibrate(void);
 	void record(MiniIOSurface * s);
+	/* fb_frameinfo: under fInfoLock, which is taken after fLock and before a client's own lock; NULL: off */
+	IOLock *        fInfoLock;
+	struct frame_clock fClock;
+	IOMobileFramebufferUserClient * fInfoClients[FRAME_CLIENTS];
+	struct {
+		uint32_t swap;
+		uint64_t time;                  /* continuous */
+	}               fAsked[FRAME_ASKED];
+	uint32_t        fStatInfo, fStatInfoEnds[FRAME_ENDS], fStatInfoExact, fStatInfoSent, fStatInfoUnsent;
+	void frameInfoStart(void);
+	bool frameInfoClient(IOMobileFramebufferUserClient * client, bool wanted);
+	void frameInfoAsked(uint32_t swap, uint64_t time);
+	void frameInfoDone(uint32_t swap, enum frame_end how, uint64_t ready);
 };
 
 OSDefineMetaClassAndStructors(IOMobileFramebuffer, IOService);
@@ -889,6 +925,9 @@ IOMobileFramebuffer::start(IOService * provider)
 	}
 	fLock = IOLockAlloc();
 	fSwapLock = IOLockAlloc();
+	if (gFrameInfo != 0) {
+		frameInfoStart();
+	}
 	if (kernel_thread_start(&IOMobileFramebuffer::presenterMain, this, &thread) != KERN_SUCCESS) {
 		IOLog("MiniIOMobileFramebuffer: no thread to put frames on the panel with\n");
 		return false;
@@ -2907,6 +2946,9 @@ IOMobileFramebuffer::present(const uint8_t * swap)
 			for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
 				MiniIOSurfaceDrop(replaced[layer]);
 			}
+			if (fInfoLock != NULL) {
+				frameInfoDone(swapWord(swap, SWAP_ID), FRAME_LOST, 0);
+			}
 			return;
 		}
 	}
@@ -3033,6 +3075,9 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			fStatLost++;
 			IOLockWakeup(fSwapLock, &fSwapsWaiting, true);
 			IOLockUnlock(fSwapLock);
+			if (fInfoLock != NULL) {
+				frameInfoDone(swapWord(swap, SWAP_ID), FRAME_LOST, 0);
+			}
 			return;
 		}
 	}
@@ -3432,6 +3477,9 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	IOLockUnlock(fSwapLock);
 	drawn = mach_absolute_time();
 	fStatCopying += drawn - composed;
+	if (fInfoLock != NULL) {
+		frameInfoDone(swapWord(swap, SWAP_ID), direct || undirect ? FRAME_FLUSHED : FRAME_COPIED, ready);
+	}
 	if (recorded != NULL) {
 		record(recorded);
 		mirrorOffer(recorded);          /* (12-09) the rear mirror */
@@ -3602,6 +3650,7 @@ class IOMobileFramebufferUserClient : public IOUserClient
 	uint64_t                fVSyncTime;             /* when the refresh being waited for is due */
 	bool                    fVSyncRunning;
 	bool                    fClosed;
+	uint32_t                fInfoMask;              /* fb_frameinfo: the fields asked for (selector 73) */
 
 	static void vsyncFired(thread_call_param_t self, thread_call_param_t unused);
 	void vsync(void);
@@ -3615,6 +3664,7 @@ public:
 	virtual IOReturn registerNotificationPort(mach_port_t port, UInt32 type, io_user_reference_t refCon) APPLE_KEXT_OVERRIDE;
 	virtual IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments * args,
 	    IOExternalMethodDispatch * dispatch, OSObject * target, void * reference) APPLE_KEXT_OVERRIDE;
+	bool frameInfo(uint32_t swap, const uint64_t values[FRAME_FIELDS]);
 private:
 	IOReturn method(uint32_t selector, IOExternalMethodArguments * args);
 };
@@ -3664,6 +3714,9 @@ IOMobileFramebufferUserClient::clientClose(void)
 	if (fVSyncCall != NULL) {
 		thread_call_cancel_wait(fVSyncCall);
 	}
+	if (fOwner != NULL && fOwner->fInfoLock != NULL) {
+		(void) fOwner->frameInfoClient(this, false);
+	}
 	if (!isInactive()) {
 		terminate();
 	}
@@ -3677,6 +3730,9 @@ IOMobileFramebufferUserClient::free(void)
 		thread_call_cancel_wait(fVSyncCall);
 		thread_call_free(fVSyncCall);
 		fVSyncCall = NULL;
+	}
+	if (fOwner != NULL && fOwner->fInfoLock != NULL) {
+		(void) fOwner->frameInfoClient(this, false);    /* (never closed: still not to be told anything from here on) */
 	}
 	for (unsigned i = 0; i < kFBNotifyTypes; i++) {
 		if (fPorts[i] != NULL) {
@@ -3806,6 +3862,132 @@ IOMobileFramebufferUserClient::vsync(void)
 	}
 }
 
+/* fb_frameinfo: one picture's times to this client. With the owner's fInfoLock held: the client is not freed meanwhile. */
+bool
+IOMobileFramebufferUserClient::frameInfo(uint32_t swap, const uint64_t values[FRAME_FIELDS])
+{
+	OSAsyncReference64 ref;
+	io_user_reference_t args[FRAME_MESSAGE_WORDS];
+	uint64_t words[FRAME_MESSAGE_WORDS];
+	unsigned count;
+	bool sent = false;
+
+	IOLockLock(fLock);
+	if (!fClosed && fCallbacks[kFBNotifyFrameInfo] != 0 && fPorts[kFBNotifyFrameInfo] != NULL &&
+	    (count = frame_message(fInfoMask, swap, values, words)) != 0) {
+		for (unsigned i = 0; i < count; i++) {
+			args[i] = words[i];
+		}
+		setAsyncReference64(ref, fPorts[kFBNotifyFrameInfo], fCallbacks[kFBNotifyFrameInfo], fRefcons[kFBNotifyFrameInfo], fTask);
+		/* (with the lock held, and dropped rather than waited for: see vsync()) */
+		sent = sendAsyncResult64WithOptions(ref, kIOReturnSuccess, args, count, kIOUserNotifyOptionCanDrop) == kIOReturnSuccess;
+	}
+	IOLockUnlock(fLock);
+	return sent;
+}
+
+void
+IOMobileFramebuffer::frameInfoStart(void)
+{
+	uint64_t second;
+
+	nanoseconds_to_absolutetime(NSEC_PER_SEC, &second);
+	frame_clock_init(&fClock, second, refreshHz(), gFrameInfoLeadUs);
+	hakios_dd_times();
+	fInfoLock = IOLockAlloc();
+	IOLog("MiniIOMobileFramebuffer: fb_frameinfo: %u fields offered, the time told %llu us before the refresh\n",
+	    fInfoLock != NULL ? FRAME_FIELDS : 0, micros(fClock.lead));
+}
+
+/* A client wants the times (true: it is on the list), or is going away: none is sent to it once this has returned. */
+bool
+IOMobileFramebuffer::frameInfoClient(IOMobileFramebufferUserClient * client, bool wanted)
+{
+	int room = -1;
+
+	IOLockLock(fInfoLock);
+	for (int i = 0; i < FRAME_CLIENTS; i++) {
+		if (fInfoClients[i] == client) {
+			fInfoClients[i] = NULL;
+		}
+		if (fInfoClients[i] == NULL && room < 0) {
+			room = i;
+		}
+	}
+	if (wanted && room >= 0) {
+		fInfoClients[room] = client;
+	}
+	IOLockUnlock(fInfoLock);
+	return !wanted || room >= 0;
+}
+
+/* SwapEnd: when the client means the swap to be seen (IOMobileFramebufferSwapSetTimestamp type 1, continuous time; 0: not said). */
+void
+IOMobileFramebuffer::frameInfoAsked(uint32_t swap, uint64_t time)
+{
+	IOLockLock(fInfoLock);
+	fAsked[swap % FRAME_ASKED].swap = swap;
+	fAsked[swap % FRAME_ASKED].time = frame_requested(time, mach_continuous_time(), fClock.hz);
+	IOLockUnlock(fInfoLock);
+}
+
+/*
+ * The swap is on the panel, or never will be. QuartzCore keeps a record of every swap until it hears of it or of a later one, so
+ * one that was lost is told as well, with the time of the picture that stays.
+ */
+void
+IOMobileFramebuffer::frameInfoDone(uint32_t swap, enum frame_end how, uint64_t ready)
+{
+	struct frame_reading reading;
+	const bool known = how != FRAME_LOST && hakios_dd_reading(how == FRAME_FLUSHED, &reading);
+	uint64_t values[FRAME_FIELDS], now, taken, shown, asked;
+	unsigned sent = 0, unsent = 0;
+	bool exact = false;
+
+	IOLockLock(fInfoLock);
+	now = mach_absolute_time();
+	taken = 0;
+	if (how == FRAME_FLUSHED) {
+		taken = known ? frame_taken(&fClock, &reading, &exact) : now;
+		taken = taken != 0 ? taken : now;               /* (a flush never seen taken) */
+	} else if (how == FRAME_COPIED) {
+		taken = frame_copied(&fClock, known ? &reading : NULL, now);
+	}
+	shown = taken != 0 ? frame_tell(&fClock, taken, now) : fClock.told != 0 ? fClock.told : now;
+	asked = fAsked[swap % FRAME_ASKED].swap == swap ? fAsked[swap % FRAME_ASKED].time : 0;
+	values[FRAME_PRESENTED] = absolutetime_to_continuoustime(shown);
+	values[FRAME_REQUESTED] = asked != 0 ? asked : values[FRAME_PRESENTED];
+	values[FRAME_FENCE] = ready != 0 ? absolutetime_to_continuoustime(ready) : values[FRAME_PRESENTED];
+	for (unsigned i = 0; i < FRAME_CLIENTS; i++) {
+		if (fInfoClients[i] != NULL) {
+			if (fInfoClients[i]->frameInfo(swap, values)) {
+				sent++;
+			} else {
+				unsent++;
+			}
+		}
+	}
+	fStatInfo++;
+	fStatInfoEnds[how]++;
+	fStatInfoExact += exact;
+	fStatInfoSent += sent;
+	fStatInfoUnsent += unsent;
+	if (gTouchLat) {
+		/* tl: fi ID how H exact E taken US told US asked US flushed US seen US period NS sent N */
+		hakios_tl("tl: fi %u how %u exact %u taken %llu told %llu asked %llu flushed %llu seen %llu period %llu sent %u\n", swap, how, exact,
+		    micros(taken), micros(shown), asked != 0 ? micros(continuoustime_to_absolutetime(asked)) : 0, known ? micros(reading.flushed) : 0,
+		    known ? micros(reading.seen) : 0, micros(fClock.period * 1000), sent);
+	}
+	if (fStatInfo == 60 || fStatInfo % FRAME_SAY == 0) {
+		IOLog("MiniIOMobileFramebuffer: fb_frameinfo: %u pictures: %u by a flush (%u of them exact by the panel's counter), %u copied, %u "
+		    "lost; %u messages sent, %u not; a refresh %llu ns; counter: vsync %#x init %#x start %#x count %#x\n", fStatInfo,
+		    fStatInfoEnds[FRAME_FLUSHED], fStatInfoExact, fStatInfoEnds[FRAME_COPIED], fStatInfoEnds[FRAME_LOST], fStatInfoSent,
+		    fStatInfoUnsent, micros(fClock.period * 1000), known ? reading.vsync : 0, known ? reading.init : 0, known ? reading.start : 0,
+		    known ? reading.count : 0);
+	}
+	IOLockUnlock(fInfoLock);
+}
+
 /*
  * A call made asynchronously hands over a send right to its wake port, which is the driver's once the call succeeds
  * (MIG takes it back only on an error). None of these calls keeps it -- the answers go to the notification ports -- so it
@@ -3920,6 +4102,12 @@ IOMobileFramebufferUserClient::method(uint32_t selector, IOExternalMethodArgumen
 			uint8_t old[SWAP_SIZE];
 
 			memcpy(old, (const uint8_t *) args->structureInput + SWAP26_SHIFT, SWAP_SIZE);
+			if (fOwner->fInfoLock != NULL) {
+				uint64_t time;
+
+				memcpy(&time, args->structureInput, sizeof(time));      /* (the request's first number) */
+				fOwner->frameInfoAsked(swapWord(old, SWAP_ID), time);
+			}
 			fOwner->present(old);
 			return kIOReturnSuccess;
 		}
@@ -3936,7 +4124,29 @@ IOMobileFramebufferUserClient::method(uint32_t selector, IOExternalMethodArgumen
 	case kFBMethodSwapCancel:
 	case kFBMethodSwapCancelAll:
 	case kFBMethodRequestPowerChange:
-	case kFBMethodChangeFrameInfo:
+		return kIOReturnSuccess;
+
+	case kFBMethodChangeFrameInfo:                  /* in: 3 (the notification's type), the fields wanted from now on */
+		if (fOwner->fInfoLock != NULL && args->scalarInputCount >= 2 && in[0] == kFBNotifyFrameInfo) {
+			const uint32_t mask = (uint32_t) in[1] & FRAME_FIELDS_ALL;
+			bool listed;
+
+			IOLockLock(fLock);
+			fInfoMask = mask;
+			IOLockUnlock(fLock);
+			listed = fOwner->frameInfoClient(this, mask != 0);
+			/* (closed meanwhile: clientClose() may have been through already) */
+			IOLockLock(fLock);
+			if (fClosed) {
+				listed = false;
+			}
+			IOLockUnlock(fLock);
+			if (!listed) {
+				(void) fOwner->frameInfoClient(this, false);
+			}
+			IOLog("MiniIOMobileFramebuffer: fb_frameinfo: pid %d wants the fields %#x (asked %#llx)%s\n", proc_selfpid(), mask, in[1],
+			    listed ? "" : ": no room");
+		}
 		return kIOReturnSuccess;
 
 	case kFBMethodNotifications:                    /* in: callback (0 = off), its argument, type, 0 */
@@ -3957,7 +4167,14 @@ IOMobileFramebufferUserClient::method(uint32_t selector, IOExternalMethodArgumen
 		IOLockUnlock(fLock);
 		return kIOReturnSuccess;
 
-	case kFBMethodSupportedFrameInfo:               /* in: type; out: how many, and their tags: none */
+	case kFBMethodSupportedFrameInfo:               /* in: which field; out: how many there are, 0; the field's name */
+		if (fOwner->fInfoLock != NULL && args->scalarInputCount >= 1 && args->scalarOutputCount >= 2 && args->structureOutput != NULL &&
+		    args->structureOutputSize >= FRAME_NAME_BYTES) {
+			bzero(args->structureOutput, args->structureOutputSize);
+			frame_supported(in[0], out, (char *) args->structureOutput);
+			args->scalarOutputCount = 2;
+			return kIOReturnSuccess;
+		}
 		if (args->scalarOutputCount >= 1) {
 			out[0] = 0;
 			args->scalarOutputCount = 1;

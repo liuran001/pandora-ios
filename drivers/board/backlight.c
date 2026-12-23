@@ -74,6 +74,7 @@
 #include "backlight_core.h"
 #include "colour_core.h"
 #include "half_core.h"
+#include "frame_core.h"
 #include "board.h"
 #include "log.h"
 
@@ -1109,6 +1110,67 @@ dd_map(const void *pixels, uint32_t bytes)
 	return iova;
 }
 
+/*
+ * (fb_frameinfo=1, 2026-12-24) When the last flush was taken, for telling CoreAnimation when its picture was shown (frame_core.h):
+ * the looks around it, and the interface's tear check counter just after. Only once hakios_dd_times() asked for it.
+ */
+static bool dd_timed;
+static struct frame_reading dd_reading;         /* (under dd_lock) */
+
+#define DD_TEAR_VSYNC           (0x18e000u + 0x288)     /* 19.2 MHz clocks a count */
+#define DD_TEAR_INIT            (0x18e000u + 0x294)     /* the count the panel's tick loads */
+#define DD_TEAR_COUNT           (0x18e000u + 0x298)
+#define DD_TEAR_START           (0x18e000u + 0x2a0)     /* the count a frame begins at */
+
+static void
+dd_read_counter(struct frame_reading *r)
+{
+	uint64_t quickest = ~0ull;
+
+	r->vsync = rd(dd.mdp + DD_TEAR_VSYNC);
+	r->init = rd(dd.mdp + DD_TEAR_INIT);
+	r->start = rd(dd.mdp + DD_TEAR_START);
+	/* (the count and the time belong together: of three readings the one least held up in between) */
+	for (unsigned i = 0; i < 3; i++) {
+		const uint64_t from = mach_absolute_time();
+		const uint32_t count = rd(dd.mdp + DD_TEAR_COUNT);
+		const uint64_t to = mach_absolute_time();
+
+		if (to - from < quickest) {
+			quickest = to - from;
+			r->count = count;
+			r->at = from + (to - from) / 2;
+		}
+	}
+}
+
+void hakios_dd_times(void);
+void
+hakios_dd_times(void)
+{
+	dd_timed = true;
+}
+
+/* the times of the last picture hakios_dd_show() showed (FLUSHED), or just the counter now; false: there are none to be had */
+bool hakios_dd_reading(bool flushed, struct frame_reading *reading);
+bool
+hakios_dd_reading(bool flushed, struct frame_reading *reading)
+{
+	bool known = false;
+
+	memset(reading, 0, sizeof(*reading));
+	lck_mtx_lock(&dd_lock);
+	if (dd_timed && flushed && dd_reading.flushed != 0) {
+		*reading = dd_reading;
+		known = true;
+	} else if (dd_timed && !flushed && dd.ready && dsi_reachable(false)) {
+		dd_read_counter(reading);
+		known = true;
+	}
+	lck_mtx_unlock(&dd_lock);
+	return known;
+}
+
 /* written into the pipes; then the flush, and the wait until the hardware has taken it (the next frame it starts) */
 static bool
 dd_flush_wait(void)
@@ -1119,10 +1181,23 @@ dd_flush_wait(void)
 
 	/* (a colour the hardware has not taken yet stays asked for) */
 	wr(ctl + 0x18, 1u << 0 | 1u << 1 | 1u << 17 | (rd(ctl + 0x18) & DD_FLUSH_DSPP));
+	if (dd_timed) {
+		memset(&dd_reading, 0, sizeof(dd_reading));
+		dd_reading.flushed = dd_reading.before = mach_absolute_time();
+	}
 	for (int us = 0; us < 25000; us += 100) {
+		const uint64_t look = dd_timed ? mach_absolute_time() : 0;
+
 		if ((rd(ctl + 0x18) & 3) == 0) {
 			dd.latched++;
+			if (dd_timed) {
+				dd_reading.seen = mach_absolute_time();
+				dd_read_counter(&dd_reading);
+			}
 			return true;
+		}
+		if (dd_timed) {
+			dd_reading.before = look;
 		}
 		delay(100);
 	}
@@ -1131,6 +1206,9 @@ dd_flush_wait(void)
 	for (int us = 0; us < 25000; us += 100) {
 		if ((rd(ctl + 0x18) & 3) == 0) {
 			dd.latched++;
+			if (dd_timed) {
+				dd_reading.seen = mach_absolute_time();         /* (started by hand: no tick of the panel's in it) */
+			}
 			return true;
 		}
 		delay(100);

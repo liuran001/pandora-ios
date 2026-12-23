@@ -72,6 +72,7 @@ static struct {
 	uint32_t shown[2][0x3000 / 4];  /* the pipes' registers at the last flush */
 	unsigned flushes, format_writes;
 	uint32_t panel_frames;
+	unsigned late, tear_reads;      /* a flush waits so many looks; how often the tear check's counter was read */
 } dd_model;
 
 static bool
@@ -262,6 +263,10 @@ hakios_test_rd(vm_offset_t a)
 		}
 	}
 	if (a >= MDP_BASE && a < MDP_BASE + sizeof(mdp.reg)) {
+		dd_model.tear_reads += a == MDP_BASE + 0x18e298;
+		if (dd_model.late != 0 && a == MDP_BASE + 0x1f018 && mdp.reg[0x1f018 / 4] != 0 && --dd_model.late == 0) {
+			mdp.reg[0x1f018 / 4] = 0;
+		}
 		return mdp.reg[(a - MDP_BASE) / 4];
 	}
 	if (a == DISPCC_BASE + c.gdsc_offset) {
@@ -358,7 +363,7 @@ hakios_test_wr(vm_offset_t a, uint32_t v)
 			for (unsigned p = 0; p < 2; p++) {
 				memcpy(dd_model.shown[p], &mdp.reg[VIG(p) / 4], sizeof(dd_model.shown[p]));
 			}
-			mdp.reg[at / 4] = 0;
+			mdp.reg[at / 4] = dd_model.late != 0 ? v : 0;
 			return;
 		}
 		if (dd_model.on && at == 0x1f01c) {
@@ -1265,6 +1270,33 @@ direct_as_before(void)
 	CHECK(m.errors == 0, "%s", m.error);
 }
 
+/* fb_frameinfo=1: the looks around a flush being taken, and the panel's counter after it; without, neither is there nor read */
+static void
+direct_times(void)
+{
+	struct frame_reading r;
+	uint64_t from;
+
+	direct_phone("backlight=2 bl_level=500");
+	mdp.reg[0x18e288 / 4] = 1u << 20 | 61;
+	mdp.reg[0x18e294 / 4] = 2622;
+	mdp.reg[0x18e298 / 4] = 2700;
+	mdp.reg[0x18e2a0 / 4] = 2650;
+	CHECK(hakios_dd_show(frame_8bit, FRAME_W, FRAME_H, 3264), "shown: %s", log_text);
+	CHECK(!hakios_dd_reading(true, &r) && !hakios_dd_reading(false, &r) && dd_model.tear_reads == 0, "%u reads", dd_model.tear_reads);
+	hakios_dd_times();
+	CHECK(!hakios_dd_reading(true, &r) && r.at == 0, "a flush from before it was asked for");
+	dd_model.late = 30;
+	from = mach_absolute_time();
+	CHECK(hakios_dd_show(frame_8bit, FRAME_W, FRAME_H, 3264), "shown: %s", log_text);
+	CHECK(hakios_dd_reading(true, &r) && r.flushed >= from && r.before > r.flushed && r.seen > r.before && r.at >= r.seen &&
+	    r.at <= mach_absolute_time(), "%llu: %llu %llu %llu %llu", (unsigned long long)from, (unsigned long long)r.flushed,
+	    (unsigned long long)r.before, (unsigned long long)r.seen, (unsigned long long)r.at);
+	CHECK((r.vsync & 0x7ffff) == 61 && r.init == 2622 && r.start == 2650 && r.count == 2700, "%u %u %u %u", r.vsync, r.init, r.start, r.count);
+	CHECK(hakios_dd_reading(false, &r) && r.flushed == 0 && r.seen == 0 && r.at != 0 && r.count == 2700, "the counter alone");
+	CHECK(m.errors == 0, "%s", m.error);
+}
+
 /* hdr=2: half floats, an 8-bit one between, half floats, and the framebuffer again, each in its own format from its flush on */
 static void
 half_frames(void)
@@ -1650,7 +1682,7 @@ main(int argc, char **argv)
 		{ "automatic_from_boot_arg", automatic_from_boot_arg }, { "soft_quiesce", soft_quiesce },
 		{ "colour", colour }, { "colour_shares", colour_shares }, { "colour_not_taken", colour_not_taken }, { "colour_turned_off", colour_turned_off },
 		{ "colour_other_board", colour_other_board },
-		{ "direct_as_before", direct_as_before }, { "half_frames", half_frames }, { "scan_slow", scan_slow }, { "half_edr", half_edr }, { "half_raw", half_raw },
+		{ "direct_as_before", direct_as_before }, { "direct_times", direct_times }, { "half_frames", half_frames }, { "scan_slow", scan_slow }, { "half_edr", half_edr }, { "half_raw", half_raw },
 		{ "half_not_kept", half_not_kept }, { "half_faults", half_faults }, { "half_stops", half_stops },
 		{ "half_flush_not_taken", half_flush_not_taken }, { "half_other_format", half_other_format },
 		{ "comp_blend_exact", comp_blend_exact }, { "comp_subrects", comp_subrects },
