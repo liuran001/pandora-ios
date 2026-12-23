@@ -43,6 +43,13 @@
  * launchd loop. Only values already in hakios_battery_state are reported; missing leaf keys fall back to NSNull in
  * the daemon. Adapted from iola1999/hackios-redmi-k90-annibale (docs/progress/2026-11-23-batteryintelligenced-smc.md,
  * commit 6df923a).
+ *
+ * Boot-arg batt_intel=2: the same and four more figures the gauge's reading does give, by the names 24A437's readers have:
+ * AppleRawBatteryVoltage (SpringBoard, Powerlog), VirtualTemperature (powerd, batteryintelligenced, BatteryAlgorithms: here
+ * the gauge's own temperature, the only one there is), UpdateTime (batteryintelligenced, Powerlog: the second of this
+ * reading, once the clock is set) and MaximumCapacityPercent (Powerlog: the learnt full charge over the designed one). After
+ * UniXNU-fuxi package/ShengBattery.cpp, commit 5e2dcc0 (MIT), without its serial, which is made up, and without BootVoltage,
+* which no reader was found for in 24A437 and nobody measured at the start. Nor is AtCriticalLevel said: the gauge gives no such level.
  */
 
 #include <IOKit/IOLib.h>
@@ -54,6 +61,7 @@
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSSymbol.h>
 #include <pexpert/pexpert.h>
+#include <kern/clock.h>
 #include <libkern/c++/OSString.h>
 #include <stdarg.h>
 
@@ -118,6 +126,7 @@ static HakiosBattery * battery;
 static AppleSmartBatteryPack * pack;
 static bool batt_intel;
 static bool batt_intel_checked;
+static bool batt_more;                  /* batt_intel=2 */
 
 static void
 put_number(OSDictionary * in, const char * key, long long value)
@@ -307,8 +316,32 @@ HakiosBattery::report(const struct hakios_battery_state * b)
 		batt_intel_checked = true;
 		/* Boot-arg batt_intel=1 (off without it): BatteryData/LifetimeData/ChargerData for batteryintelligenced. */
 		batt_intel = PE_parse_boot_argn("batt_intel", &wanted, sizeof(wanted)) && wanted != 0;
+		batt_more = batt_intel && wanted == 2;
 		if (batt_intel) {
 			say("HakiosBattery: batt_intel=1: publishing BatteryData/LifetimeData/ChargerData on IOPMPowerSource\n");
+		}
+		if (batt_more) {
+			say("HakiosBattery: batt_intel=2: and the raw voltage, the temperature, the time and the capacity left: "
+			    "%d mV, %d/100 C, %d of %d mAh\n", b->voltage_uv / 1000, b->temperature_hundredths, b->full_uah / 1000,
+			    b->design_uah / 1000);
+		}
+	}
+	if (batt_more) {
+		clock_sec_t now = 0;
+		clock_usec_t rest = 0;
+
+		if (b->voltage_uv > 0) {
+			number("AppleRawBatteryVoltage", b->voltage_uv / 1000);
+		}
+		number("VirtualTemperature", b->temperature_hundredths);
+		if (b->full_uah > 0 && b->design_uah > 0) {
+			long long left = ((long long) b->full_uah * 100 + b->design_uah / 2) / b->design_uah;
+
+			number("MaximumCapacityPercent", left > 100 ? 100 : left);
+		}
+		clock_get_calendar_microtime(&now, &rest);
+		if (now > 1700000000) {
+			number("UpdateTime", (long long) now);  /* (not the years of a clock nobody has set yet) */
 		}
 	}
 	if (batt_intel) {
