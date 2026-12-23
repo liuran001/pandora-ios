@@ -14,6 +14,7 @@
 #                descriptors, 4 unused shader stages, 8 red and blue of linear targets, 16 whole command buffers; 31 all),
 #                and mesa-dynamic-feedback.patch (32, OneiOS: a feedback loop turned on inside a pass; 63 all),
 #                off without it; test/split_test.c tries the last on the host
+#                Then mesa-gen8-pvtmem.patch: private memory for 32 waves a shader core, only with gpu8_ifpc=1 or tu_gen8=256
 #   Adreno740    https://github.com/UniXNU/Adreno740 at 6fa7bae (MIT): NativeAdrenoABI.h, the kernel interface's header
 # Built as upstream HakiOS builds Mesa for iOS 27 on Linux: LLVM's clang + ld64.lld with chained fixups, code for arm64
 # with the header then saying arm64e, signed with ldid.
@@ -26,7 +27,8 @@ MESA_PIN=85fda3b36405bcaea8bffc64aa4f2651dc90770d
 ABI_PIN=6fa7bae2a5b3b523e790eb3e0348af4d98969e4d
 G=$EXT/turnip
 MESA=$G/mesa; ABI=$G/Adreno740; B=$G/build
-ext_git https://gitlab.freedesktop.org/mesa/mesa.git $MESA_PIN "$MESA" "$HERE/mesa-85fda3b-popsicle.patch" "$HERE/mesa-gen8-fixes.patch" "$HERE/mesa-dynamic-feedback.patch"
+ext_git https://gitlab.freedesktop.org/mesa/mesa.git $MESA_PIN "$MESA" "$HERE/mesa-85fda3b-popsicle.patch" "$HERE/mesa-gen8-fixes.patch" "$HERE/mesa-dynamic-feedback.patch" \
+	"$HERE/mesa-gen8-pvtmem.patch"
 ext_git https://github.com/UniXNU/Adreno740.git $ABI_PIN "$ABI"
 ext_venv "$EXT/mesa-venv"
 mkdir -p "$B"

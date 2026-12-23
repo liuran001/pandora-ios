@@ -1,0 +1,62 @@
+Private memory for 32 waves a shader core on gen8, applied after mesa-gen8-fixes.patch: only with boot-arg gpu8_ifpc=1 (the GPU's cores
+lose power between frames), or with bit 256 of tu_gen8 (TU_GEN8_FIXES=256 in one process). Without either the size is the old one.
+From iola1999/hackios-xnu-userland 6467195, tools/mesa/rebase-26/0038-a830-private-memory-of-32-waves.patch, measured there on an
+Adreno 830; that an Adreno 840 needs it as well is a guess. Mesa's own code: MIT.
+
+diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.cc
+index 0f4f090..4cdd6ab 100644
+--- a/src/freedreno/vulkan/tu_shader.cc
++++ b/src/freedreno/vulkan/tu_shader.cc
+@@ -2862,6 +2862,43 @@ tu6_emit_variant(struct tu_cs *cs,
+    tu6_emit_xs_constants(cs, stage, xs, binary_iova);
+ }
+ 
++/* (hakios) Wave slots of a uSPTP are numbered 0 to 31, also when each holds a doubled wave of 128 fibers, and a wave's private memory is
++ * found by that number. While the shader cores stay on, only the first 16 seem to be given out on gen8, which is what
++ * info->fibers_per_sp has room for; after they have been without power (IFPC) higher ones are, and reach into the next uSPTP's
++ * memory and past the end of the last one's. Found on an Adreno 830 by HackiOS for the Redmi K90 Pro Max
++ * (iola1999/hackios-xnu-userland, tools/mesa/rebase-26/0038-a830-private-memory-of-32-waves.patch), which has 128 * 2 * 32 in the
++ * table; here only with boot-arg gpu8_ifpc=1, or bit 256 of tu_gen8. Read once: the size is the same for as long as the process lives.
++ */
++#ifdef __APPLE__
++#include <sys/sysctl.h>
++#endif
++#define TU_GEN8_PVTMEM_32_WAVES (1 << 8)
++
++static bool
++tu_pvtmem_of_32_waves(void)
++{
++   bool ifpc = false;
++#ifdef __APPLE__
++   char args[1024] = " ";
++   size_t size = sizeof(args) - 2;
++   if (sysctlbyname("kern.bootargs", args + 1, &size, NULL, 0) == 0) {
++      args[sizeof(args) - 1] = 0;
++      const char *value = strstr(args, " gpu8_ifpc=");
++      ifpc = value && strtoul(value + strlen(" gpu8_ifpc="), NULL, 0) != 0;
++   }
++#endif
++   return ifpc || (tu_gen8_fixes & TU_GEN8_PVTMEM_32_WAVES);
++}
++
++static uint32_t
++tu_pvtmem_fibers_per_sp(const struct tu_physical_device *pdev)
++{
++   static const bool wide = tu_pvtmem_of_32_waves();
++   const uint32_t fibers = pdev->info->fibers_per_sp;
++
++   return wide && pdev->info->chip >= 8 ? MAX2(fibers, 128 * 2 * 32) : fibers;
++}
++
+ static VkResult
+ tu_setup_pvtmem(struct tu_device *dev,
+                 struct tu_shader *shader,
+@@ -2900,7 +2937,7 @@ tu_setup_pvtmem(struct tu_device *dev,
+          util_next_power_of_two(align(pvtmem_bytes, 512));
+       pvtmem_bo->per_sp_size =
+          align(pvtmem_bo->per_fiber_size *
+-                  dev->physical_device->info->fibers_per_sp,
++                  tu_pvtmem_fibers_per_sp(dev->physical_device),
+                1 << 12);
+       uint32_t total_size =
+          dev->physical_device->info->num_sp_cores * pvtmem_bo->per_sp_size;
