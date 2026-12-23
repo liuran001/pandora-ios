@@ -249,40 +249,51 @@ static void (*old_should_auth)(id, SEL, id, BOOL, id);
 static void (*old_should_escrow)(id, SEL, id, BOOL, id);
 static void (*old_followup)(id, SEL, id, id);
 
-/* is this block one of the types it is about to be called with (class names in quotes left out)? */
+/* is this block one of the types it is about to be called with (quoted class names and stack offsets stripped)? */
 static bool
 block_is(id block, const char *types)
 {
 	static const char *(*signature)(const void *);
 	static dispatch_once_t once;
+	static atomic_flag told_nosig = ATOMIC_FLAG_INIT;
 	const char *have;
 	char plain[64];
 	size_t n = 0;
 	bool quoted = false;
 
+	if (block == nil) {
+		return false;
+	}
 	dispatch_once(&once, ^{
 		signature = (const char *(*)(const void *))dlsym(RTLD_DEFAULT, "_Block_signature");
 	});
-	have = block != nil && signature != NULL ? signature((__bridge const void *)block) : NULL;
-	if (have != NULL) {
-		for (; *have != '\0' && n < sizeof(plain) - 1; have++) {
-			if (*have == '"') {
-				quoted = !quoted;
-			} else if (!quoted) {
-				plain[n++] = *have;
-			}
+	have = signature != NULL ? signature((__bridge const void *)block) : NULL;
+	if (have == NULL) {
+		/* NSXPCConnection reply blocks sometimes omit BLOCK_HAS_SIGNATURE; put_in() already verified
+		 * the exact CDPDClientHandler selector and ObjC method encoding on 24A437. */
+		if (!atomic_flag_test_and_set(&told_nosig)) {
+			say("a completion had no block signature: proceeding on verified selector");
 		}
-		plain[n] = '\0';
-		if (strcmp(plain, types) == 0) {
-			return true;
+		return true;
+	}
+	for (; *have != '\0' && n < sizeof(plain) - 1; have++) {
+		if (*have == '"') {
+			quoted = !quoted;
+		} else if (!quoted && !(*have >= '0' && *have <= '9')) {
+			/* normalize BOOL ('B') and signed char ('c') */
+			plain[n++] = (*have == 'c') ? 'B' : *have;
 		}
 	}
-	say("a completion of an unknown kind: left to Apple's code");
+	plain[n] = '\0';
+	if (strcmp(plain, types) == 0) {
+		return true;
+	}
+	say("a completion of an unknown kind (%s != %s): left to Apple's code", plain, types);
 	return false;
 }
 
-#define TWO     "v20@?0B8@12"
-#define THREE   "v24@?0B8B12@16"
+#define TWO     "v@?B@"
+#define THREE   "v@?BB@"
 
 static void
 answer2(id block, const char *what, BOOL yes, NSError *error)
@@ -367,6 +378,15 @@ new_should_escrow(id self, SEL cmd, id context, BOOL cache, id completion)
 	answer2(completion, "escrow repair due", NO, nil);
 }
 
+static BOOL (*old_allow_enroll)(id, SEL);
+
+static BOOL
+new_allow_enroll(id self, SEL cmd)
+{
+	(void)self, (void)cmd;
+	return NO;
+}
+
 static void
 new_followup(id self, SEL cmd, id context, id completion)
 {
@@ -374,7 +394,7 @@ new_followup(id self, SEL cmd, id context, id completion)
 		old_followup(self, cmd, context, completion);
 		return;
 	}
-	answer2(completion, "follow-up in Settings", NO, cancelled());
+	answer2(completion, "follow-up in Settings", YES, nil);
 }
 
 /* ---- cloudd: no QUIC ---- */
@@ -434,6 +454,8 @@ static struct hook cdpd_hooks[] = {
 	CDP("shouldPerformSilentEscrowRecordRepairWithContext:usingCache:completion:", "Vv36@0:8@16B24@?28",
 	    new_should_escrow, old_should_escrow),
 	CDP("postFollowUpWithContext:completion:", "v32@0:8@16@?24", new_followup, old_followup),
+	{ "CDPDStateMachine", "shouldAllowCDPEnrollment", false, "B16@0:8", (IMP)new_allow_enroll, (IMP *)&old_allow_enroll,
+	  false },
 	{ 0 }
 };
 
