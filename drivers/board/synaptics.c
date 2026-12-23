@@ -38,6 +38,8 @@
 #include <vm/vm_kern.h>
 #include <vm/vm_kern_xnu.h>  /* xnu-12377: the KMA flags and kmem_alloc moved to the internal header */
 
+#include "touch_hold.h"
+
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
 extern kern_return_t thread_terminate(thread_t thread);
@@ -1447,6 +1449,9 @@ tcm_talk(void)
 static uint32_t touch_max_x = 1200, touch_max_y = 2608;
 static bool touch_down[TOUCH_FINGERS];
 static uint32_t touch_x[TOUCH_FINGERS], touch_y[TOUCH_FINGERS];
+static uint32_t touch_hold;             /* boot-arg touch_hold=1: a resting finger is told again (touch_hold.h) */
+static struct touch_hold holds[TOUCH_FINGERS];
+static uint64_t touch_now_ms(void);
 
 static uint32_t
 touch_scale(uint32_t v, uint32_t max)
@@ -1475,7 +1480,8 @@ touch_report(const uint8_t *data, uint32_t length, uint32_t *logged)
 			    o[1] | o[2] << 8, o[3] | o[4] << 8, kind, o[5] | o[6] << 8);
 			(*logged)++;
 		}
-		hakios_touch_post(touch_down[finger] ? HAKIOS_TOUCH_MOVE : HAKIOS_TOUCH_DOWN, finger, x, y);
+		hakios_touch_post(touch_down[finger] ? HAKIOS_TOUCH_MOVE : HAKIOS_TOUCH_DOWN, finger, touch_hold == 0 ? x :
+		    touch_hold_report(&holds[finger], !touch_down[finger], x, y, touch_now_ms()), y);
 		touch_down[finger] = true;
 		touch_x[finger] = x;
 		touch_y[finger] = y;
@@ -1526,10 +1532,29 @@ touch_let_go(uint32_t *released)
 	}
 }
 
+/* touch_hold=1: fingers that are down and of which the chip has said nothing for 16 ms */
+static void
+touch_hold_quiet(uint32_t *told)
+{
+	uint64_t now = touch_now_ms();
+	uint32_t x;
+
+	for (uint32_t f = 0; f < TOUCH_FINGERS; f++) {
+		if (touch_down[f] && touch_hold_due(&holds[f], now, &x)) {
+			hakios_touch_post(HAKIOS_TOUCH_MOVE, f, x, touch_y[f]);
+			if (*told < 5) {
+				hakios_say("syna: touch: hold: the chip is quiet with finger %u down: told again (%u so far, %u for equal "
+				    "reports)\n", f, holds[f].quiet, holds[f].equal);
+				(*told)++;
+			}
+		}
+	}
+}
+
 static void
 touch_thread(__unused void *arg, __unused wait_result_t wr)
 {
-	uint32_t len, logged = 0, reports = 0, failed = 0, released = 0, said_released = 0;
+	uint32_t len, logged = 0, reports = 0, failed = 0, released = 0, said_released = 0, said_hold = 0;
 	uint64_t last_report = 0;
 
 	hakios_say("syna: touch: running (screen %u x %u)\n", touch_max_x, touch_max_y);
@@ -1548,6 +1573,9 @@ touch_thread(__unused void *arg, __unused wait_result_t wr)
 			}
 		}
 		if (gpio_get(PIN_INT)) {
+			if (touch_hold != 0) {
+				touch_hold_quiet(&said_hold);
+			}
 			sleep_ms(2);
 			continue;
 		}
@@ -1557,6 +1585,10 @@ touch_thread(__unused void *arg, __unused wait_result_t wr)
 			touch_report(tcm_in + 4, len, &logged);
 			if (++reports == 1) {
 				hakios_say("syna: touch: first report\n");
+			}
+			if (touch_hold != 0 && reports % 5000 == 0) {
+				hakios_say("syna: touch: hold: %u reports; first finger: %u equal ones moved by a unit, told again %u times "
+				    "for a quiet chip\n", reports, holds[0].equal, holds[0].quiet);
 			}
 		} else if (code < 0) {
 			failed++;
@@ -1572,6 +1604,9 @@ touch_start(void)
 	uint8_t report;
 	thread_t thread;
 
+	if (PE_parse_boot_argn("touch_hold", &touch_hold, sizeof(touch_hold)) && touch_hold != 0) {
+		hakios_say("syna: touch: touch_hold=%u: a resting finger is told again every %u ms\n", touch_hold, TOUCH_HOLD_MS);
+	}
 	if (tcm_read(&len) != TCM_REPORT_IDENTIFY) {
 		hakios_say("syna: touch: no identify report after the reset\n");
 	}
