@@ -75,6 +75,8 @@ static bool g_apns_on = false;
 static bool g_is_akd = false;
 static bool g_is_apsd = false;
 static bool g_is_cloudd = false;
+static bool g_cloudd_persona_on = false;
+static bool g_is_passwords = false;
 static bool g_is_preferences = false;
 static bool g_is_accountsd = false;
 static bool g_is_store_proc = false;
@@ -138,6 +140,23 @@ hakios_boot_arg_one(const char *key)
 	}
 	for (const char *p = args; (p = strstr(p, key)) != NULL; p += klen) {
 		if ((p == args || p[-1] == ' ' || p[-1] == '\t') && p[klen] == '=' && p[klen + 1] == '1' &&
+		    (p[klen + 2] == '\0' || p[klen + 2] == ' ' || p[klen + 2] == '\t')) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool
+hakios_boot_arg_zero(const char *key)
+{
+	char args[1024] = { 0 };
+	size_t len = sizeof(args) - 1u, klen = strlen(key);
+	if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) != 0) {
+		return false;
+	}
+	for (const char *p = args; (p = strstr(p, key)) != NULL; p += klen) {
+		if ((p == args || p[-1] == ' ' || p[-1] == '\t') && p[klen] == '=' && p[klen + 1] == '0' &&
 		    (p[klen + 2] == '\0' || p[klen + 2] == ' ' || p[klen + 2] == '\t')) {
 			return true;
 		}
@@ -2592,6 +2611,172 @@ install_auth_hooks(void)
 	}
 }
 
+/* cloudd dual-persona normalization (AppleAuthStoreCompat, 5f35c8e). Only the legacy
+ * synthetic group persona is changed; the real Personal persona is resolved once and cached. */
+#define HAKIOS_LEGACY_PERSONA "11111111-1111-4111-8111-000000000501"
+#define HAKIOS_PERSONAL_PERSONA_FALLBACK "FEEDEEEE-DDDD-CCCC-BBBB-0000000001F5"
+
+static pthread_mutex_t g_persona_mu = PTHREAD_MUTEX_INITIALIZER;
+static char g_persona_id[64] = "";
+static NSUInteger g_persona_type = 0u;
+static bool g_persona_resolved = false;
+static _Thread_local int t_in_persona_resolve = 0;
+
+static bool
+hakios_is_legacy_persona(const char *s)
+{
+	return s != NULL && strlen(s) == sizeof(HAKIOS_LEGACY_PERSONA) - 1u &&
+	       strcasecmp(s, HAKIOS_LEGACY_PERSONA) == 0;
+}
+
+static NSString *
+hakios_real_personal_persona(NSUInteger *type_out)
+{
+	pthread_mutex_lock(&g_persona_mu);
+	bool ready = g_persona_resolved;
+	char cached[64];
+	strlcpy(cached, g_persona_id, sizeof(cached));
+	NSUInteger cached_type = g_persona_type;
+	pthread_mutex_unlock(&g_persona_mu);
+	if (ready && cached[0] != '\0') {
+		if (type_out != NULL) *type_out = cached_type;
+		return [NSString stringWithUTF8String:cached];
+	}
+	if (t_in_persona_resolve > 0) {
+		if (type_out != NULL) *type_out = 1u;
+		return @HAKIOS_PERSONAL_PERSONA_FALLBACK;
+	}
+
+	t_in_persona_resolve++;
+	NSString *found = nil;
+	NSUInteger found_type = 0u;
+	Class ckp = objc_getClass("CKPersona");
+	if (ckp != Nil) {
+		SEL sels[2] = { sel_registerName("launchPersona"), sel_registerName("currentPersona") };
+		for (size_t i = 0; i < 2 && found == nil; i++) {
+			if (![ckp respondsToSelector:sels[i]]) continue;
+			id p = ((id (*)(id, SEL))objc_msgSend)(ckp, sels[i]);
+			SEL idSel = sel_registerName("identifier");
+			if (p == nil || ![p respondsToSelector:idSel]) continue;
+			SEL dsSel = sel_registerName("isDataSeparated");
+			if ([p respondsToSelector:dsSel] &&
+			    ((NSInteger (*)(id, SEL))objc_msgSend)(p, dsSel) == 1) continue;
+			id pid = ((id (*)(id, SEL))objc_msgSend)(p, idSel);
+			if ([pid isKindOfClass:[NSString class]] && !hakios_is_legacy_persona([pid UTF8String]) &&
+			    [pid length] > 0) {
+				found = (NSString *)pid;
+				SEL typeSel = sel_registerName("type");
+				if ([p respondsToSelector:typeSel]) {
+					found_type = ((NSUInteger (*)(id, SEL))objc_msgSend)(p, typeSel);
+				}
+			}
+		}
+	}
+	if (found == nil) {
+		Class um = objc_getClass("UMUserPersonaAttributes");
+		SEL attrSel = sel_registerName("personaAttributesForPersonaType:");
+		if (um != Nil && [um respondsToSelector:attrSel]) {
+			id attrs = ((id (*)(id, SEL, NSUInteger))objc_msgSend)(um, attrSel, 0u);
+			SEL uniqSel = sel_registerName("userPersonaUniqueString");
+			id pid = [attrs respondsToSelector:uniqSel]
+			    ? ((id (*)(id, SEL))objc_msgSend)(attrs, uniqSel) : nil;
+			if ([pid isKindOfClass:[NSString class]] && [pid length] > 0 &&
+			    !hakios_is_legacy_persona([pid UTF8String])) {
+				found = (NSString *)pid;
+			}
+		}
+	}
+	t_in_persona_resolve--;
+
+	const char *final_id = (found != nil && found.UTF8String != NULL && found.UTF8String[0] != '\0')
+	    ? found.UTF8String : HAKIOS_PERSONAL_PERSONA_FALLBACK;
+	if (found_type == 0u) found_type = 1u;
+	pthread_mutex_lock(&g_persona_mu);
+	if (!g_persona_resolved) {
+		strlcpy(g_persona_id, final_id, sizeof(g_persona_id));
+		g_persona_type = found_type;
+		g_persona_resolved = true;
+	}
+	strlcpy(cached, g_persona_id, sizeof(cached));
+	cached_type = g_persona_type;
+	pthread_mutex_unlock(&g_persona_mu);
+	if (type_out != NULL) *type_out = cached_type;
+	return [NSString stringWithUTF8String:cached];
+}
+
+static NSString *
+hakios_normalize_persona(id value, NSUInteger *type_out)
+{
+	if (!g_cloudd_persona_on || ![value isKindOfClass:[NSString class]] ||
+	    !hakios_is_legacy_persona([(NSString *)value UTF8String])) {
+		return value;
+	}
+	return hakios_real_personal_persona(type_out);
+}
+
+static id (*orig_ckp_with_id)(id, SEL, NSString *, NSError *__autoreleasing *);
+static id
+hook_ckp_with_id(id self, SEL _cmd, NSString *identifier, NSError *__autoreleasing *error)
+{
+	id (*fn)(id, SEL, NSString *, NSError *__autoreleasing *) =
+	    __atomic_load_n(&orig_ckp_with_id, __ATOMIC_ACQUIRE);
+	return fn != NULL ? fn(self, _cmd, hakios_normalize_persona(identifier, NULL), error) : nil;
+}
+
+typedef id (*hakios_ckp_init_fn_t)(__attribute__((ns_consumed)) id, SEL, NSString *, NSUInteger)
+    __attribute__((ns_returns_retained));
+static hakios_ckp_init_fn_t orig_ckp_init;
+__attribute__((ns_returns_retained)) static id
+hook_ckp_init(__attribute__((ns_consumed)) id self, SEL _cmd, NSString *identifier, NSUInteger type)
+{
+	NSUInteger resolved = 0u;
+	NSString *eff = hakios_normalize_persona(identifier, &resolved);
+	if (eff != identifier && type == 0u && resolved != 0u) type = resolved;
+	hakios_ckp_init_fn_t fn = __atomic_load_n(&orig_ckp_init, __ATOMIC_ACQUIRE);
+	return fn != NULL ? fn(self, _cmd, eff, type) : nil;
+}
+
+static id (*orig_um_attrs)(id, SEL, NSString *);
+static id
+hook_um_attrs(id self, SEL _cmd, NSString *identifier)
+{
+	id (*fn)(id, SEL, NSString *) = __atomic_load_n(&orig_um_attrs, __ATOMIC_ACQUIRE);
+	return fn != NULL ? fn(self, _cmd, hakios_normalize_persona(identifier, NULL)) : nil;
+}
+
+static id (*orig_um_attrs_err)(id, SEL, NSString *, NSError *__autoreleasing *);
+static id
+hook_um_attrs_err(id self, SEL _cmd, NSString *identifier, NSError *__autoreleasing *error)
+{
+	id (*fn)(id, SEL, NSString *, NSError *__autoreleasing *) =
+	    __atomic_load_n(&orig_um_attrs_err, __ATOMIC_ACQUIRE);
+	return fn != NULL ? fn(self, _cmd, hakios_normalize_persona(identifier, NULL), error) : nil;
+}
+
+static id (*orig_ckd_primary)(id, SEL, NSString *);
+static id
+hook_ckd_primary(id self, SEL _cmd, NSString *identifier)
+{
+	id (*fn)(id, SEL, NSString *) = __atomic_load_n(&orig_ckd_primary, __ATOMIC_ACQUIRE);
+	return fn != NULL ? fn(self, _cmd, hakios_normalize_persona(identifier, NULL)) : nil;
+}
+
+static void
+install_cloudd_persona_hooks(void)
+{
+	if (!g_is_cloudd || !g_cloudd_persona_on) return;
+	(void)hakios_swizzle_method("CKPersona", "personaWithIdentifier:error:", true,
+	    (IMP)hook_ckp_with_id, (IMP *)&orig_ckp_with_id);
+	(void)hakios_swizzle_method("CKPersona", "initWithIdentifier:type:", false,
+	    (IMP)hook_ckp_init, (IMP *)&orig_ckp_init);
+	(void)hakios_swizzle_method("UMUserPersonaAttributes", "personaAttributesForPersonaUniqueString:",
+	    true, (IMP)hook_um_attrs, (IMP *)&orig_um_attrs);
+	(void)hakios_swizzle_method("UMUserPersonaAttributes", "personaAttributesForPersonaUniqueString:withError:",
+	    true, (IMP)hook_um_attrs_err, (IMP *)&orig_um_attrs_err);
+	(void)hakios_swizzle_method("CKDAccountStore", "primaryAccountWithPersonaIdentifier:", false,
+	    (IMP)hook_ckd_primary, (IMP *)&orig_ckd_primary);
+}
+
 /* ============================================================================
  * Module 4: cloudd *.icloud.com Header Alignment & icloud-content.com H3 Guard
  * ============================================================================ */
@@ -3879,6 +4064,9 @@ hakios_install_active_hooks(void)
 	if (g_is_cloudd && g_icloud_on) {
 		install_cloudd_hooks();
 	}
+	if (g_is_cloudd && g_cloudd_persona_on) {
+		install_cloudd_persona_hooks();
+	}
 	if (g_is_apsd && g_apns_on) {
 		install_apsd_hooks();
 	}
@@ -3918,6 +4106,8 @@ hakios_apple_auth_hooks_init(void)
 	bool master = hakios_boot_arg_one("apple_auth") ||
 	              hakios_file_exists_nofollow(HAKIOS_AUTH_ENABLE_PATH);
 	g_icloud_on = master || hakios_boot_arg_one("apple_icloud");
+	g_cloudd_persona_on = !hakios_boot_arg_zero("apple_cloudd_persona") &&
+	                      (g_icloud_on || hakios_boot_arg_one("apple_cloudd_persona"));
 	g_apns_on = master || hakios_boot_arg_one("apple_apns") ||
 	            hakios_file_exists_nofollow(HAKIOS_AUTH_APNS_P12_PRIMARY) ||
 	            hakios_file_exists_nofollow(HAKIOS_AUTH_APNS_P12_FALLBACK);
@@ -3925,6 +4115,7 @@ hakios_apple_auth_hooks_init(void)
 	g_is_akd = (strcmp(g_proc, "akd") == 0);
 	g_is_apsd = (strcmp(g_proc, "apsd") == 0);
 	g_is_cloudd = (strcmp(g_proc, "cloudd") == 0);
+	g_is_passwords = (strcmp(g_proc, "Passwords") == 0);
 	g_is_preferences = (strcmp(g_proc, "Preferences") == 0);
 	g_is_accountsd = (strcmp(g_proc, "accountsd") == 0);
 	g_is_store_proc = (strcmp(g_proc, "AppStore") == 0 ||
@@ -3940,7 +4131,7 @@ hakios_apple_auth_hooks_init(void)
 	                          strcmp(g_proc, "ind") == 0 ||
 	                          strcmp(g_proc, "familycircled") == 0;
 
-	bool kc_target = g_is_icloud_auth_client || g_is_cloudd || g_is_store_proc ||
+	bool kc_target = g_is_icloud_auth_client || g_is_cloudd || g_is_store_proc || g_is_passwords ||
 	                 strcmp(g_proc, "cdpd") == 0 ||
 	                 strcmp(g_proc, "bird") == 0 ||
 	                 strcmp(g_proc, "cloudphotod") == 0 ||
@@ -3956,16 +4147,17 @@ hakios_apple_auth_hooks_init(void)
 	g_needs_kc_interpose = (g_is_apsd && g_apns_on) ||
 	                       (kc_target && (g_icloud_on || hakios_boot_arg_one("apple_kc")));
 
-	if (!g_icloud_on && !g_apns_on && !g_needs_kc_interpose) {
+	if (!g_icloud_on && !g_apns_on && !g_needs_kc_interpose && !g_cloudd_persona_on) {
 		return;
 	}
-	hakios_say("active icloud=%d apns=%d kc=%d", g_icloud_on ? 1 : 0, g_apns_on ? 1 : 0, g_needs_kc_interpose ? 1 : 0);
+	hakios_say("active icloud=%d apns=%d kc=%d persona=%d", g_icloud_on ? 1 : 0,
+	    g_apns_on ? 1 : 0, g_needs_kc_interpose ? 1 : 0, g_cloudd_persona_on ? 1 : 0);
 
 	if (g_icloud_on && (g_is_preferences || g_is_accountsd || strcmp(g_proc, "amsengagementd") == 0)) {
 		hakios_install_fairplayd_guard();
 	}
 	hakios_install_active_hooks();
-	if ((g_is_cloudd && g_icloud_on) || (g_is_apsd && g_apns_on) ||
+	if ((g_is_cloudd && (g_icloud_on || g_cloudd_persona_on)) || (g_is_apsd && g_apns_on) ||
 	    ((g_is_icloud_auth_client || g_is_store_proc) && g_icloud_on)) {
 		__atomic_store_n(&g_in_add_image, 1, __ATOMIC_RELEASE);
 		_dyld_register_func_for_add_image(hakios_image_added);
