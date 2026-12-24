@@ -66,6 +66,18 @@ class Sets(unittest.TestCase):
         self.assertIn("batt_intel=2", self.line("set=main,new")[1])
         self.assertIn("dual_sim=1", self.line("set=none,main")[0])
 
+    def test_next(self):
+        seen, quiet = self.line("set=main,next")
+        self.assertIn("tap_wake=1", seen)
+        self.assertIn("wifi_sae=1", quiet)
+        self.assertNotIn("irq_ipcc=1", quiet)
+        seen, quiet = self.line("set=main,new,next")
+        self.assertIn("tap_wake=1", seen)
+        self.assertIn("irq_ipcc=1", quiet)
+        self.assertIn("bt_irq=1", quiet)
+        for key in ("usb=1", "iris_enc=1"):
+            self.assertNotIn(key, seen + quiet)
+
     def test_the_line_wins(self):
         seen, quiet = self.line("set=main,new irq_ipcc=0 m2v_ordered=0")
         self.assertIn("irq_ipcc=0", seen)
@@ -73,7 +85,7 @@ class Sets(unittest.TestCase):
         self.assertNotIn("m2v_ordered=1", seen)
 
     def test_the_longest(self):
-        self.line("set=main,new " + "a" * 480 + "=1")
+        self.line("set=main,new,next " + "a" * 470 + "=1")
 
     def test_another_board(self):
         self.assertNotIn("irq_ipcc=1", self.line("set=main,new", "popsicle")[1])

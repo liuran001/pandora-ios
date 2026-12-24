@@ -2401,7 +2401,7 @@ diff --git a/osfmk/prng/prng_random.c b/osfmk/prng/prng_random.c
 diff --git a/pexpert/arm/pe_bootargs.c b/pexpert/arm/pe_bootargs.c
 --- a/pexpert/arm/pe_bootargs.c
 +++ b/pexpert/arm/pe_bootargs.c
-@@ -3,10 +3,184 @@
+@@ -3,10 +3,187 @@
   */
  #include <pexpert/pexpert.h>
  #include <pexpert/boot.h>
@@ -2446,6 +2446,8 @@ diff --git a/pexpert/arm/pe_bootargs.c b/pexpert/arm/pe_bootargs.c
 +	 */
 +	{ "pandora", "calm", false, "ls_keep=1" },
 +	{ "pandora", "new", false, "ls_keep=1 m2v_memoryless=1 m2v_ordered=1 motion_fusion=1" },
++	/* (the same day's second half; without usb= and iris_enc=, which wake hardware nobody has woken yet) */
++	{ "pandora", "next", false, "tap_wake=1" },
 +	{ "popsicle", NULL, false,
 +	  "gpu=1 metal=1 metal_m2v=1 fb_double=1 fbscale=2 backlight=2 backlight_dma=1 vbat=1 wifi=0 park_small=0 "
 +	  "gpu8_speed=14 adsp=1 spk=1 adsp_mic_ios=1 haptic=5 sensors=0 touchscreen=1 battery=0 launchd_unsecure_cache=1 "
@@ -2462,6 +2464,7 @@ diff --git a/pexpert/arm/pe_bootargs.c b/pexpert/arm/pe_bootargs.c
 +	{ "pandora", "new", true,
 +	  "irq_ipcc=1 wifi_evfilter=1 delay_spin_us=12 fb_frameinfo=1 mic_prm_awake=1 wi_tg_release=1 vm_ungobble=1 "
 +	  "fb_swapwait=1 wifi_irq=1 wifi_scan_fast=1 wifi_ioc_more=1 audio_receiver=1 touch_hold=1 batt_intel=2" },
++	{ "pandora", "next", true, "prime_rest=1 ddr_follow=2 vote_census=1 bt_irq=1 wifi_sae=1" },
 +	{ "pandora", "main", true,
 +	  "haptic_brake=0 voice_rx=1 soccp=2 gauge=1 th_gclear=770 cx_idle=1 idle_scan=1 promotion=1 cpu_ease=1 gpu8_ease=1 "
 +	  "spk_nap=1 cam8_lazy=1 fb_comp=1 shutdown_guard=1 ipa_v55_fix=1 necp_signid=1 batt_intel=1 user-ssbs=1" },
