@@ -110,6 +110,11 @@ static bool g_passd_active = false;
 static bool g_ne_vpn_on = false;
 static bool g_is_icloud_auth_client = false;
 static bool g_needs_kc_interpose = false;
+static bool g_store_variant_b_on = false;
+static bool g_installd_fp_on = false;
+
+void hakios_install_store_variant_b(void);
+void hakios_install_installd_fp(void);
 
 static int64_t
 hakios_monotonic_ms(void)
@@ -4803,6 +4808,12 @@ hakios_install_active_hooks(void)
 	if (g_ne_vpn_on) {
 		install_nehelper_hooks();
 	}
+	if (g_store_variant_b_on) {
+		hakios_install_store_variant_b();
+	}
+	if (g_installd_fp_on) {
+		hakios_install_installd_fp();
+	}
 	pthread_mutex_unlock(&g_hook_mu);
 }
 
@@ -4864,6 +4875,10 @@ hakios_apple_auth_hooks_init(void)
 		    S_ISREG(ne_st.st_mode) && ne_st.st_uid == 0 && (ne_st.st_mode & 0022) == 0;
 		g_ne_vpn_on = hakios_boot_arg_one("apple_ne_vpn") || sentinel;
 	}
+	bool variant_b = hakios_boot_arg_one("store_variant_b");
+	g_store_variant_b_on = variant_b && strcmp(g_proc, "appstored") == 0;
+	g_installd_fp_on = variant_b &&
+	    (strcmp(g_proc, "installd") == 0 || strcmp(g_proc, "installcoordinationd") == 0);
 	g_is_icloud_auth_client = g_is_akd ||
 	                          g_is_accountsd ||
 	                          strcmp(g_proc, "appleaccountd") == 0 ||
@@ -4889,7 +4904,7 @@ hakios_apple_auth_hooks_init(void)
 
 	if (!g_icloud_on && !g_apns_on && !g_needs_kc_interpose && !g_cloudd_persona_on &&
 	    !g_fp_active && !g_passd_active && !g_ne_vpn_on &&
-	    !(g_is_icloud_auth_client && g_nac_local_on)) {
+	    !g_store_variant_b_on && !g_installd_fp_on && !(g_is_icloud_auth_client && g_nac_local_on)) {
 		return;
 	}
 	hakios_say("active icloud=%d apns=%d kc=%d persona=%d", g_icloud_on ? 1 : 0,
@@ -4901,7 +4916,8 @@ hakios_apple_auth_hooks_init(void)
 	hakios_install_active_hooks();
 	if ((g_is_cloudd && (g_icloud_on || g_cloudd_persona_on)) || (g_is_apsd && g_apns_on) ||
 	    ((g_is_icloud_auth_client || g_is_store_proc) && g_icloud_on) ||
-	    (g_is_icloud_auth_client && g_nac_local_on) || g_fp_active || g_passd_active || g_ne_vpn_on) {
+	    (g_is_icloud_auth_client && g_nac_local_on) || g_fp_active || g_passd_active || g_ne_vpn_on ||
+	    g_store_variant_b_on || g_installd_fp_on) {
 		__atomic_store_n(&g_in_add_image, 1, __ATOMIC_RELEASE);
 		_dyld_register_func_for_add_image(hakios_image_added);
 		__atomic_store_n(&g_in_add_image, 0, __ATOMIC_RELEASE);
