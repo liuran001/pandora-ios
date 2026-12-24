@@ -1153,6 +1153,15 @@ camcc_pll0(void)
 	}
 	say("camcc PLL0 before: mode %#x opmode %#x L %#x alpha %#x user %#x\n", rd(p + PLL_MODE), rd(p + PLL_OPMODE),
 	    rd(p + PLL_L), rd(p + PLL_ALPHA), rd(p + PLL_USER_CTL));
+	if (rd(p + PLL_MODE) & PLL_RESET_N) {
+		/*
+		 * Stopped but not in reset (left so by whoever ran it before: we never stop it): set up in that state an OPP port measured
+		 * its sensors 4.9 % too fast (UniXNU-iceland's icecam_pllreset, S18-CAM; the method only). Into reset first.
+		 */
+		wr(p + PLL_MODE, rd(p + PLL_MODE) & ~(PLL_OUTCTRL | PLL_RESET_N));
+		us(10);
+		say("camcc PLL0 was stopped out of reset: into reset before it is set up: mode %#x\n", rd(p + PLL_MODE));
+	}
 	wr(p + PLL_L, 0x3e | 0x48u << 16);      /* L 0x3e, cal_l 0x48 */
 	wr(p + PLL_ALPHA, 0x8000);
 	wr(p + PLL_CONFIG_CTL, 0x25c400e7);
