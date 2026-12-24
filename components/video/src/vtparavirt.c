@@ -40,6 +40,10 @@
  * from the start is one the hardware does not take; one whose hardware fails goes on in FFmpeg, from the samples kept since the
  * last key frame. Each session's line says which it is. Without the device, or with /private/var/tmp/vtpv-iris-off, it is
  * FFmpeg alone, as before.
+ * (2026-12-24) And its video encoder (iris_enc=1: H.264; iris_enc=2: HEVC too, which has no other; iris_encoder.c), asked first
+ * in the same way: pictures go into its buffers by the kernel's copy, and the session's thread takes the coded ones out as they
+ * come. An H.264 session whose hardware fails goes on in openh264, from the pictures not out yet; an HEVC session's then fail.
+ * The software alone with /private/var/tmp/vtpv-iris-enc-off (or without the boot-arg).
  * Off with /private/var/tmp/vtpv-off (VideoToolbox then keeps its own decoders and ours registered by videodec.c).
  * Log: "hakios: video: paravirtual ..." on /dev/console.
  */
@@ -66,6 +70,7 @@
 #include <wels/codec_api.h>
 
 #include "iris_decoder.h"
+#include "iris_encoder.h"
 #include "../../../userland/userland/src/board/iris.h"
 
 void vtpv_say(const char *format, ...) __attribute__((format(printf, 1, 2)));   /* videodec.c's console line */
@@ -309,6 +314,8 @@ struct item {
 	/* a frame to encode: its picture, its pixel buffer's UUID, its times (CMTime as the 'para' has it, big endian) */
 	IOSurfaceRef surface;
 	uint8_t uuid[16], pts[24], duration[24];
+	bool key;               /* a key frame was asked for */
+	uint64_t given;         /* when the hardware got it (us) */
 };
 
 #define PENDING_MAX 16
@@ -350,15 +357,24 @@ struct session {
 	bool encoder, described;
 	ISVCEncoder *h264;
 	uint8_t *yuv;
-	uint8_t sps[256], pps[256];
-	uint32_t sps_size, pps_size;
+	uint8_t vps[256], sps[256], pps[256];
+	uint32_t vps_size, sps_size, pps_size;
 	uint32_t source_format;
 	uint64_t encode_us, bytes_out;
 	/* what the guest asked for with eset (0: not asked); kept over teardown; changes after the start are taken by the
 	 * worker before its next frame (settings_changed) */
-	int want_bitrate, want_key_interval;
+	int want_bitrate, want_key_interval, want_profile;
 	float want_fps, want_key_seconds;
 	volatile bool settings_changed;
+	/* the hardware's encoder while the session has it, the frames it has not given back yet (oldest first), when it last did
+	 * something, and a picture made NV12 for it */
+	bool hardware;
+	struct iris_encoder *coder;
+	struct item *coding, **coding_end;
+	unsigned ncoding;
+	uint64_t coder_heard;
+	bool coder_ending;
+	uint8_t *nv12;
 };
 
 static pthread_mutex_t sessions_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -987,7 +1003,20 @@ teardown(struct session *s)
 		}
 	}
 	s->npending = 0;
-	bool hardware = s->hw != NULL;
+	for (struct item *it = s->coding, *next; it != NULL; it = next) {
+		next = it->next;
+		CFRelease(it->surface);
+		free(it);
+	}
+	s->coding = NULL;
+	s->coding_end = &s->coding;
+	s->ncoding = 0;
+	bool hardware = s->hw != NULL || s->coder != NULL;
+	iris_encoder_close(s->coder);
+	s->coder = NULL;
+	s->hardware = false;
+	free(s->nv12);
+	s->nv12 = NULL;
 	iris_decoder_close(s->hw);
 	s->hw = NULL;
 	iris_history_clear(&s->kept);
@@ -1013,7 +1042,8 @@ teardown(struct session *s)
 	s->yuv = NULL;
 	s->stopping = false;
 	if (s->frames_in && s->encoder) {
-		vtpv_say("paravirtual: encoder session ended: %llu frames in, %llu out, %llu dropped, %llu ms each, %llu KB/frame",
+		vtpv_say("paravirtual: encoder session ended%s: %llu frames in, %llu out, %llu dropped, %llu ms each, %llu KB/frame",
+		    hardware ? " (the hardware's)" : "",
 		    (unsigned long long)s->frames_in, (unsigned long long)s->frames_out, (unsigned long long)s->frames_dropped,
 		    (unsigned long long)(s->frames_out ? s->encode_us / s->frames_out / 1000 : 0),
 		    (unsigned long long)(s->frames_out ? s->bytes_out / s->frames_out / 1024 : 0));
@@ -1024,7 +1054,7 @@ teardown(struct session *s)
 	s->frames_in = s->frames_out = s->frames_dropped = s->encode_us = s->bytes_out = 0;
 }
 
-/* ---- the encoder (openh264) */
+/* ---- the encoder (openh264, or the hardware's) */
 #define GUEST_MESSAGE_MAX 16384
 
 static CFNumberRef number(int64_t v);
@@ -1118,7 +1148,7 @@ tiny_plist(uint8_t *out, uint32_t capacity, char kind, const void *data, uint32_
 static void
 plist_leaf(struct atoms *a, uint32_t type, char kind, const void *data, uint32_t n)
 {
-	uint8_t buffer[512];
+	uint8_t buffer[1152];   /* (a configuration record is 1024 at most) */
 	uint32_t size = tiny_plist(buffer, sizeof(buffer), kind, data, n);
 
 	a_leaf(a, type, size ? buffer : NULL, size);
@@ -1163,29 +1193,39 @@ avc_record(const struct session *s, uint8_t *out, uint32_t capacity)
 	return at;
 }
 
-/* Efds: the guest makes the stream's format description from the avcC, and answers */
+static bool hevc_encoder(const struct session *s) { return s->codec == CC('h', 'v', 'c', '1'); }
+
+/* the stream's configuration record: avcC, or hvcC */
+static uint32_t
+stream_record(const struct session *s, uint8_t *out, uint32_t capacity)
+{
+	return hevc_encoder(s) ? iris_hevc_record(s->vps, s->vps_size, s->sps, s->sps_size, s->pps, s->pps_size, out, capacity) :
+	    avc_record(s, out, capacity);
+}
+
+/* Efds: the guest makes the stream's format description from the record, and answers */
 static bool
 describe_to_guest(struct session *s)
 {
 	uint8_t record[1024];
-	uint32_t record_size = avc_record(s, record, sizeof(record));
+	uint32_t record_size = stream_record(s, record, sizeof(record));
 
 	if (record_size == 0) {
 		vtpv_say("paravirtual encoder: no parameter sets to describe (SPS %u, PPS %u bytes)", s->sps_size, s->pps_size);
 		return false;
 	}
 	CFDataRef avcc = CFDataCreate(NULL, record, record_size);
-	const void *ak[] = { CFSTR("avcC") };
+	const void *ak[] = { hevc_encoder(s) ? CFSTR("hvcC") : CFSTR("avcC") };
 	const void *av[] = { avcc };
 	CFDictionaryRef atoms = CFDictionaryCreate(NULL, ak, av, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
 	const void *ek[] = { CFSTR("FormatName"), CFSTR("SampleDescriptionExtensionAtoms") };
-	const void *ev[] = { CFSTR("H.264"), atoms };
+	const void *ev[] = { hevc_encoder(s) ? CFSTR("HEVC") : CFSTR("H.264"), atoms };
 	CFDictionaryRef extensions = CFDictionaryCreate(NULL, ek, ev, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
 	struct writer w = { 0 };
 	uint64_t id = ++s->next_request;
 
 	w_header(&w, CC('E', 'f', 'd', 's'), FLAG_HOST_REQUEST, s->uuid, id);
-	w_s32(&w, CC(',', 'c', 'o', 'd'), (int32_t)CC('a', 'v', 'c', '1'));
+	w_s32(&w, CC(',', 'c', 'o', 'd'), (int32_t)s->codec);
 	w_s32(&w, CC(',', 'w', 'd', 't'), s->width);
 	w_s32(&w, CC(',', 'h', 'g', 't'), s->height);
 	w_plist(&w, CC(',', 'e', 'x', 't'), extensions);
@@ -1212,10 +1252,10 @@ emit_encoded(struct session *s, const struct item *f, const uint8_t *data, uint3
 	if (data != NULL) {
 		struct atoms a = { sbuf, 0, capacity, true };
 		uint8_t pts[24], duration[24], timing[72] = { 0 };
-		uint32_t one = 1, media = CC('v', 'i', 'd', 'e'), codec = CC('a', 'v', 'c', '1');
+		uint32_t one = 1, media = CC('v', 'i', 'd', 'e'), codec = s->codec;
 		int32_t dimensions[2] = { s->width, s->height };
 		uint8_t record[1024];
-		uint32_t record_size = avc_record(s, record, sizeof(record));
+		uint32_t record_size = stream_record(s, record, sizeof(record));
 		uint32_t top = a_begin(&a, CC('s', 'b', 'u', 'f'));
 
 		cmtime_little(f->pts, pts);
@@ -1237,7 +1277,7 @@ emit_encoded(struct session *s, const struct item *f, const uint8_t *data, uint3
 		string_key(&a, "SampleDescriptionExtensionAtoms");
 		uint32_t atoms = a_begin(&a, CC('d', 'i', 'c', 't'));
 		uint32_t atom_entry = a_begin(&a, CC('k', 'e', 'y', 'v'));
-		string_key(&a, "avcC");
+		string_key(&a, hevc_encoder(s) ? "hvcC" : "avcC");
 		plist_leaf(&a, CC('d', 'a', 't', 'v'), 'd', record, record_size);
 		a_end(&a, atom_entry);
 		a_end(&a, atoms);
@@ -1377,22 +1417,86 @@ picture_in(struct session *s, IOSurfaceRef surface)
 	return done;
 }
 
-/* openh264's Annex B output: the parameter sets kept (Efds when new), the picture's NAL units length-prefixed */
+/* a coded picture being put together from its NAL units: the parameter sets kept (Efds when new), the rest length-prefixed */
+struct coded_picture { uint8_t *data; uint32_t size, room; bool picture, key; };
+
+static void
+coded_unit(struct session *s, struct coded_picture *c, const uint8_t *nal, uint32_t n)
+{
+	bool hevc = hevc_encoder(s), slice, skipped;
+	unsigned type;
+	uint8_t *set;
+	uint32_t *set_size;
+
+	if (n < (hevc ? 3u : 1u)) {
+		return;
+	}
+	if (hevc) {
+		type = nal[0] >> 1 & 0x3f;
+		set = type == 32 ? s->vps : type == 33 ? s->sps : type == 34 ? s->pps : NULL;
+		set_size = type == 32 ? &s->vps_size : type == 33 ? &s->sps_size : &s->pps_size;
+		slice = type < 32;
+		skipped = type >= 35;                   /* access unit delimiters, ends, filler, SEI */
+		c->key |= type >= 16 && type <= 21;
+	} else {
+		type = nal[0] & 0x1f;
+		set = type == 7 ? s->sps : type == 8 ? s->pps : NULL;
+		set_size = type == 7 ? &s->sps_size : &s->pps_size;
+		slice = type >= 1 && type <= 5;
+		skipped = type == 9 || type == 6 || type == 14;         /* access unit delimiters, SEI, prefix NAL units */
+		c->key |= type == 5;
+	}
+	if (set != NULL) {
+		if (n <= 256 && (n != *set_size || memcmp(set, nal, n) != 0)) {
+			memcpy(set, nal, n);
+			*set_size = n;
+			s->described = false;
+		}
+		return;
+	}
+	if (skipped || c->room - c->size < 4 + n) {
+		return;
+	}
+	c->picture |= slice;
+	put32(c->data + c->size, n);
+	memcpy(c->data + c->size + 4, nal, n);
+	c->size += 4 + n;
+}
+
+/* the picture whole: to the guest */
+static void
+coded_done(struct session *s, const struct item *f, struct coded_picture *c)
+{
+	if (c->picture && !s->described) {
+		s->described = describe_to_guest(s);
+	}
+	if (c->picture && s->described) {
+		emit_encoded(s, f, c->data, c->size, c->key, 0);
+		if (s->frames_out++ == 0) {
+			vtpv_say("paravirtual encoder: first frame %dx%d, %u bytes%s%s", s->width, s->height, c->size, c->key ? " (key)" : "",
+			    s->coder != NULL ? ", the hardware's" : "");
+		}
+		s->bytes_out += c->size;
+	} else {
+		emit_encoded(s, f, NULL, 0, false, 0);
+		s->frames_dropped++;
+	}
+	free(c->data);
+}
+
+/* openh264's Annex B output, NAL unit by NAL unit */
 static void
 hand_over_coded(struct session *s, const struct item *f, const SFrameBSInfo *info)
 {
-	uint32_t total = 0;
+	struct coded_picture c = { 0 };
 
 	for (int l = 0; l < info->iLayerNum; l++) {
 		for (int i = 0; i < info->sLayerInfo[l].iNalCount; i++) {
-			total += (uint32_t)info->sLayerInfo[l].pNalLengthInByte[i];
+			c.room += (uint32_t)info->sLayerInfo[l].pNalLengthInByte[i] + 4;
 		}
 	}
-	uint8_t *avcc = malloc(total + 64);
-	uint32_t avcc_size = 0;
-	bool picture = false, key = false;
-
-	if (avcc == NULL) {
+	c.data = malloc(c.room + 64);
+	if (c.data == NULL) {
 		emit_encoded(s, f, NULL, 0, false, -12904);
 		s->frames_dropped++;
 		return;
@@ -1408,53 +1512,32 @@ hand_over_coded(struct session *s, const struct item *f, const SFrameBSInfo *inf
 			while (nal + 3 <= end && !(nal[0] == 0 && nal[1] == 0 && nal[2] == 1)) {
 				nal++;
 			}
-			if (nal + 3 > end) {
-				continue;
+			if (nal + 3 <= end) {
+				coded_unit(s, &c, nal + 3, (uint32_t)(end - nal - 3));
 			}
-			nal += 3;
-			uint32_t n = (uint32_t)(end - nal);
-			if (n == 0) {
-				continue;
-			}
-			unsigned type = nal[0] & 0x1f;
-			uint8_t *set = type == 7 ? s->sps : type == 8 ? s->pps : NULL;
-			uint32_t *set_size = type == 7 ? &s->sps_size : &s->pps_size;
+		}
+	}
+	coded_done(s, f, &c);
+}
 
-			if (set != NULL) {
-				if (n <= 256 && (n != *set_size || memcmp(set, nal, n) != 0)) {
-					memcpy(set, nal, n);
-					*set_size = n;
-					s->described = false;
-				}
-				continue;
-			}
-			if (type == 9 || type == 6 || type == 14) {
-				continue;   /* access unit delimiters, SEI, prefix NAL units */
-			}
-			if (type >= 1 && type <= 5) {
-				picture = true;
-				key |= type == 5;
-			}
-			uint8_t length[4] = { (uint8_t)(n >> 24), (uint8_t)(n >> 16), (uint8_t)(n >> 8), (uint8_t)n };
-			memcpy(avcc + avcc_size, length, 4);
-			memcpy(avcc + avcc_size + 4, nal, n);
-			avcc_size += 4 + n;
-		}
-	}
-	if (picture && !s->described) {
-		s->described = describe_to_guest(s);
-	}
-	if (picture && s->described) {
-		emit_encoded(s, f, avcc, avcc_size, key, 0);
-		if (s->frames_out++ == 0) {
-			vtpv_say("paravirtual encoder: first frame %dx%d, %u bytes%s", s->width, s->height, avcc_size, key ? " (key)" : "");
-		}
-		s->bytes_out += avcc_size;
-	} else {
-		emit_encoded(s, f, NULL, 0, false, 0);
+/* the hardware's: one Annex B stream */
+static void
+hand_over_stream(struct session *s, const struct item *f, const uint8_t *data, uint32_t bytes)
+{
+	/* (a NAL unit is 1 byte at least, behind a start code of 3: with lengths of 4 bytes it grows by a quarter at the most) */
+	struct coded_picture c = { .data = malloc((size_t)bytes + bytes / 4 + 64), .room = bytes + bytes / 4 + 64 };
+	const uint8_t *at = data, *nal;
+	uint32_t n;
+
+	if (c.data == NULL) {
+		emit_encoded(s, f, NULL, 0, false, -12904);
 		s->frames_dropped++;
+		return;
 	}
-	free(avcc);
+	while (iris_next_nal(&at, data + bytes, &nal, &n)) {
+		coded_unit(s, &c, nal, n);
+	}
+	coded_done(s, f, &c);
 }
 
 /* the frame rate and key frame period the guest asked for (eset ExpectedFrameRate, MaxKeyFrameInterval,
@@ -1462,7 +1545,7 @@ hand_over_coded(struct session *s, const struct item *f, const SFrameBSInfo *inf
 static float
 encoder_fps(const struct session *s)
 {
-	return s->want_fps >= 1 && s->want_fps <= 60 ? s->want_fps : 60;
+	return s->want_fps >= 1 && s->want_fps <= (s->hardware ? 240 : 60) ? s->want_fps : 60;
 }
 
 static int
@@ -1479,11 +1562,26 @@ encoder_key_period(const struct session *s)
 	return period < 1 ? 1 : period > 600 ? 600 : period;
 }
 
+/* bits a second for the hardware: as asked, else after the size */
+static int
+coder_bitrate(const struct session *s)
+{
+	int64_t v = s->want_bitrate > 0 ? s->want_bitrate : (int64_t)s->width * s->height * 5;
+
+	return v < 64000 ? 64000 : v > 100000000 ? 100000000 : (int)v;
+}
+
 /* eset after the start: taken by the worker between frames (openh264's options are not to be set while it encodes) */
 static void
 encoder_apply_settings(struct session *s)
 {
 	s->settings_changed = false;
+	if (s->coder != NULL) {
+		if (iris_encoder_set(s->coder, (uint32_t)coder_bitrate(s), (uint32_t)encoder_key_period(s)) != IRIS_DONE) {
+			vtpv_say("paravirtual encoder: the hardware's %s", iris_encoder_why(s->coder));         /* (it goes on as it was) */
+		}
+		return;
+	}
 	if (s->want_bitrate > 0) {
 		SBitrateInfo rate = { SPATIAL_LAYER_ALL, s->want_bitrate > 20000000 ? 20000000 :
 		    s->want_bitrate < 2000000 ? 2000000 : s->want_bitrate };
@@ -1529,6 +1627,12 @@ encoder_setting(struct session *s, const uint8_t *m, uint32_t n)
 		if (said++ < 24) {
 			vtpv_say("paravirtual encoder: set %s%s%.2f", text, number ? " = " : " (not a number) ", v);
 		}
+		if (CFEqual(name, CFSTR("ProfileLevel")) && value != NULL && CFGetTypeID(value) == CFStringGetTypeID() &&
+		    CFStringGetCString(value, text, sizeof(text), kCFStringEncodingUTF8)) {
+			/* "H264_High_AutoLevel" and the like, for the hardware (openh264 is always told the same) */
+			s->want_profile = strstr(text, "Baseline") != NULL ? 66 : strstr(text, "H264_Main") != NULL ? 77 :
+			    strstr(text, "H264_High") != NULL ? 100 : 0;
+		}
 		if (number && v > 0) {
 			if (CFEqual(name, CFSTR("AverageBitRate"))) {
 				s->want_bitrate = v > 2e9 ? 2000000000 : (int)v;
@@ -1541,7 +1645,7 @@ encoder_setting(struct session *s, const uint8_t *m, uint32_t n)
 			} else {
 				goto done;
 			}
-			if (s->h264 != NULL) {
+			if (s->worker_made) {
 				s->settings_changed = true;
 			}
 		}
@@ -1605,17 +1709,17 @@ encoder_properties(void)
 	return all;
 }
 
+/* a frame by openh264 */
 static void
-encode_one(struct session *s, struct item *f, bool behind)
+encode_software(struct session *s, const struct item *f)
 {
-	if (s->settings_changed) {
-		encoder_apply_settings(s);
-	}
-	if (behind || !picture_in(s, f->surface)) {
-		/* (behind: frames waiting past the few the encoder keeps up with -- dropped, so the recording keeps its time) */
-		emit_encoded(s, f, NULL, 0, false, 0);
+	if (s->h264 == NULL || !picture_in(s, f->surface)) {
+		emit_encoded(s, f, NULL, 0, false, s->h264 == NULL ? -12911 : 0);
 		s->frames_dropped++;
 		return;
+	}
+	if (f->key) {
+		(*s->h264)->ForceIntraFrame(s->h264, true);
 	}
 	SSourcePicture picture;
 	SFrameBSInfo info;
@@ -1650,6 +1754,214 @@ encode_one(struct session *s, struct item *f, bool behind)
 	hand_over_coded(s, f, &info);
 }
 
+static int32_t open_software(struct session *s);
+
+/* the hardware is given up: openh264 goes on (H.264), beginning with the frames that have not come out */
+static void
+coder_failed(struct session *s, const char *why)
+{
+	struct item *it = s->coding, *next;
+
+	vtpv_say("paravirtual encoder: the hardware gives up after %llu frames (%s): %s", (unsigned long long)s->frames_out, why,
+	    hevc_encoder(s) ? "no other HEVC encoder" : "openh264 goes on");
+	iris_encoder_close(s->coder);
+	s->coder = NULL;
+	s->hardware = false;
+	s->coding = NULL;
+	s->coding_end = &s->coding;
+	s->ncoding = 0;
+	if (!hevc_encoder(s) && open_software(s) != 0) {
+		vtpv_say("paravirtual encoder: openh264 does not open");
+		if (s->h264 != NULL) {
+			WelsDestroySVCEncoder(s->h264);
+			s->h264 = NULL;
+		}
+	}
+	for (; it != NULL; it = next) {
+		next = it->next;
+		encode_software(s, it);
+		CFRelease(it->surface);
+		free(it);
+	}
+}
+
+static uint64_t
+now_us(void)
+{
+	struct timespec t;
+
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return (uint64_t)t.tv_sec * 1000000 + (uint64_t)t.tv_nsec / 1000;
+}
+
+/* what the hardware has coded, `ms' waited for the first of it, to the guest; whether there was something */
+static bool
+coder_collect(struct session *s, unsigned ms)
+{
+	struct iris_coded c;
+	bool some = false;
+	int r;
+
+	while (s->coder != NULL && (r = iris_encoder_coded(s->coder, &c, some ? 0 : ms)) != IRIS_LATER) {
+		if (r == IRIS_GONE) {
+			char why[96];
+
+			strlcpy(why, iris_encoder_why(s->coder), sizeof(why));
+			coder_failed(s, why);
+			return true;
+		}
+		some = true;
+		s->coder_ending &= !c.last;
+		/* (one for one and in order: frames before this one, or before the end, are not coming any more) */
+		while (s->coding != NULL) {
+			struct item *it = s->coding;
+			bool this_one = !c.last && it->frame == c.frame;
+
+			s->coding = it->next;
+			s->coding_end = s->coding == NULL ? &s->coding : s->coding_end;
+			s->ncoding--;
+			if (this_one && c.data != NULL) {
+				s->encode_us += now_us() - it->given;
+				hand_over_stream(s, it, c.data, c.bytes);
+			} else {
+				emit_encoded(s, it, NULL, 0, false, 0);
+				s->frames_dropped++;
+			}
+			CFRelease(it->surface);
+			free(it);
+			if (this_one) {
+				break;
+			}
+		}
+		s->coder_heard = now_ms();      /* (the guest may have taken its time) */
+	}
+	if (s->coder != NULL && (s->ncoding != 0 || s->coder_ending) && now_ms() - s->coder_heard > 1500) {
+		coder_failed(s, "nothing for 1.5 s");
+		return true;
+	}
+	return some;
+}
+
+/* the frame's picture to the hardware, waited for until there is room; false: this picture cannot be given to it */
+static bool
+coder_give(struct session *s, struct item *f)
+{
+	IOSurfaceRef surface = f->surface;
+	uint32_t format = IOSurfaceGetPixelFormat(surface);
+	size_t w = (size_t)s->width, h = (size_t)s->height;
+	int64_t value = (int64_t)be64(f->pts);
+	int32_t scale = (int32_t)be32(f->pts + 8);
+	int64_t time = scale > 0 ? (int64_t)((double)value * 1e6 / scale) : 0;
+	const uint8_t *luma = NULL, *chroma = NULL;
+	size_t luma_stride = 0, chroma_stride = 0;
+	int r = IRIS_LATER;
+
+	if ((format == CC('4', '2', '0', 'v') || format == CC('4', '2', '0', 'f')) && IOSurfaceGetPlaneCount(surface) >= 2 &&
+	    IOSurfaceGetWidthOfPlane(surface, 0) >= w && IOSurfaceGetHeightOfPlane(surface, 0) >= h &&
+	    IOSurfaceGetHeightOfPlane(surface, 1) >= h / 2) {
+		if (IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL) != 0) {
+			return false;
+		}
+		luma = IOSurfaceGetBaseAddressOfPlane(surface, 0);
+		chroma = IOSurfaceGetBaseAddressOfPlane(surface, 1);
+		luma_stride = IOSurfaceGetBytesPerRowOfPlane(surface, 0);
+		chroma_stride = IOSurfaceGetBytesPerRowOfPlane(surface, 1);
+	} else {
+		/* any other: as openh264 has it, its two chroma planes made one */
+		if (s->nv12 == NULL) {
+			s->nv12 = malloc(w * h / 2);
+		}
+		if (s->nv12 == NULL || !picture_in(s, surface)) {
+			return false;
+		}
+		const uint8_t *u = s->yuv + w * h, *v = u + (w / 2) * (h / 2);
+		for (size_t i = 0; i < (w / 2) * (h / 2); i++) {
+			s->nv12[2 * i] = u[i];
+			s->nv12[2 * i + 1] = v[i];
+		}
+		luma = s->yuv;
+		chroma = s->nv12;
+		luma_stride = chroma_stride = w;
+		surface = NULL;
+	}
+	if (luma == NULL || chroma == NULL) {
+		if (surface != NULL) {
+			IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
+		}
+		return false;
+	}
+	if (s->ncoding == 0) {
+		s->coder_heard = now_ms();
+	}
+	while (s->coder != NULL && (r = iris_encoder_submit(s->coder, luma, luma_stride, chroma, chroma_stride, time, f->key, f->frame, 0)) ==
+	    IRIS_LATER) {
+		(void)coder_collect(s, 100);            /* (all of its buffers are full: room comes with a coded picture, or it fails) */
+		if (s->ncoding == 0 && now_ms() - s->coder_heard > 1500) {
+			coder_failed(s, "it takes nothing");
+		}
+	}
+	if (surface != NULL) {
+		IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
+	}
+	if (s->coder != NULL && r == IRIS_GONE) {
+		char why[96];
+
+		strlcpy(why, iris_encoder_why(s->coder), sizeof(why));
+		coder_failed(s, why);
+	}
+	return true;
+}
+
+/* a frame of the queue; true: it is kept (the hardware has it) */
+static bool
+encode_one(struct session *s, struct item *f, bool behind)
+{
+	if (s->settings_changed) {
+		encoder_apply_settings(s);
+	}
+	if (behind) {
+		/* (frames waiting past the few the encoder keeps up with -- dropped, so the recording keeps its time) */
+		(void)coder_collect(s, 0);
+		emit_encoded(s, f, NULL, 0, false, 0);
+		s->frames_dropped++;
+		return false;
+	}
+	if (s->coder != NULL && coder_give(s, f) && s->coder != NULL) {
+		f->given = now_us();
+		f->next = NULL;
+		*s->coding_end = f;
+		s->coding_end = &f->next;
+		s->ncoding++;
+		(void)coder_collect(s, 0);
+		return true;
+	}
+	if (s->coder != NULL) {                         /* (not a picture it, or openh264, could read) */
+		emit_encoded(s, f, NULL, 0, false, 0);
+		s->frames_dropped++;
+		return false;
+	}
+	encode_software(s, f);
+	return false;
+}
+
+/* everything the hardware has comes out: by itself, for it keeps none back; asked for the end when it does not */
+static void
+coder_finish(struct session *s)
+{
+	while (s->coder != NULL && (s->ncoding != 0 || s->coder_ending)) {
+		if (!coder_collect(s, 100) && !s->coder_ending && now_ms() - s->coder_heard > 250) {
+			if (iris_encoder_drain(s->coder) != IRIS_DONE) {
+				char why[96];
+
+				strlcpy(why, iris_encoder_why(s->coder), sizeof(why));
+				coder_failed(s, why);
+				return;
+			}
+			s->coder_ending = true;
+		}
+	}
+}
+
 static void *
 encoder_main(void *argument)
 {
@@ -1658,7 +1970,7 @@ encoder_main(void *argument)
 	pthread_setname_np("vtpv encoder");
 	for (;;) {
 		pthread_mutex_lock(&s->lock);
-		while (s->head == NULL && !s->stopping) {
+		while (s->head == NULL && !s->stopping && s->ncoding == 0) {
 			pthread_cond_wait(&s->wake, &s->lock);
 		}
 		if (s->stopping) {
@@ -1666,6 +1978,12 @@ encoder_main(void *argument)
 			break;
 		}
 		struct item *it = s->head;
+		if (it == NULL) {
+			/* nothing new, and the hardware has frames: what it makes of them is waited for, a new frame at most this long */
+			pthread_mutex_unlock(&s->lock);
+			(void)coder_collect(s, 8);
+			continue;
+		}
 		s->head = it->next;
 		if (s->head == NULL) {
 			s->tail = NULL;
@@ -1677,12 +1995,15 @@ encoder_main(void *argument)
 		pthread_mutex_unlock(&s->lock);
 
 		if (it->kind == ITEM_ENCODE) {
-			encode_one(s, it, waiting > 3);
+			if (encode_one(s, it, waiting > 3)) {
+				continue;
+			}
 		} else {
+			coder_finish(s);
 			struct header h = { .type = CC('e', 'c', 'f', 'r'), .request = it->request };
 
 			memcpy(h.uuid, s->uuid, 16);
-			reply_status(&h, 0);   /* every frame before it handed over: openh264 keeps none back */
+			reply_status(&h, 0);   /* every frame before it handed over: neither encoder keeps one back */
 		}
 		if (it->surface != NULL) {
 			CFRelease(it->surface);
@@ -1726,33 +2047,13 @@ encoder_pixel_buffers(struct session *s)
 	CFRelease(surface); CFRelease(formats); CFRelease(f);
 }
 
-/* esta: openh264 for the session's size (,vdi), its thread, then Epba */
+/* openh264 for the session's size: 0, or an error (nothing is left of it then but what teardown takes) */
 static int32_t
-start_encoder(struct session *s, const uint8_t *m, uint32_t n)
+open_software(struct session *s)
 {
-	uint32_t type, size;
-	const uint8_t *vdi;
+	uint32_t width = (uint32_t)s->width, height = (uint32_t)s->height;
 
-	if (!s->encoder || s->codec != CC('a', 'v', 'c', '1')) {
-		return -12906;
-	}
-	if (!param(m, n, CC(',', 'v', 'd', 'i'), &type, &vdi, &size) || size < 8) {
-		return -12902;
-	}
-	uint32_t width = be32(vdi), height = be32(vdi + 4);
-	if (width < 16 || height < 16 || width > 4096 || height > 4096 || (width & 1) || (height & 1)) {
-		vtpv_say("paravirtual encoder: size %ux%u not taken", width, height);
-		return -12902;
-	}
-	teardown(s);
-	s->width = (int)width;
-	s->height = (int)height;
-	s->sps_size = s->pps_size = 0;
-	s->described = false;
-	s->source_format = 0;
-	s->yuv = malloc((size_t)width * height * 3 / 2);
-	if (s->yuv == NULL || WelsCreateSVCEncoder(&s->h264) != 0 || s->h264 == NULL) {
-		teardown(s);
+	if (s->h264 == NULL && (WelsCreateSVCEncoder(&s->h264) != 0 || s->h264 == NULL)) {
 		return -12904;
 	}
 	/* real time, 60 frames a second at most, a key frame each two seconds; the bit rate after the size -- or what eset asked */
@@ -1801,20 +2102,115 @@ start_encoder(struct session *s, const uint8_t *m, uint32_t n)
 	int r = (*s->h264)->InitializeExt(s->h264, &p);
 	if (r != cmResultSuccess) {
 		vtpv_say("paravirtual encoder: openh264 would not open %ux%u (%d)", width, height, r);
-		teardown(s);
 		return -12911;
 	}
 	int format = videoFormatI420;
 	(*s->h264)->SetOption(s->h264, ENCODER_OPTION_DATAFORMAT, &format);
+	vtpv_say("paravirtual encoder: session H.264 %ux%u, %d kb/s, %d fps, key frame every %d, %d threads", width, height,
+	    bitrate / 1000, (int)p.fMaxFrameRate, (int)p.uiIntraPeriod, threads);
+	return 0;
+}
+
+/* the hardware's encoder, if the kernel has one and it takes the session */
+static bool
+open_hardware(struct session *s)
+{
+	struct iris_encoder_want want = { .hevc = hevc_encoder(s), .width = (uint32_t)s->width, .height = (uint32_t)s->height };
+	char why[96];
+
+	if (iris_encoder_level() < (want.hevc ? 2 : 1) || access("/private/var/tmp/vtpv-iris-enc-off", F_OK) == 0) {
+		return false;
+	}
+	s->hardware = true;
+	s->settings_changed = false;
+	want.fps = (uint32_t)(encoder_fps(s) + 0.5f);
+	want.bitrate = (uint32_t)coder_bitrate(s);
+	want.gop = (uint32_t)encoder_key_period(s);
+	want.profile = want.hevc ? 1 : (uint32_t)s->want_profile;
+	s->coding_end = &s->coding;
+	s->coder_ending = false;
+	s->coder = iris_encoder_open(&want, why);
+	if (s->coder == NULL) {
+		s->hardware = false;
+		vtpv_say("paravirtual encoder: %dx%d not in hardware: %s", s->width, s->height, why);
+		return false;
+	}
+	vtpv_say("paravirtual encoder: session %s %dx%d in hardware, %u kb/s, %u fps, key frame every %u", want.hevc ? "HEVC" : "H.264",
+	    s->width, s->height, want.bitrate / 1000, want.fps, want.gop);
+	return true;
+}
+
+/* esta: an encoder for the session's size (,vdi), the hardware's if it takes it, else openh264; its thread, then Epba */
+static int32_t
+start_encoder(struct session *s, const uint8_t *m, uint32_t n)
+{
+	uint32_t type, size;
+	const uint8_t *vdi;
+
+	if (!s->encoder || (s->codec != CC('a', 'v', 'c', '1') && !hevc_encoder(s))) {
+		return -12906;
+	}
+	if (!param(m, n, CC(',', 'v', 'd', 'i'), &type, &vdi, &size) || size < 8) {
+		return -12902;
+	}
+	uint32_t width = be32(vdi), height = be32(vdi + 4);
+	if (width < 16 || height < 16 || width > 4096 || height > 4096 || (width & 1) || (height & 1)) {
+		vtpv_say("paravirtual encoder: size %ux%u not taken", width, height);
+		return -12902;
+	}
+	teardown(s);
+	s->width = (int)width;
+	s->height = (int)height;
+	s->vps_size = s->sps_size = s->pps_size = 0;
+	s->described = false;
+	s->source_format = 0;
+	s->yuv = malloc((size_t)width * height * 3 / 2);
+	if (s->yuv == NULL) {
+		teardown(s);
+		return -12904;
+	}
+	if (!open_hardware(s)) {
+		int32_t error = hevc_encoder(s) ? -12911 : open_software(s);
+
+		if (error != 0) {
+			teardown(s);
+			return error;
+		}
+	}
 	if (pthread_create(&s->worker, NULL, encoder_main, s) != 0) {
 		teardown(s);
 		return -12904;
 	}
 	s->worker_made = true;
-	vtpv_say("paravirtual encoder: session H.264 %ux%u, %d kb/s, %d fps, key frame every %d, %d threads", width, height,
-	    bitrate / 1000, (int)p.fMaxFrameRate, (int)p.uiIntraPeriod, threads);
 	encoder_pixel_buffers(s);
 	return 0;
+}
+
+/* the frame's properties (,prp a property list): kVTEncodeFrameOptionKey_ForceKeyFrame */
+static bool
+key_frame_asked(const uint8_t *m, uint32_t n)
+{
+	uint32_t type, size;
+	const uint8_t *bytes;
+	bool key = false;
+
+	if (param(m, n, CC(',', 'p', 'r', 'p'), &type, &bytes, &size)) {
+		CFDataRef data = CFDataCreateWithBytesNoCopy(NULL, bytes, size, kCFAllocatorNull);
+		CFPropertyListRef list = data != NULL ? CFPropertyListCreateWithData(NULL, data, 0, NULL, NULL) : NULL;
+
+		if (list != NULL && CFGetTypeID(list) == CFDictionaryGetTypeID()) {
+			CFTypeRef v = CFDictionaryGetValue(list, CFSTR("ForceKeyFrame"));
+
+			key = v != NULL && CFGetTypeID(v) == CFBooleanGetTypeID() && CFBooleanGetValue(v);
+		}
+		if (list != NULL) {
+			CFRelease(list);
+		}
+		if (data != NULL) {
+			CFRelease(data);
+		}
+	}
+	return key;
 }
 
 /* efrm: the frame's IOSurface kept for the session's thread */
@@ -1841,6 +2237,7 @@ queue_encode_frame(struct session *s, const uint8_t *m, uint32_t n, IOSurfaceRef
 	if (param(m, n, CC(',', 'd', 'u', 'r'), &type, &duration, &size) && size >= 24) {
 		memcpy(it->duration, duration, 24);
 	}
+	it->key = key_frame_asked(m, n);
 	it->surface = (IOSurfaceRef)CFRetain(surface);
 	s->frames_in++;
 	enqueue(s, it);
@@ -1883,7 +2280,7 @@ decoder_list(const struct header *h)
 	CFRelease(list);
 }
 
-/* the H.264 encoder, openh264's (VTCodecType a number here, as the Mac's host answers); none with /private/var/tmp/vtpv-enc-off */
+/* the H.264 encoder, openh264's or the hardware's, and with iris_enc=2 the hardware's HEVC encoder (VTCodecType a number here, as the Mac's host answers); none with /private/var/tmp/vtpv-enc-off */
 static void
 encoder_list(const struct header *h)
 {
@@ -1898,6 +2295,17 @@ encoder_list(const struct header *h)
 
 	if (access("/private/var/tmp/vtpv-enc-off", F_OK) != 0) {
 		CFArrayAppendValue(list, entry);
+		if (iris_encoder_level() >= 2 && access("/private/var/tmp/vtpv-iris-enc-off", F_OK) != 0) {
+			CFNumberRef hevc = number(CC('h', 'v', 'c', '1'));
+			const void *hevc_values[] = { hevc, CFSTR("HEVC"), CFSTR("ios-hyper Video Encoder - HEVC (iris)"), rating,
+			    CFSTR("com.ioshyper.videoencoder.iris.hevc") };
+			CFDictionaryRef second = CFDictionaryCreate(NULL, keys, hevc_values, 5, &kCFTypeDictionaryKeyCallBacks,
+			    &kCFTypeDictionaryValueCallBacks);
+
+			CFArrayAppendValue(list, second);
+			CFRelease(second);
+			CFRelease(hevc);
+		}
 	}
 	w_header(&w, h->type, FLAG_REPLY, h->uuid, h->request);
 	w_plist(&w, CC(',', 'e', 'n', 'c'), list);

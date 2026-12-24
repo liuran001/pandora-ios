@@ -11,7 +11,8 @@
  * (tests/core_host.c and tests/session_host.c, commit d037ff989b174053979275f0cb444811fa397c86); its "video" is a word of the
  * tests' own, not a coded picture: what a real stream does is only known on the phone.
  *
- * And what calls the driver in the system, components/video/src/iris_decoder.c, on top of it (the scenarios sample_*).
+ * And what calls the driver in the system, components/video/src/iris_decoder.c, on top of it (the scenarios sample_*), and
+ * iris_encoder.c with iris_enc= (encodes_*): the firmware model looks at every sample of what it is to code.
  *
  *   iris_sm8850_test SCENARIO      one scenario a process: the driver keeps its state in statics
  */
@@ -99,6 +100,7 @@ static int user_close(int fd);
 #define ioctl                   user_ioctl
 #define close                   user_close
 #include "../components/video/src/iris_decoder.c"
+#include "../components/video/src/iris_encoder.c"
 #undef open
 #undef ioctl
 #undef close
@@ -127,6 +129,7 @@ static unsigned scm_refuses;            /* this call of TrustZone's fails */
 static bool fw_never_boots, fw_silent, fw_no_interrupt, touch_refuses;
 static unsigned fw_silent_after;        /* so many pictures, then nothing more */
 static bool fw_error_next;              /* a system error in place of the next picture */
+static bool fw_skip_next;               /* an encoder's: nothing made of the next picture */
 
 /* ---- the model: registers ------------------------------------------------------------------------------------------ */
 
@@ -291,6 +294,8 @@ static struct model_session {
 	uint32_t id;
 	bool in, out, told, resolution_wait, drain, ended;
 	uint32_t width, height, depth;
+	bool encoder, key_next, drained;
+	uint32_t raw, lines, gop, bitrate, profile, since_key, resumed;  /* an encoder's: its picture's size, its rows, what it was told */
 	uint32_t codec, resolution, vectors;    /* what it was told: the codec, the coded size, how many pictures' motion vectors */
 	struct held inputs[64], outputs[64], internal[256];
 	unsigned n_in, n_out, n_internal;
@@ -506,6 +511,98 @@ fw_decode(struct model_session *s)
 	}
 }
 
+/* the coded picture of the encoder's model: parameter sets before a key frame, an access unit delimiter, a slice with its number */
+static const uint8_t coded_sets[2][3][24] = {
+	{ { 4, 0x67, 100, 0, 40 }, { 4, 0x68, 0xee, 0x3c, 0x80 }, { 0 } },
+	/* (a real SPS's first bytes: main profile, level 4.1, with the 03 between its zeros) */
+	{ { 5, 0x40, 1, 0x0c, 1, 0xff }, { 18, 0x42, 1, 1, 1, 0x60, 0, 0, 3, 0, 0xb0, 0, 0, 3, 0, 0, 3, 0, 123 }, { 4, 0x44, 1, 0xc1, 0x73 } },
+};
+#define CODED_AT        192     /* (not at the buffer's beginning) */
+
+static void
+fw_encode(struct model_session *s)
+{
+	while (s->in && s->out && s->n_in != 0 && s->n_out != 0 && !s->drained) {
+		struct held in = shift(s->inputs, &s->n_in, 0), out = shift(s->outputs, &s->n_out, 0);
+		uint32_t width = s->raw >> 16, height = s->raw & 0xffff, stride = s->lines >> 16, lines = s->lines & 0xffff, wrong = 0, n = 0, picture;
+		uint32_t seed = (uint32_t)in.tag;
+		bool hevc = s->codec == HFI_CODEC_ENCODE_HEVC, key = s->key_next || s->since_key > s->gop;
+		uint8_t *at, bytes[128];
+
+		if (fw_error_next) {
+			fw_error_next = false;
+			fw_begin(0);
+			fw_add(HFI_SYS_ERROR_WD_TIMEOUT, HFI_PORT_NONE, HFI_FW_FLAGS_SYSTEM_ERROR, HFI_PAYLOAD_NONE, NULL, 0);
+			fw_end();
+			fw_silent = true;
+			return;
+		}
+		if (fw_silent_after != 0 && fw_pictures >= fw_silent_after) {
+			fw_silent = true;
+			return;
+		}
+		CHECK(width != 0 && height != 0 && stride >= width && lines >= height && stride * lines / 2 * 3 <= in.data && in.data <= in.bytes,
+		    "%ux%u in %ux%u, %u bytes", width, height, stride, lines, in.data);
+		for (uint32_t row = 0; row < lines / 2 * 3; row++) {
+			bool chroma = row >= lines;
+			uint32_t y = MIN(chroma ? row - lines : row, (chroma ? height / 2 : height) - 1);
+
+			for (uint32_t x = 0; x < stride; x++) {
+				uint32_t edge = x < width ? x : chroma ? width - 2 + (x & 1) : width - 1;
+
+				if (x == 0 || ((in.iova + row * stride + x) & 0xfff) == 0) {
+					at = translate(in.iova + row * stride + x);
+				}
+				wrong += *at++ != sample_of(seed, edge, y, chroma, 8);
+			}
+		}
+		CHECK(wrong == 0, "%u samples of picture %u", wrong, seed);
+		for (unsigned i = 0; key && i < 3; i++) {
+			const uint8_t *set = coded_sets[hevc][i];
+
+			if (set[0] != 0) {
+				memcpy(bytes + n, "\0\0\0\1", 4);
+				memcpy(bytes + n + 4, set + 1, set[0]);
+				n += 4 + set[0];
+			}
+		}
+		memcpy(bytes + n, "\0\0\1", 3);
+		n += 3;
+		bytes[n++] = hevc ? (key ? 19 : 1) << 1 : key ? 0x65 : 0x41;
+		bytes[n++] = 1;
+		memcpy(bytes + n, &(uint32_t){ seed | 0x80808080 }, 4);
+		n += 4;
+		out.tag = in.tag;
+		fw_pictures++;
+		if (fw_skip_next) {
+			fw_skip_next = false;
+			n = 0;
+		} else {
+			s->since_key = key ? 1 : s->since_key + 1;
+			s->key_next = false;
+			CHECK(CODED_AT + n <= out.bytes, "room for it");
+			memcpy(translate(out.iova + CODED_AT), bytes, n);
+		}
+		fw_buffer_done(s->id, &in, HFI_PORT_RAW, 0, 0);
+		picture = key ? HFI_GEN2_PICTURE_IDR : HFI_GEN2_PICTURE_P;
+		fw_begin(s->id);
+		fw_add(HFI_PROP_PICTURE_TYPE, HFI_PORT_BITSTREAM, 0, HFI_PAYLOAD_U32, &picture, 4);
+		fw_add(HFI_CMD_BUFFER, HFI_PORT_BITSTREAM, HFI_FW_FLAGS_SUCCESS, HFI_PAYLOAD_STRUCTURE, &(struct qcom_iris_hfi_buffer){ .type = out.type,
+		    .index = out.index, .base_address = out.iova, .buffer_size = out.bytes, .data_offset = CODED_AT, .data_size = n,
+		    .timestamp = out.tag }, sizeof(struct qcom_iris_hfi_buffer));
+		fw_end();
+	}
+	if (s->drain && s->n_in == 0 && s->n_out != 0) {
+		struct held out = shift(s->outputs, &s->n_out, 0);
+
+		s->drain = false;
+		s->drained = true;                      /* (until both ends are resumed) */
+		out.tag = 0;
+		fw_answer(s->id, HFI_CMD_DRAIN, HFI_PORT_RAW);
+		fw_buffer_done(s->id, &out, HFI_PORT_BITSTREAM, 0, HFI_BUF_FW_FLAG_LAST);
+	}
+}
+
 static void
 fw_buffer(struct model_session *s, const struct qcom_iris_hfi_buffer *b, uint32_t port)
 {
@@ -515,6 +612,7 @@ fw_buffer(struct model_session *s, const struct qcom_iris_hfi_buffer *b, uint32_
 		for (unsigned i = 0; i < s->n_internal; i++) {
 			if (s->internal[i].type == b->type && s->internal[i].iova == h.iova) {
 				h = shift(s->internal, &s->n_internal, i);
+				CHECK(port != HFI_PORT_NONE || b->type == HFI_BUFFER_PERSIST || b->type == HFI_BUFFER_ARP, "type %u has a port", b->type);
 				fw_buffer_done(s->id, &h, port, 0, HFI_BUF_FW_FLAG_RELEASE_DONE);
 				return;
 			}
@@ -527,13 +625,14 @@ fw_buffer(struct model_session *s, const struct qcom_iris_hfi_buffer *b, uint32_
 		(void)translate(h.iova + at);
 	}
 	(void)translate(h.iova + h.bytes - 1);
-	if (b->type == HFI_BUFFER_BITSTREAM) {
+	if (b->type == (s->encoder ? HFI_BUFFER_RAW : HFI_BUFFER_BITSTREAM)) {
 		CHECK((h.iova & 0xff) == 0, "aligned: %#x", h.iova);
+		CHECK(!s->drain, "nothing is given while it drains");
 		s->inputs[s->n_in++] = h;
-	} else if (b->type == HFI_BUFFER_RAW) {
+	} else if (b->type == (s->encoder ? HFI_BUFFER_BITSTREAM : HFI_BUFFER_RAW)) {
 		s->outputs[s->n_out++] = h;
 	} else {
-		if (b->type == HFI_BUFFER_COMV) {
+		if (b->type == HFI_BUFFER_COMV && !s->encoder) {
 			/* the firmware's own sum: 256 bytes a macroblock (H.264: 128 at least) for each picture it was told of. A real one
 			 * refused the start for less (3840x2160 HEVC, "calculated 0x1fe0000": QcomIris, src/IrisSession.c) */
 			uint32_t blocks = (s->resolution >> 20) * ((s->resolution & 0xffff) >> 4);
@@ -566,13 +665,30 @@ fw_session(uint32_t id, const struct qcom_iris_hfi_packet *p)
 		fw_buffer(s, (const struct qcom_iris_hfi_buffer *)(const void *)p->payload, p->port);
 		break;
 	case HFI_CMD_START:
-		*(p->port == HFI_PORT_RAW ? &s->out : &s->in) = true;
+		*((p->port == HFI_PORT_RAW) != s->encoder ? &s->out : &s->in) = true;
 		break;
 	case HFI_CMD_RESUME:
+		CHECK(!s->encoder || s->drained, "resumed after a drain only");
+		s->resumed |= 1u << p->port;
+		if (s->resumed == (1u << HFI_PORT_RAW | 1u << HFI_PORT_BITSTREAM)) {
+			s->drained = false;
+			s->resumed = 0;
+		}
 		s->resolution_wait = p->port == HFI_PORT_BITSTREAM && p->size > 32 && p->payload[0] == HFI_CMD_SETTINGS_CHANGE ? false : s->resolution_wait;
 		break;
 	case HFI_PROP_CODEC:
 		s->codec = p->payload[0];
+		s->encoder = s->codec == HFI_CODEC_ENCODE_AVC || s->codec == HFI_CODEC_ENCODE_HEVC;
+		s->key_next = true;
+		break;
+	case HFI_PROP_RAW_RESOLUTION: s->raw = p->payload[0]; break;
+	case HFI_PROP_LINEAR_STRIDE_SCANLINE: s->lines = p->payload[0]; break;
+	case HFI_PROP_MAX_GOP_FRAMES: s->gop = p->payload[0]; break;
+	case HFI_PROP_TOTAL_BITRATE: s->bitrate = p->payload[0]; break;
+	case HFI_PROP_PROFILE: s->profile = p->payload[0]; break;
+	case HFI_PROP_REQUEST_SYNC_FRAME: s->key_next = true; break;
+	case HFI_PROP_SEQ_HEADER_MODE:
+		CHECK(p->payload[0] == HFI_SEQ_HEADER_PREFIX_WITH_SYNC_FRAME, "parameter sets with every key frame: %u", p->payload[0]);
 		break;
 	case HFI_PROP_BITSTREAM_RESOLUTION:
 		s->resolution = p->port == HFI_PORT_BITSTREAM ? p->payload[0] : s->resolution;
@@ -584,16 +700,16 @@ fw_session(uint32_t id, const struct qcom_iris_hfi_packet *p)
 		s->drain = true;
 		break;
 	case HFI_CMD_STOP:
-		if (p->port == HFI_PORT_RAW) {
+		if ((p->port == HFI_PORT_RAW) != s->encoder) {
 			while (s->n_out != 0) {
 				b = shift(s->outputs, &s->n_out, 0);
-				fw_buffer_done(id, &b, HFI_PORT_RAW, 0, 0);
+				fw_buffer_done(id, &b, p->port, 0, 0);
 			}
 			s->out = false;
 		} else {
 			while (s->n_in != 0) {
 				b = shift(s->inputs, &s->n_in, 0);
-				fw_buffer_done(id, &b, HFI_PORT_BITSTREAM, 0, 0);
+				fw_buffer_done(id, &b, p->port, 0, 0);
 			}
 			s->in = false;
 		}
@@ -606,7 +722,11 @@ fw_session(uint32_t id, const struct qcom_iris_hfi_packet *p)
 	default:
 		break;
 	}
-	fw_decode(s);
+	if (s->encoder) {
+		fw_encode(s);
+	} else {
+		fw_decode(s);
+	}
 }
 
 /* the unit's doorbell: what is in the command queue is done at once */
@@ -1622,6 +1742,354 @@ sample_fails(void)
 	WAIT_FOR(iris_recoveries == 1, 3000);
 }
 
+/* ---- the encoder: iris_encoder.c over the driver */
+
+static struct iris_encoder *
+encoder_made(bool hevc, uint32_t width, uint32_t height, uint32_t gop)
+{
+	struct iris_encoder_want want = { .hevc = hevc, .width = width, .height = height, .fps = 60, .bitrate = 8000000, .gop = gop };
+	char why[96];
+	struct iris_encoder *e = iris_encoder_open(&want, why);
+
+	CHECK(e != NULL, "%s", why);
+	return e;
+}
+
+/* a picture whose every sample follows from its time, in rows longer than it */
+static int
+encoder_given(struct iris_encoder *e, uint32_t width, uint32_t height, uint32_t seed, bool key, unsigned ms)
+{
+	uint32_t stride = width + 66;
+	uint8_t *planes = malloc(stride * height / 2 * 3);
+	int result;
+
+	memset(planes, GUARD, stride * height / 2 * 3);
+	for (uint32_t row = 0; row < height / 2 * 3; row++) {
+		for (uint32_t x = 0; x < width; x++) {
+			planes[row * stride + x] = (uint8_t)sample_of(seed, x, row >= height ? row - height : row, row >= height, 8);
+		}
+	}
+	result = iris_encoder_submit(e, planes, stride, planes + stride * height, stride, seed, key, 1000 + seed, ms);
+	CHECK(result != IRIS_GONE, "%s", iris_encoder_why(e));
+	free(planes);
+	return result;
+}
+
+/* the next coded picture is that one, whole, a key frame or not, its parameter sets in front */
+static void
+encoder_gives(struct iris_encoder *e, bool hevc, uint32_t seed, bool key)
+{
+	struct iris_coded c;
+	const uint8_t *at, *nal;
+	uint32_t n, sets = 0, slices = 0, picture;
+	int result = iris_encoder_coded(e, &c, 1000);
+
+	CHECK(result == IRIS_DONE && c.data != NULL && !c.last && c.frame == 1000 + seed && c.key == key, "%d: frame %lld for %u, key %d", result,
+	    (long long)c.frame, seed, c.key);
+	if (result != IRIS_DONE || c.data == NULL) {
+		return;
+	}
+	for (at = c.data; iris_next_nal(&at, c.data + c.bytes, &nal, &n);) {
+		const uint8_t *set = coded_sets[hevc][sets];
+
+		if (sets < (hevc ? 3 : 2) && key) {
+			CHECK(n == set[0] && memcmp(nal, set + 1, n) == 0, "parameter set %u: %u bytes", sets, n);
+			sets++;
+			continue;
+		}
+		slices++;
+		memcpy(&picture, nal + 2, 4);
+		CHECK(n == 6 && picture == (seed | 0x80808080), "slice of %#x", picture);
+	}
+	CHECK(slices == 1 && sets == (key ? hevc ? 3 : 2 : 0), "%u slices, %u sets", slices, sets);
+}
+
+static void
+start_encodes(const char *args)
+{
+	start(args);
+	WAIT_FOR(told("/dev/hakios-iris is there"), 9000);
+}
+
+/* a stream: key frames where they are due and where one is asked for, the end, and on after it */
+static void
+encoder_stream(bool hevc, uint32_t width, uint32_t height)
+{
+	struct iris_encoder *e = encoder_made(hevc, width, height, 5);
+	struct iris_coded c;
+	uint32_t since = 5, out = 1;
+	bool keys[32] = { 0 };
+
+	if (e == NULL) {
+		return;
+	}
+	CHECK(fw_sessions[0].gop == 4 && fw_sessions[0].bitrate == 8000000 && fw_sessions[0].raw == (width << 16 | height), "told: %u %u",
+	    fw_sessions[0].gop, fw_sessions[0].bitrate);
+	CHECK(iris_encoder_coded(e, &c, 5) == IRIS_LATER, "nothing yet");
+	for (uint32_t i = 1; i <= 14; i++) {
+		keys[i] = i == 8 || since >= 5;
+		since = keys[i] ? 1 : since + 1;
+		if (i == 6) {
+			CHECK(iris_encoder_set(e, 3000000, 0) == IRIS_DONE, "%s", iris_encoder_why(e));
+			CHECK(fw_sessions[0].bitrate == 3000000 && fw_sessions[0].gop == 4, "%u", fw_sessions[0].bitrate);
+		}
+		while (encoder_given(e, width, height, i, i == 8, i - out >= 3 ? 1000 : 0) == IRIS_LATER) {
+			encoder_gives(e, hevc, out, keys[out]);
+			out++;
+		}
+		if (i % 4 == 0) {
+			encoder_gives(e, hevc, out, keys[out]);
+			out++;
+		}
+	}
+	CHECK(iris_encoder_drain(e) == IRIS_DONE, "%s", iris_encoder_why(e));
+	while (out <= 14) {
+		encoder_gives(e, hevc, out, keys[out]);
+		out++;
+	}
+	CHECK(iris_encoder_coded(e, &c, 1000) == IRIS_DONE && c.last && c.data == NULL, "the end");
+	CHECK(encoder_given(e, width, height, 15, true, 1000) == IRIS_DONE, "and on");
+	encoder_gives(e, hevc, 15, true);
+	fw_skip_next = true;
+	CHECK(encoder_given(e, width, height, 16, false, 1000) == IRIS_DONE && encoder_given(e, width, height, 17, false, 1000) == IRIS_DONE, "in");
+	CHECK(iris_encoder_coded(e, &c, 1000) == IRIS_DONE && c.data == NULL && !c.last && c.frame == 1016, "nothing made of it");
+	encoder_gives(e, hevc, 17, false);
+	/* (times that do not grow are made to) */
+	CHECK(e->last_tag == 17, "%llu", (unsigned long long)e->last_tag);
+	iris_encoder_close(e);
+	CHECK(fw_sessions[0].id == 0, "closed in the unit too");
+}
+
+static void
+encodes_h264(void)
+{
+	struct iris_encoder_want want = { .hevc = true, .width = 1920, .height = 1080, .fps = 30, .bitrate = 8000000, .gop = 30 };
+	char why[96];
+
+	start_encodes("iris=2 iris_enc=1");
+	CHECK(iris_encoder_level() == 1, "%u", iris_encoder_level());
+	CHECK(iris_encoder_open(&want, why) == NULL && strstr(why, "does not take it") != NULL, "HEVC wants iris_enc=2: %s", why);
+	encoder_stream(false, 1206, 2622);              /* the screen's */
+	encoder_stream(false, 640, 360);
+	WAIT_FOR(!iris_core.powered, 4000);
+	lck_mtx_lock(&iris_lock);
+	CHECK(dma_total == 0 && kept == NULL, "all of its memory back: %llu", (unsigned long long)dma_total);
+	lck_mtx_unlock(&iris_lock);
+}
+
+static void
+encodes_hevc(void)
+{
+	start_encodes("iris=2 iris_enc=2");
+	CHECK(iris_encoder_level() == 2, "%u", iris_encoder_level());
+	encoder_stream(true, 1920, 1080);
+}
+
+/* beside a decoder */
+static void
+encodes_beside(void)
+{
+	struct iris_encoder *e;
+	uint32_t id;
+
+	start_encodes("iris=2 iris_enc=1");
+	id = session_made(HAKIOS_IRIS_HEVC, 1280, 720);
+	e = encoder_made(false, 1280, 720, 30);
+	for (uint32_t i = 1; i < 4; i++) {
+		CHECK(encoder_given(e, 1280, 720, i, false, 500) == IRIS_DONE, "in");
+		whole_stream(id, 1280, 720, 10, 10 * i, 3);
+		encoder_gives(e, false, i, i == 1);
+	}
+	closed(id);
+	CHECK(encoder_given(e, 1280, 720, 4, false, 500) == IRIS_DONE, "in");
+	encoder_gives(e, false, 4, false);
+	iris_encoder_close(e);
+}
+
+/* without the boot-arg: nothing of it is there */
+static void
+encodes_off(void)
+{
+	struct hakios_iris_encode_open o = { .width = 640, .height = 480, .fps = 30, .bitrate = 1000000, .gop = 30 };
+
+	CHECK(iris_encoder_level() == 0, "no node");
+	start_encodes("iris=2");
+	CHECK(iris_encoder_level() == 0 && fake_dev_ioctl(NODE, HAKIOS_IRIS_ENCODE_OPEN, &o) == ENODEV, "off");
+}
+
+static void
+encodes_fails(void)
+{
+	struct iris_encoder *e;
+	struct iris_coded c;
+
+	start_encodes("iris=2 iris_enc=1");
+	e = encoder_made(false, 640, 480, 30);
+	CHECK(encoder_given(e, 640, 480, 1, false, 500) == IRIS_DONE, "in");
+	encoder_gives(e, false, 1, true);
+	fw_error_next = true;
+	CHECK(encoder_given(e, 640, 480, 2, false, 500) == IRIS_DONE, "in");
+	CHECK(iris_encoder_coded(e, &c, 2000) == IRIS_GONE && iris_encoder_why(e)[0] != 0, "the unit broke");
+	CHECK(iris_encoder_drain(e) == IRIS_GONE && iris_encoder_set(e, 1000000, 0) == IRIS_GONE, "and stays so");
+	iris_encoder_close(e);
+	WAIT_FOR(iris_recoveries == 1, 3000);
+	WAIT_FOR(!iris_core.powered, 1000);
+	fw_silent = false;
+	e = encoder_made(false, 640, 480, 30);          /* the next session is a good one */
+	CHECK(encoder_given(e, 640, 480, 1, false, 500) == IRIS_DONE, "in");
+	encoder_gives(e, false, 1, true);
+	fw_silent_after = fw_pictures;
+	CHECK(encoder_given(e, 640, 480, 2, false, 500) == IRIS_DONE && iris_encoder_coded(e, &c, 100) == IRIS_LATER, "it says nothing more");
+	iris_encoder_close(e);
+	WAIT_FOR(iris_recoveries == 2, 3000);
+}
+
+static void
+encodes_wrong_calls(void)
+{
+	static const struct hakios_iris_encode_open good = { .width = 640, .height = 480, .fps = 30, .bitrate = 1000000, .gop = 30 };
+	struct hakios_iris_encode_open o;
+	struct hakios_iris_encode s = { 0 };
+	struct hakios_iris_coded r = { 0 };
+	struct hakios_iris_encode_set set = { 0 };
+	struct hakios_iris_submit in = { 0 };
+	uint8_t *planes = calloc(1, 640 * 480 * 2), out[4096];
+	uint32_t decoder;
+
+	start_encodes("iris=2 iris_enc=2");
+#define REFUSED(field, value)   o = good; o.field = (value); \
+	CHECK(fake_dev_ioctl(NODE, HAKIOS_IRIS_ENCODE_OPEN, &o) == EINVAL, #field " " #value)
+	REFUSED(codec, 2);
+	REFUSED(width, 126);
+	REFUSED(width, 641);
+	REFUSED(height, 8194);
+	REFUSED(width, 0xfffffffe);
+	REFUSED(fps, 0);
+	REFUSED(fps, 1000);
+	REFUSED(bitrate, 0);
+	REFUSED(bitrate, 0xffffffff);
+	REFUSED(gop, 0);
+	REFUSED(profile, 110);
+	o = good;
+	o.width = 7680;
+	o.height = 4320;
+	CHECK(fake_dev_ioctl(NODE, HAKIOS_IRIS_ENCODE_OPEN, &o) == EINVAL, "8K");
+	CHECK(fw_boots == 1, "none of them starts the unit: %u", fw_boots);
+	o = good;
+	o.profile = 66;
+	CHECK(fake_dev_ioctl(NODE, HAKIOS_IRIS_ENCODE_OPEN, &o) == 0 && o.output_bytes >= 640 * 480, "baseline: %u bytes", o.output_bytes);
+	decoder = session_made(HAKIOS_IRIS_H264, 640, 480);
+	s.id = r.id = set.id = in.id = o.id;
+	in.data = (uintptr_t)planes;
+	in.bytes = 100;
+	CHECK(fake_dev_ioctl(NODE, HAKIOS_IRIS_SUBMIT, &in) == EINVAL, "an encoder is no decoder");
+	s.luma = s.chroma = (uintptr_t)planes;
+	s.luma_stride = s.chroma_stride = 640;
+	s.id = decoder;
+	CHECK(fake_dev_ioctl(NODE, HAKIOS_IRIS_ENCODE, &s) == EINVAL, "nor the other way round");
+	s.id = o.id;
+	s.luma_stride = 639;
+	CHECK(fake_dev_ioctl(NODE, HAKIOS_IRIS_ENCODE, &s) == EINVAL, "rows too short");
+	s.luma_stride = 640;
+	s.chroma = 0;
+	CHECK(fake_dev_ioctl(NODE, HAKIOS_IRIS_ENCODE, &s) == EINVAL, "no colours");
+	set.bitrate = 1;
+	CHECK(fake_dev_ioctl(NODE, HAKIOS_IRIS_ENCODE_SET, &set) == EINVAL, "a bit a second");
+	CHECK(fake_dev_ioctl(NODE, HAKIOS_IRIS_CODED, &r) == EAGAIN, "nothing");
+	/* a real one, and first too little room for it */
+	for (uint32_t row = 0; row < 720; row++) {
+		for (uint32_t x = 0; x < 640; x++) {
+			planes[row * 640 + x] = (uint8_t)sample_of(7, x, row >= 480 ? row - 480 : row, row >= 480, 8);
+		}
+	}
+	s.chroma = (uintptr_t)planes + 640 * 480;
+	s.tag = 7;
+	s.timeout_ms = r.timeout_ms = 1000;
+	CHECK(fake_dev_ioctl(NODE, HAKIOS_IRIS_ENCODE, &s) == 0, "in");
+	r.data = (uintptr_t)out;
+	r.capacity = 5;
+	CHECK(fake_dev_ioctl(NODE, HAKIOS_IRIS_CODED, &r) == EMSGSIZE, "too little room");
+	r.capacity = sizeof(out);
+	CHECK(fake_dev_ioctl(NODE, HAKIOS_IRIS_CODED, &r) == 0 && r.bytes == 25 && r.flags == HAKIOS_IRIS_KEY && r.tag == 7, "still there: %u, %#x",
+	    r.bytes, r.flags);
+	closed(decoder);
+	closed(o.id);
+	free(planes);
+}
+
+/* a coded picture taken apart, and HEVC's record */
+static void
+encodes_parts(void)
+{
+	static const uint8_t stream[] = { 9, 0, 0, 0, 1, 0x67, 1, 0, 0, 3, 0, 0, 0, 1, 0x68, 0, 0, 1, 0, 0, 1, 0x65, 0, 1, 2, 0, 0 };
+	static const uint32_t lengths[] = { 5, 1, 4 };
+	static const uint8_t kinds[] = { 0x67, 0x68, 0x65 };
+	const uint8_t *at = stream, *nal, (*sets)[24] = coded_sets[1];
+	uint8_t record[128], noise[64];
+	uint32_t n, i = 0;
+
+	while (iris_next_nal(&at, stream + sizeof(stream), &nal, &n)) {
+		CHECK(i < 3 && n == lengths[i] && nal[0] == kinds[i], "unit %u: %#x, %u bytes", i, nal[0], n);
+		i++;
+	}
+	CHECK(i == 3, "%u units", i);
+	n = iris_hevc_record(sets[0] + 1, sets[0][0], sets[1] + 1, sets[1][0], sets[2] + 1, sets[2][0], record, sizeof(record));
+	CHECK(n == 23 + 15 + 5 + 18 + 4 && record[0] == 1 && record[1] == 1 && record[2] == 0x60 && record[6] == 0xb0 && record[12] == 123 &&
+	    record[21] == 0x0f && record[22] == 3, "%u bytes, level %u", n, record[12]);
+	CHECK(parameter_sets(true, record, n, NULL) == 3 * 4 + 5 + 18 + 4, "and read again");
+	CHECK(iris_hevc_record(sets[0] + 1, sets[0][0], sets[1] + 1, sets[1][0], sets[2] + 1, sets[2][0], record, n - 1) == 0, "too little room");
+	CHECK(iris_hevc_record(sets[0] + 1, sets[0][0], sets[1] + 1, 10, sets[2] + 1, sets[2][0], record, sizeof(record)) == 0, "cut short");
+	srandom(2);
+	for (unsigned round = 0; round < 200000; round++) {
+		uint32_t size = (uint32_t)random() % (sizeof(noise) + 1), sum = 0;
+		uint8_t *copy = malloc(size);
+
+		for (uint32_t k = 0; k < size; k++) {
+			copy[k] = (uint8_t)(random() % 4 == 0 ? 2 : random() % 2);
+		}
+		for (at = copy; iris_next_nal(&at, copy + size, &nal, &n);) {
+			CHECK(nal >= copy + 3 && nal + n <= copy + size && n != 0 && nal[n - 1] != 0, "inside");
+			sum += 3 + n;
+		}
+		CHECK(sum <= size, "%u of %u", sum, size);
+		free(copy);
+	}
+}
+
+/* what an encoder's session takes of memory, and that a picture on its side needs no less than its height asks for */
+static void
+encodes_sizes(void)
+{
+	static const struct { uint32_t w, h; } list[] = { { 1920, 1080 }, { 1080, 1920 }, { 1206, 2622 }, { 3840, 2160 }, { 2160, 3840 }, { 4096, 2304 } };
+	static const enum qcom_iris_buffer inner[] = { QcomIrisBufBin, QcomIrisBufComv, QcomIrisBufNonComv, QcomIrisBufLine, QcomIrisBufScratch2,
+		QcomIrisBufArp, QcomIrisBufVpss };
+
+	for (unsigned hevc = 0; hevc < 2; hevc++) {
+		for (unsigned i = 0; i < COUNT(list); i++) {
+			uint32_t block = hevc ? 32 : 16;
+			struct qcom_iris_buffer_query q = { .encoder = true, .codec = hevc ? QcomIrisCodecHevc : QcomIrisCodecH264,
+				.src_width = (list[i].w + 127) & ~127u, .src_height = (list[i].h + 31) & ~31u, .crop_width = list[i].w, .crop_height = list[i].h,
+				.dst_width = (list[i].w + block - 1) & ~(block - 1), .dst_height = (list[i].h + block - 1) & ~(block - 1), .num_vpp_pipe = 2,
+				.max_mbpf = 8192 * 4352 / 256, .frame_rc = 1, .stage = 2 };
+			uint64_t all = (uint64_t)qcom_iris_buffer_size(&q, QcomIrisBufInput) * IRIS_INPUTS +
+			    (uint64_t)qcom_iris_buffer_size(&q, QcomIrisBufOutput) * IRIS_CODED;
+			uint32_t left = size_vpss_line_buf_vpu33(2, q.dst_height, q.dst_width);
+
+			CHECK(qcom_iris_buffer_size(&q, QcomIrisBufInput) >= q.src_width * q.src_height / 2 * 3, "a picture");
+			CHECK(qcom_iris_buffer_size(&q, QcomIrisBufLine) > left, "the scaler's lines: %u of %u", left, qcom_iris_buffer_size(&q, QcomIrisBufLine));
+			fprintf(stderr, "  %s %4ux%4u:", hevc ? "HEVC " : "H.264", list[i].w, list[i].h);
+			for (unsigned k = 0; k < COUNT(inner); k++) {
+				uint32_t bytes = qcom_iris_buffer_size(&q, inner[k]), count = qcom_iris_buffer_count(&q, inner[k]);
+
+				all += (uint64_t)bytes * count;
+				fprintf(stderr, " %u:%uKx%u", inner[k], bytes >> 10, count);
+			}
+			fprintf(stderr, "; %llu MB\n", (unsigned long long)all >> 20);
+			CHECK(all < IRIS_DMA_MOST / 2, "%llu MB", (unsigned long long)all >> 20);
+		}
+	}
+}
+
 static bool one_waited(void *context, int64_t frame) { return frame == *(int64_t *)context; }
 
 /* records and samples cut short or damaged stay inside their memory (the sanitizers), and the history */
@@ -1859,6 +2327,9 @@ main(int argc, char **argv)
 		{ "size_change", size_change }, { "rests", rests }, { "dies", dies }, { "error_and_given_up", error_and_given_up },
 		{ "process_gone", process_gone }, { "camera_beside", camera_beside }, { "wrong_calls", wrong_calls },
 		{ "sample_parts", sample_parts }, { "sample_streams", sample_streams }, { "sample_fails", sample_fails },
+		{ "encodes_parts", encodes_parts }, { "encodes_sizes", encodes_sizes }, { "encodes_off", encodes_off }, { "encodes_h264", encodes_h264 },
+		{ "encodes_hevc", encodes_hevc }, { "encodes_beside", encodes_beside }, { "encodes_fails", encodes_fails },
+		{ "encodes_wrong_calls", encodes_wrong_calls },
 	};
 
 	if (argc < 2) {

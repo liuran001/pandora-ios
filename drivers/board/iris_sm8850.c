@@ -12,7 +12,8 @@
  * cameras' driver takes its SMMU groups at 45), iris_kbps=N (what is asked of the bus while the unit is on, kB/s in the mean, twice
  * that at the peak; default 2500000), iris_rail_idle=N (the corner mmcx and mxc are voted down to while the unit is off, e.g. 64;
  * default 0: they stay where the first run put them, for the display is on the same rail and what it needs is not known here),
- * iris_debug=N (the kinds of messages the firmware is to say: 1 errors, 2 fatal, 8 high; default 3).
+ * iris_debug=N (the kinds of messages the firmware is to say: 1 errors, 2 fatal, 8 high; default 3), iris_enc=N (with iris=2: 1 the
+ * device encodes H.264 too, 2 HEVC as well; default 0; iris_device.c).
  *
  * The firmware is the phone's own, vpu40_2v.mbn: fw/ of a RAM image, or /fw/ or /hakios/fw/ of the root (hakios_nw_fw_file).
  *

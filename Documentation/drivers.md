@@ -123,7 +123,7 @@ side to see it by.
 | `bsd/dev/board/haptic.c` | An Awinic AW86927 vibration motor driver. | `haptic-aw86927` / `haptic=` | part; which pins it is on and the motor's calibration are data (`haptic { }`) |
 | `bsd/dev/board/torch.c` | The flash LED module of a PM8350C. | `torch-pm8350c` / `torch=` | part; the arbiter and where the module is on the PMICs' bus are data (`spmi { }`, `torch { }`) |
 | `bsd/dev/board/camera.c` | cameras on an SM7325 as the board's `camera { }` wires them: sensors (four chips known), CSI, ISP. | `camera-sm7325` / `cam=` | part; each sensor's wiring and supplies, and which is Darwin's back and front camera, are data (`camera { }`), as are where the camera's clocks are in its clock controller and how its PLLs are configured (the SoC file's `camera { }`) |
-| `bsd/dev/board/iris_sm8850.c`, `iris_device.c`, `iris_*.c` | The SM8850's hardware video decoder (Qualcomm iris, VPU 4.0): `/dev/hakios-iris`, H.264 and HEVC. | — / `iris=` | phone: the addresses, streams and clocks are the SM8850's; runs on `pandora` only |
+| `bsd/dev/board/iris_sm8850.c`, `iris_device.c`, `iris_*.c` | The SM8850's hardware video decoder (Qualcomm iris, VPU 4.0): `/dev/hakios-iris`, H.264 and HEVC; and its encoder. | — / `iris=`, `iris_enc=` | phone: the addresses, streams and clocks are the SM8850's; runs on `pandora` only |
 | `bsd/dev/board/virtio_sound.c` | QEMU's sound device as the sink. | QEMU only | any (QEMU) |
 
 ## Wi-Fi, network

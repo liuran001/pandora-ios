@@ -8,6 +8,11 @@
  * when it is gone -- is GIT-LINCC/nx789j-hakios-ios26's sys/nx789j_iris.h and dev/nx789j_iris.c (commit
  * 2399474bf91ca7bde0b535b628e609440dfd3cf6), written anew here for this driver.
  *
+ * The encoder's sessions (iris_enc=1: H.264; 2: HEVC too; 0, the default: none are opened) are the same thing with the ends the
+ * other way round: pictures go in, coded ones come out. What they are told and in what order: Linux's iris_venc.c, as
+ * UniXNU/QcomIris has it (iris_session.c; b42b99fd's corrections), and juniorWee/y700-gen5-macos's VideoEncSession.h, which has
+ * coded on an SM8750.
+ *
  * All of the state is under iris_lock. A session's buffers are only touched by the call that has it (`busy'), which may let the
  * lock go to copy or to sleep; the unit's callbacks only note what came, and what follows from it is done by the next call.
  */
@@ -18,6 +23,7 @@
 #include <mach/mach_types.h>
 #include <mach/vm_param.h>
 #include <miscfs/devfs/devfs.h>
+#include <pexpert/pexpert.h>
 #include <sys/conf.h>
 #include <sys/errno.h>
 #include <sys/param.h>
@@ -38,10 +44,12 @@ extern uint64_t proc_uniqueid(proc_t p);
 #define IRIS_SESSIONS   6
 #define IRIS_INPUTS     4
 #define IRIS_OUTPUTS    32
+#define IRIS_CODED      6               /* an encoder's coded pictures: one being copied, the others the unit's */
 #define IRIS_SPARE      3               /* pictures more than the firmware asks for: one being copied, two on their way */
 #define IRIS_EVENTS     128
 #define IRIS_MOST_PIXELS (4096ull * 2304)       /* more (8K) needs above a gigabyte of buffers: not in IRIS_DMA_MOST, so not begun */
 #define IRIS_NO_PICTURE 0xffffffffu
+#define IRIS_BITRATE_MOST 160000000u    /* what level 5.2 allows, the peak half more: no table of the levels here */
 #define IRIS_WAIT_MOST  1000            /* ms any one call waits for the unit's next word */
 
 /* whose a buffer is */
@@ -50,6 +58,7 @@ enum { OURS = 0, THE_UNITS, READY, THE_CALLERS };
 struct iris_buffer {
 	struct iris_dma *dma;
 	unsigned whose;
+	uint32_t offset, bytes;                 /* an encoder's output: where the coded picture lies in it */
 };
 
 struct iris_client {
@@ -65,7 +74,8 @@ struct iris_client {
 	struct qcom_iris_stream_info said, now; /* the stream as last told, and as the pictures there are were made */
 	struct iris_buffer input[IRIS_INPUTS], output[IRIS_OUTPUTS];
 	unsigned outputs;
-	uint32_t input_bytes;
+	uint32_t input_bytes, output_bytes;
+	uint32_t width, height, stride, scanlines;      /* an encoder's pictures, and how they lie in its input buffers */
 	struct {
 		uint32_t index, flags;
 		uint64_t tag;
@@ -78,6 +88,7 @@ static struct iris_client *clients[IRIS_SESSIONS];
 static uint32_t next_id = 1;
 static uint64_t pictures;
 static int major_number = -1;
+static uint32_t encodes;                        /* iris_enc= */
 
 /* ---- what the unit says ------------------------------------------------------------------------------------------ */
 
@@ -161,7 +172,10 @@ on_output_done(void *context, __unused struct qcom_iris_session *session, const 
 	if (frame->index < c->outputs && c->output[frame->index].whose == THE_UNITS) {
 		if (frame->data_size != 0) {
 			c->output[frame->index].whose = READY;
-			event(c, frame->index, HAKIOS_IRIS_DECODED | (frame->error ? HAKIOS_IRIS_DAMAGED : 0), frame->timestamp);
+			c->output[frame->index].offset = frame->data_offset;
+			c->output[frame->index].bytes = frame->data_size;
+			event(c, frame->index, HAKIOS_IRIS_DECODED | (frame->error ? HAKIOS_IRIS_DAMAGED : 0) |
+			    (c->session.encoder && frame->keyframe ? HAKIOS_IRIS_KEY : 0), frame->timestamp);
 		} else {
 			c->output[frame->index].whose = OURS;
 			if (!frame->last && !c->stopping) {
@@ -372,18 +386,26 @@ client_close(struct iris_client *c, const char *why)
 	kfree_type(struct iris_client, c);
 }
 
+/* a step of an opening is done, with that result: 0, or an errno and the session closed again */
 static int
-client_open(struct hakios_iris_open *o)
+client_opened(struct iris_client *c, int result)
 {
-	struct qcom_iris_buffer_query query = { 0 };
+	if (result != 0 || c->failed) {
+		say("iris: session %u: not opened: error %d\n", c->id, result);
+		client_close(c, "not opened");
+		return result == 0 ? EIO : result < 0 ? -result : result;
+	}
+	return 0;
+}
+
+/* a new session of this process's, with its `busy', the unit running and the firmware told of it; 0 or an errno */
+static int
+client_begin(struct iris_client **made, bool encoder, uint32_t codec)
+{
 	struct iris_client *c;
 	unsigned slot = 0;
 	int result;
 
-	if (o->codec > HAKIOS_IRIS_HEVC || o->width < 96 || o->height < 96 || o->width > 8192 || o->height > 8192 ||
-	    (uint64_t)o->width * o->height > IRIS_MOST_PIXELS) {
-		return EINVAL;
-	}
 	while (slot < IRIS_SESSIONS && clients[slot] != NULL) {
 		slot++;
 	}
@@ -405,17 +427,33 @@ client_open(struct hakios_iris_open *o)
 	}
 	c->ops = session_ops;
 	c->ops.context = c;
-	qcom_iris_session_init(&c->session, &c->ops, &iris_core.header_id, &iris_core.packet_id, qcom_iris_core_session_id(&iris_core), false,
-	    o->codec == HAKIOS_IRIS_HEVC ? QcomIrisCodecHevc : QcomIrisCodecH264, iris_core.num_vpp_pipe);
+	qcom_iris_session_init(&c->session, &c->ops, &iris_core.header_id, &iris_core.packet_id, qcom_iris_core_session_id(&iris_core), encoder,
+	    codec == HAKIOS_IRIS_HEVC ? QcomIrisCodecHevc : QcomIrisCodecH264, iris_core.num_vpp_pipe);
 	result = qcom_iris_core_add_session(&iris_core, &c->session);
 	c->known = result == 0;
 	if (result == 0) {
 		result = qcom_iris_session_open(&c->session);
 	}
-	if (result == 0) {
-		/* pictures in the order they were coded, each as soon as it is there: the toolbox's caller puts them in order */
-		result = qcom_iris_session_set_cap(&c->session, QcomIrisCapOutputOrder, 1);
+	*made = c;
+	return client_opened(c, result);
+}
+
+static int
+client_open(struct hakios_iris_open *o)
+{
+	struct qcom_iris_buffer_query query = { 0 };
+	struct iris_client *c;
+	int result;
+
+	if (o->codec > HAKIOS_IRIS_HEVC || o->width < 96 || o->height < 96 || o->width > 8192 || o->height > 8192 ||
+	    (uint64_t)o->width * o->height > IRIS_MOST_PIXELS) {
+		return EINVAL;
 	}
+	if ((result = client_begin(&c, false, o->codec)) != 0) {
+		return result;
+	}
+	/* pictures in the order they were coded, each as soon as it is there: the toolbox's caller puts them in order */
+	result = qcom_iris_session_set_cap(&c->session, QcomIrisCapOutputOrder, 1);
 	if (result == 0) {
 		result = qcom_iris_decoder_set_format(&c->session, o->width, o->height);
 	}
@@ -438,10 +476,8 @@ client_open(struct hakios_iris_open *o)
 	if (result == 0) {
 		result = qcom_iris_decoder_start_input(&c->session);
 	}
-	if (result != 0 || c->failed) {
-		say("iris: session %u: not opened: error %d\n", c->id, result);
-		client_close(c, "not opened");
-		return result == 0 ? EIO : result < 0 ? -result : result;
+	if ((result = client_opened(c, result)) != 0) {
+		return result;
 	}
 	say("iris: session %u: %s %ux%u for process %d\n", c->id, o->codec == HAKIOS_IRIS_HEVC ? "HEVC" : "H.264", o->width, o->height, c->pid);
 	o->id = c->id;
@@ -450,7 +486,185 @@ client_open(struct hakios_iris_open *o)
 	return 0;
 }
 
+/* bits a second and pictures from key frame to key frame, 0: as they are. While it codes the unit takes them from the next picture on. */
+static int
+encoder_rates(struct iris_client *c, uint32_t bitrate, uint32_t gop)
+{
+	int result = 0;
+
+	if (bitrate != 0) {
+		result = qcom_iris_session_set_cap(&c->session, QcomIrisCapBitrate, bitrate);
+		result = result != 0 ? result : qcom_iris_session_set_cap(&c->session, QcomIrisCapBitratePeak, bitrate / 2 * 3);
+	}
+	if (result == 0 && gop != 0) {
+		result = qcom_iris_session_set_cap(&c->session, QcomIrisCapGopSize, gop - 1);   /* (the pictures between two) */
+	}
+	return result;
+}
+
+static int
+encoder_open(struct hakios_iris_encode_open *o)
+{
+	bool hevc = o->codec == HAKIOS_IRIS_HEVC;
+	struct qcom_iris_buffer_query query = { .encoder = true };
+	struct iris_client *c;
+	int result, profile;
+
+	if (encodes == 0 || (hevc && encodes < 2)) {
+		return ENODEV;
+	}
+	/* (V4L2's numbers: H.264 baseline 0, main 2, high 4; HEVC main 0) */
+	profile = o->profile == 0 ? (hevc ? 0 : 4) : hevc ? (o->profile == 1 ? 0 : -1) :
+	    o->profile == 66 ? 0 : o->profile == 77 ? 2 : o->profile == 100 ? 4 : -1;
+	if (o->codec > HAKIOS_IRIS_HEVC || o->width < 128 || o->height < 128 || o->width > 8192 || o->height > 8192 ||
+	    ((o->width | o->height) & 1) != 0 || (uint64_t)o->width * o->height > IRIS_MOST_PIXELS || o->fps == 0 || o->fps > 240 ||
+	    o->bitrate < 1000 || o->bitrate > IRIS_BITRATE_MOST || o->gop == 0 || o->gop > 100000 || profile < 0) {
+		return EINVAL;
+	}
+	if ((result = client_begin(&c, true, o->codec)) != 0) {
+		return result;
+	}
+	c->width = o->width;
+	c->height = o->height;
+	c->stride = (o->width + 127) & ~127u;
+	c->scanlines = (o->height + 31) & ~31u;
+	result = qcom_iris_encoder_set_format(&c->session, o->width, o->height, c->stride, c->scanlines, o->fps);
+	if (result == 0) {
+		result = qcom_iris_session_set_cap(&c->session, hevc ? QcomIrisCapProfileHevc : QcomIrisCapProfileH264, profile);
+	}
+	if (result == 0 && !hevc && profile == 0) {
+		result = qcom_iris_session_set_cap(&c->session, QcomIrisCapEntropyMode, 0);     /* (baseline has no CABAC) */
+	}
+	if (result == 0) {
+		/* a decoder can begin at each key frame: a file is cut there, a stream joined */
+		result = qcom_iris_session_set_cap(&c->session, QcomIrisCapPrependSpsPpsToIdr, 1);
+	}
+	if (result == 0) {
+		result = encoder_rates(c, o->bitrate, o->gop);
+	}
+	if (result == 0) {
+		query.codec = c->session.codec;
+		query.src_width = c->session.src_width;
+		query.src_height = c->session.src_height;
+		query.crop_width = o->width;
+		query.crop_height = o->height;
+		query.dst_width = c->session.dst_width;
+		query.dst_height = c->session.dst_height;
+		query.num_vpp_pipe = c->session.num_vpp_pipe;
+		query.max_mbpf = 8192 * 4352 / 256;
+		query.frame_rc = 1;
+		c->input_bytes = qcom_iris_buffer_size(&query, QcomIrisBufInput);
+		c->output_bytes = qcom_iris_buffer_size(&query, QcomIrisBufOutput);
+		if (c->input_bytes < c->stride * c->scanlines / 2 * 3 || c->output_bytes == 0) {
+			result = EINVAL;
+		}
+		for (unsigned i = 0; i < IRIS_INPUTS && result == 0; i++) {
+			c->input[i].dma = iris_dma_alloc(c->input_bytes);
+			result = c->input[i].dma == NULL ? ENOMEM : 0;
+		}
+		while (c->outputs < IRIS_CODED && result == 0) {
+			c->output[c->outputs].dma = iris_dma_alloc(c->output_bytes);
+			result = c->output[c->outputs].dma == NULL ? ENOMEM : 0;
+			c->outputs += result == 0;
+		}
+	}
+	if (result == 0) {
+		result = qcom_iris_encoder_start_input(&c->session);
+	}
+	if (result == 0) {
+		result = qcom_iris_encoder_start_output(&c->session);
+	}
+	c->outputs_on = result == 0;
+	if (result == 0) {
+		result = client_follow(c);              /* (its buffers for the coded pictures) */
+	}
+	if ((result = client_opened(c, result)) != 0) {
+		return result;
+	}
+	say("iris: session %u: %s encoder %ux%u, %u a second, %u kb/s, a key frame every %u, for process %d\n", c->id, hevc ? "HEVC" : "H.264",
+	    o->width, o->height, o->fps, o->bitrate / 1000, o->gop, c->pid);
+	o->id = c->id;
+	o->output_bytes = c->output_bytes;
+	o->reserved = 0;
+	c->busy = false;
+	return 0;
+}
+
 /* ---- the calls --------------------------------------------------------------------------------------------------- */
+
+/* rows of a picture's plane into the unit's buffer, what lies past its edges like the edge (it is coded too, and then cut off) */
+static int
+plane_in(vm_offset_t to, uint32_t stride, uint32_t scanlines, user_addr_t from, uint32_t from_stride, uint32_t bytes, uint32_t rows,
+    uint32_t sample)
+{
+	int result = 0;
+
+	for (uint32_t row = 0; row < rows && result == 0; row++) {
+		uint8_t *line = (uint8_t *)(to + (vm_offset_t)stride * row);
+
+		result = copyin(from + (user_addr_t)from_stride * row, line, bytes);
+		for (uint32_t x = bytes; x < stride && result == 0; x++) {
+			line[x] = line[x - sample];
+		}
+	}
+	for (uint32_t row = rows; row < scanlines && result == 0; row++) {
+		memcpy((void *)(to + (vm_offset_t)stride * row), (const void *)(to + (vm_offset_t)stride * (rows - 1)), stride);
+	}
+	return result;
+}
+
+static int
+encode(struct iris_client *c, const struct hakios_iris_encode *e)
+{
+	uint64_t until = iris_now_ms() + MIN(e->timeout_ms, IRIS_WAIT_MOST);
+	int result;
+
+	if (e->luma == 0 || e->chroma == 0 || e->luma_stride < c->width || e->chroma_stride < c->width || (e->flags & ~HAKIOS_IRIS_KEY) != 0) {
+		return EINVAL;
+	}
+	for (;;) {
+		iris_unit_wait(0);
+		if ((result = client_follow(c)) != 0) {
+			return result;
+		}
+		for (unsigned i = 0; i < IRIS_INPUTS && (c->session.sub_state & QcomIrisSubDrain) == 0; i++) {
+			struct iris_dma *dma = c->input[i].dma;
+			vm_size_t luma = (vm_size_t)c->stride * c->scanlines;
+
+			if (c->input[i].whose != OURS) {
+				continue;
+			}
+			lck_mtx_unlock(&iris_lock);
+			result = plane_in(dma->va, c->stride, c->scanlines, (user_addr_t)e->luma, e->luma_stride, c->width, c->height, 1);
+			if (result == 0) {
+				result = plane_in(dma->va + luma, c->stride, c->scanlines / 2, (user_addr_t)e->chroma, e->chroma_stride, c->width,
+				    c->height / 2, 2);
+			}
+			if (result == 0) {
+				hakios_cache_clean(dma->va, dma->va + luma / 2 * 3);
+			}
+			lck_mtx_lock(&iris_lock);
+			if (result != 0) {
+				return result;
+			}
+			if ((result = client_follow(c)) != 0) {
+				return result;
+			}
+			if (((e->flags & HAKIOS_IRIS_KEY) != 0 && qcom_iris_encoder_request_sync_frame(&c->session) != 0) ||
+			    qcom_iris_session_queue_input(&c->session, i, dma->iova, dma->bytes, 0, (uint32_t)(luma / 2 * 3), e->tag, 0) != 0) {
+				c->failed = true;
+				return EIO;
+			}
+			c->input[i].whose = THE_UNITS;
+			c->taken++;
+			return 0;
+		}
+		if (iris_now_ms() >= until) {
+			return EAGAIN;
+		}
+		iris_unit_wait(IRIS_WAIT_MOST);
+	}
+}
 
 static int
 submit(struct iris_client *c, const struct hakios_iris_submit *s)
@@ -499,17 +713,18 @@ submit(struct iris_client *c, const struct hakios_iris_submit *s)
 	}
 }
 
+/* until there is an event (0), nothing more comes (EIO), or the time is over (EAGAIN) */
 static int
-receive(struct iris_client *c, struct hakios_iris_receive *r)
+event_wait(struct iris_client *c, uint32_t ms)
 {
-	uint64_t until = iris_now_ms() + MIN(r->timeout_ms, IRIS_WAIT_MOST);
+	uint64_t until = iris_now_ms() + MIN(ms, IRIS_WAIT_MOST);
 	int result;
 
 	for (;;) {
 		iris_unit_wait(0);
 		result = client_follow(c);
 		if (c->events != 0) {                   /* (what came before a failure is still good) */
-			break;
+			return 0;
 		}
 		if (result != 0) {
 			return result;
@@ -519,11 +734,36 @@ receive(struct iris_client *c, struct hakios_iris_receive *r)
 		}
 		iris_unit_wait(IRIS_WAIT_MOST);
 	}
+}
+
+/* the first event is taken: the end of a drain lets the unit go on */
+static void
+event_taken(struct iris_client *c)
+{
+	uint32_t flags = c->event[c->first].flags;
+
+	c->first = (c->first + 1) % IRIS_EVENTS;
+	c->events--;
+	if ((flags & HAKIOS_IRIS_LAST) && !c->failed) {
+		c->end_seen = 0;
+		if ((c->session.sub_state & QcomIrisSubDrainLast) != 0 &&
+		    (c->session.encoder ? qcom_iris_encoder_resume(&c->session) : qcom_iris_decoder_resume(&c->session)) != 0) {
+			c->failed = true;               /* (the pictures are all there; the next call says so) */
+		}
+	}
+}
+
+static int
+receive(struct iris_client *c, struct hakios_iris_receive *r)
+{
+	int result = event_wait(c, r->timeout_ms);
+
+	if (result != 0) {
+		return result;
+	}
 	r->index = c->event[c->first].index;
 	r->flags = c->event[c->first].flags;
 	r->tag = c->event[c->first].tag;
-	c->first = (c->first + 1) % IRIS_EVENTS;
-	c->events--;
 	r->width = c->now.crop_width;
 	r->height = c->now.crop_height;
 	r->depth = (c->now.bit_depth & 0xffff) == 10 ? 10 : 8;
@@ -531,12 +771,47 @@ receive(struct iris_client *c, struct hakios_iris_receive *r)
 	if (r->flags & HAKIOS_IRIS_DECODED) {
 		c->output[r->index].whose = THE_CALLERS;
 	}
-	if ((r->flags & HAKIOS_IRIS_LAST) && !c->failed) {
-		c->end_seen = 0;
-		if ((c->session.sub_state & QcomIrisSubDrainLast) != 0 && qcom_iris_decoder_resume(&c->session) != 0) {
-			c->failed = true;               /* (the pictures are all there; the next call says so) */
-		}
+	event_taken(c);
+	return 0;
+}
+
+static int
+coded(struct iris_client *c, struct hakios_iris_coded *r)
+{
+	int result = event_wait(c, r->timeout_ms);
+	uint32_t index;
+
+	if (result != 0) {
+		return result;
 	}
+	index = c->event[c->first].index;
+	r->flags = c->event[c->first].flags & ~HAKIOS_IRIS_DECODED;
+	r->tag = c->event[c->first].tag;
+	r->bytes = r->reserved = 0;
+	if (index != IRIS_NO_PICTURE) {
+		struct iris_buffer *b = &c->output[index];
+
+		if (b->offset > b->dma->bytes || b->bytes > b->dma->bytes - b->offset) {
+			say("iris: session %u: %u bytes at %u of a buffer of %u\n", c->id, b->bytes, b->offset, b->dma->bytes);
+			c->failed = true;
+			return EIO;
+		}
+		if (b->bytes > r->capacity) {
+			return EMSGSIZE;                /* (it is still there: asked again with room for output_bytes) */
+		}
+		event_taken(c);
+		b->whose = THE_CALLERS;
+		lck_mtx_unlock(&iris_lock);
+		hakios_cache_invalidate(b->dma->va + b->offset, b->dma->va + b->offset + b->bytes);
+		result = copyout((const void *)(b->dma->va + b->offset), (user_addr_t)r->data, b->bytes);
+		lck_mtx_lock(&iris_lock);
+		b->whose = OURS;
+		r->bytes = b->bytes;
+		c->given += result == 0;
+		(void)client_follow(c);
+		return result;
+	}
+	event_taken(c);
 	return 0;
 }
 
@@ -607,12 +882,12 @@ drain(struct iris_client *c)
 		if ((result = client_follow(c)) != 0) {
 			return result;
 		}
-		if (c->outputs_on) {
-			break;
-		}
 		if (c->taken == 0) {
 			event(c, IRIS_NO_PICTURE, HAKIOS_IRIS_LAST, 0);
 			return 0;
+		}
+		if (c->outputs_on) {
+			break;
 		}
 		if (iris_now_ms() >= until) {
 			return EIO;                     /* (the unit has not found the stream's beginning in what it was given) */
@@ -621,7 +896,7 @@ drain(struct iris_client *c)
 	}
 	c->end_seen = 0;
 	c->draining = true;
-	if (qcom_iris_decoder_drain(&c->session) != 0) {
+	if ((c->session.encoder ? qcom_iris_encoder_drain(&c->session) : qcom_iris_decoder_drain(&c->session)) != 0) {
 		c->failed = true;
 		return EIO;
 	}
@@ -651,12 +926,33 @@ iris_ioctl(__unused dev_t dev, u_long command, caddr_t data, __unused int flag, 
 		strlcpy(info->version, iris_core.version, sizeof(info->version));
 	} else if (command == HAKIOS_IRIS_OPEN) {
 		result = client_open((struct hakios_iris_open *)data);
+	} else if (command == HAKIOS_IRIS_ENCODES) {
+		*(uint32_t *)(void *)data = encodes;
+	} else if (command == HAKIOS_IRIS_ENCODE_OPEN) {
+		result = encoder_open((struct hakios_iris_encode_open *)data);
 	} else if (command == HAKIOS_IRIS_SUBMIT || command == HAKIOS_IRIS_RECEIVE || command == HAKIOS_IRIS_PICTURE ||
+	    command == HAKIOS_IRIS_ENCODE || command == HAKIOS_IRIS_CODED || command == HAKIOS_IRIS_ENCODE_SET ||
 	    command == HAKIOS_IRIS_DRAIN || command == HAKIOS_IRIS_CLOSE) {
+		bool of_encoder = command == HAKIOS_IRIS_ENCODE || command == HAKIOS_IRIS_CODED || command == HAKIOS_IRIS_ENCODE_SET;
+
 		/* (every one of these begins with the session's number) */
 		c = client_take(*(const uint32_t *)(const void *)data, &result);
 		if (c != NULL && command == HAKIOS_IRIS_CLOSE) {
 			client_close(c, "closed");
+		} else if (c != NULL && command != HAKIOS_IRIS_DRAIN && of_encoder != c->session.encoder) {
+			result = EINVAL;                /* (a decoder is not given pictures, nor an encoder coded ones) */
+			c->busy = false;
+		} else if (c != NULL && of_encoder) {
+			if (command == HAKIOS_IRIS_ENCODE_SET) {
+				const struct hakios_iris_encode_set *set = (const struct hakios_iris_encode_set *)data;
+
+				result = c->failed ? EIO : set->bitrate > IRIS_BITRATE_MOST || (set->bitrate != 0 && set->bitrate < 1000) ||
+				    set->gop > 100000 ? EINVAL : encoder_rates(c, set->bitrate, set->gop) != 0 ? EIO : 0;
+			} else {
+				result = command == HAKIOS_IRIS_ENCODE ? encode(c, (const struct hakios_iris_encode *)data) :
+				    coded(c, (struct hakios_iris_coded *)data);
+			}
+			c->busy = false;
 		} else if (c != NULL) {
 			result = command == HAKIOS_IRIS_SUBMIT ? submit(c, (const struct hakios_iris_submit *)data) :
 			    command == HAKIOS_IRIS_RECEIVE ? receive(c, (struct hakios_iris_receive *)data) :
@@ -729,12 +1025,15 @@ static const struct cdevsw iris_cdevsw = {
 bool
 iris_device_make(void)
 {
+	(void)PE_parse_boot_argn("iris_enc", &encodes, sizeof(encodes));
+	encodes = MIN(encodes, 2);
 	major_number = cdevsw_add(-1, &iris_cdevsw);
 	if (major_number < 0 ||
 	    devfs_make_node(makedev(major_number, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-iris") == NULL) {
 		say("iris: /dev/hakios-iris cannot be made\n");
 		return false;
 	}
-	say("iris: /dev/hakios-iris is there: H.264 and HEVC in hardware\n");
+	say("iris: /dev/hakios-iris is there: H.264 and HEVC in hardware%s\n", encodes == 0 ? "" : encodes == 1 ? ", and H.264 encoded" :
+	    ", and both encoded");
 	return true;
 }
