@@ -87,6 +87,13 @@ config QCOM_SMMU
 	help
 	  The application processors' SMMU: a stream's match, its context, faults (board/smmu.h).
 
+config FAIRPLAY_PAGER
+	bool "FairPlay pager control device (page hook still requires hakios_fp_pager=1)"
+	default y
+	help
+	  /dev/hakios_fp and read-only kern.hakios_fp_stats. The device is present for backend detection,
+	  but registration returns ENXIO and no text_crypter_create hook is installed unless hakios_fp_pager=1.
+
 menu "Common to every Snapdragon"
 
 config QCOM_UFS

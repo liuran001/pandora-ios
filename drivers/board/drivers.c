@@ -26,6 +26,7 @@
 #include "log.h"
 
 extern void hakios_bt_uart_init(void);
+extern void hakios_fairplay_pager_init(void);    /* bsd/dev/board/FairPlayPager.c */
 extern void hakios_scmi_perf_init(void);
 extern void hakios_usb_console_init(void);      /* bsd/dev/board/usb_console.c */
 extern void hakios_prof_start(void);            /* osfmk/arm64/prof.c */
@@ -87,6 +88,9 @@ hakios_drivers_init(void)
 	hakios_input_init();           /* /dev/hakios-touch: the queue every source of touches and keys feeds */
 	hakios_hid_init();             /* /dev/hakios-hid: the HID devices programs make (board/hid.c, MiniIOHIDResource.cpp) */
 	hakios_board_init();            /* which board this is and what it has, in the log (board/board.c) */
+	if (CONFIG_FAIRPLAY_PAGER) {
+		hakios_fairplay_pager_init();  /* /dev/hakios_fp; page hook only with hakios_fp_pager=1 */
+	}
 
 	/* the processor */
 	if (CONFIG_QCOM_SCMI_PERF) {
