@@ -1102,9 +1102,8 @@ static void handle_buffer(struct qcom_iris_session *s, const struct qcom_iris_hf
     const struct qcom_iris_hfi_buffer *b = &copy;
     const uint32_t type = driver_buffer_type(s, b->type);
     if (!type) return;
-    if ((p->port == HFI_PORT_NONE && b->type != HFI_BUFFER_PERSIST) ||
-        (p->port != HFI_PORT_BITSTREAM && p->port != HFI_PORT_RAW && b->type != HFI_BUFFER_PERSIST))
-        return;
+    /* the buffers that belong to no port: the persistent one, and an encoder's ARP (UniXNU/QcomIris b42b99f: it was never given back) */
+    if (p->port != HFI_PORT_BITSTREAM && p->port != HFI_PORT_RAW && b->type != HFI_BUFFER_PERSIST && b->type != HFI_BUFFER_ARP) return;
     struct qcom_iris_frame f = {0};
     f.index = b->index;
     f.device_addr = b->base_address;
@@ -1242,9 +1241,10 @@ static void handle_command(struct qcom_iris_session *s, const struct qcom_iris_h
         if (s->ops->signal) s->ops->signal(s->ops->context, s);
         break;
     case HFI_CMD_STOP:
-        /* iris_hfi_gen2_handle_session_stop: the raw port pauses the CAPTURE side, the bitstream port the OUTPUT side */
-        if (p->port == HFI_PORT_RAW) change_sub_state(s, 0, QcomIrisSubOutputPause);
-        else if (p->port == HFI_PORT_BITSTREAM) change_sub_state(s, 0, QcomIrisSubInputPause);
+        /* iris_hfi_gen2_handle_session_stop; which side a port is depends on the direction (UniXNU/QcomIris b42b99f): an encoder's
+         * raw port is its input */
+        if (p->port == port_of(s, false)) change_sub_state(s, 0, QcomIrisSubOutputPause);
+        else if (p->port == port_of(s, true)) change_sub_state(s, 0, QcomIrisSubInputPause);
         s->responded = true;
         if (s->ops->signal) s->ops->signal(s->ops->context, s);
         break;
