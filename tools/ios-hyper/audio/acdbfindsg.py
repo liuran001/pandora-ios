@@ -33,7 +33,7 @@ for _ in range(tables):
             try:
                 sgl, sgprop = acdbopen.find_gkv(data, cs, kv)
                 graph = acdbopen.sg_list(data, cs, sgl)
-            except Exception as ex:
+            except Exception:
                 continue
             sgs = [s for s, _ in graph]
             if all(s in sgs for s in want_sg):
