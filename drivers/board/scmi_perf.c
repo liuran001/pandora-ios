@@ -33,6 +33,7 @@
 #include <sys/systm.h>
 #include <sys/param.h>
 #include "gov_ease.h"
+#include "prime_rest.h"
 
 #define SCMI_SHMEM_SIZE 0x80UL
 #define SCMI_MAILBOX_SIZE 0x1000UL
@@ -552,6 +553,10 @@ static uint32_t gov_sustain_ms = GOV_SUSTAIN_MS;
  */
 static uint32_t gov_ease;
 extern uint64_t hakios_touch_last;      /* input.c */
+/* prime_rest=1 (prime_rest.h): the prime cores left out while the main ones have room */
+static uint32_t gov_prime_rest;
+static volatile uint32_t gov_cap_khz[SCMI_DOMAINS_MAX]; /* the most each domain's governor allows now; 0: nobody governs it */
+extern bool hakios_thermal_prime_rest(bool rest);       /* thermal.c */
 
 struct gov_burst {
 	uint32_t spent;         /* milliseconds above the sustained speed, less twice the quiet ones since */
@@ -682,13 +687,17 @@ scmi_govern_thread(void *argument, __unused wait_result_t result)
 	const uint32_t sustain_khz = prime ? GOV_SUSTAIN_PRIME_KHZ : GOV_SUSTAIN_MAIN_KHZ;
 	struct gov_burst burst = { 0, false };
 	bool resting = false;
+	/* (prime_rest=1) the main cores are the domain before; the looks the prime ones were left out for, and how often they were */
+	struct prime_rest rest = { false, 0, 0 };
+	bool may_rest = prime && d > 0 && gov_prime_rest != 0;
+	uint32_t rest_looks = 0, rests = 0;
 
 	if (prime) {
 		prime_obeys = fc;
 	}
 	for (;;) {
 		uint64_t now;
-		uint32_t busiest = 0, guard, cap, least, want, need;
+		uint32_t busiest = 0, guard, cap, least, want, need, main_most = 0, main_least = 100;
 		uint64_t touched = hakios_touch_last;
 		bool ours = false, eased;
 
@@ -699,13 +708,20 @@ scmi_govern_thread(void *argument, __unused wait_result_t result)
 		for (unsigned i = 0; i < topology->num_cpus && i < MAX_CPUS; i++) {
 			uint64_t idle, busy;
 
-			if (hakios_cpu_cluster((int)i) != (int)d) {
+			const bool main = may_rest && hakios_cpu_cluster((int)i) == (int)d - 1;
+
+			if (hakios_cpu_cluster((int)i) != (int)d && !main) {
 				continue;
 			}
-			ours = true;
 			idle = hakios_cpu_idle_mach((int)i);
 			busy = (now - then) > (idle - idle_was[i]) ? (now - then) - (idle - idle_was[i]) : 0;
 			idle_was[i] = idle;
+			if (main) {
+				main_most = MAX(main_most, (uint32_t)(100 * busy / (now - then)));
+				main_least = MIN(main_least, (uint32_t)(100 * busy / (now - then)));
+				continue;
+			}
+			ours = true;
 			busiest = MAX(busiest, (uint32_t)(100 * busy / (now - then)));
 		}
 		then = now;
@@ -714,12 +730,29 @@ scmi_govern_thread(void *argument, __unused wait_result_t result)
 			return;
 		}
 		guard = hakios_thermal_guard();
+		if (may_rest) {
+			/* (the main cores' speed as their own governor last asked for it; UINT32_MAX while it is asking) */
+			const uint32_t m = scmi_now[d - 1];
+			const struct prime_rest_look look = { main_most, main_least, m < SCMI_LEVELS_MAX ? scmi_khz[d - 1][m] : 0,
+				gov_cap_khz[d - 1], busiest, at < SCMI_LEVELS_MAX ? scmi_khz[d][at] : 0 };
+			const bool was = rest.resting;
+
+			if (prime_rest_next(&rest, &look) != was) {
+				if (!hakios_thermal_prime_rest(rest.resting)) {
+					hakios_say("scmi-perf: prime_rest=1: the prime cores cannot be left out (park_small=0, thermal=1 or 2 are needed)\n");
+					may_rest = rest.resting = false;
+				}
+				rests += rest.resting;
+			}
+			rest_looks += rest.resting;
+		}
 		least = idle_floor ? MIN(scmi_limit_floor[d], scmi_floor[d]) : govern_level_under(d, least_khz);
 		cap = MAX(least, govern_level_under(d, most_khz - 200000 * MIN(guard, 9)));
 		if (govern_held(&burst, at < SCMI_LEVELS_MAX ? scmi_khz[d][at] : 0, sustain_khz, busiest, gov_sustain_ms)) {
 			cap = MIN(cap, MAX(least, govern_level_under(d, sustain_khz)));
 			held_looks++;
 		}
+		gov_cap_khz[d] = cap < SCMI_LEVELS_MAX ? scmi_khz[d][cap] : 0;
 		/* (12-07) the prime cores' ceiling as a limit, the one thing their firmware is known to be asked for and maybe take */
 		if (prime && scmi_prime_limit_khz != 0) {
 			uint32_t top = scmi_limit_top[d], khz = scmi_prime_limit_khz - 300000 * MIN(guard, 9), limit = scmi_limit_floor[d];
@@ -738,7 +771,6 @@ scmi_govern_thread(void *argument, __unused wait_result_t result)
 		if (at >= SCMI_LEVELS_MAX || scmi_khz[d][at] == 0) {
 			want = cap;             /* (where it was found, its speed not known) */
 		} else {
-			absolutetime_to_nanoseconds(now > touched ? now - touched : 0, &ns);
 			eased = ease_now(gov_ease, ns / NSEC_PER_MSEC);
 			if (eased) {
 				need = ease_cpu_khz(scmi_khz[d][at], busiest, &full);
@@ -775,6 +807,10 @@ scmi_govern_thread(void *argument, __unused wait_result_t result)
 			} else if (++failures >= GOV_FAILURES) {
 				hakios_say("scmi-perf: domain %u: level %u not taken (status %d), %u times: left as it is\n", d, want,
 				    status, failures);
+				gov_cap_khz[d] = 0;
+				if (rest.resting) {
+					(void)hakios_thermal_prime_rest(false); /* (nobody will look after them any more) */
+				}
 				prime_obeys = prime ? false : prime_obeys;
 				return;
 			}
@@ -799,6 +835,10 @@ scmi_govern_thread(void *argument, __unused wait_result_t result)
 			    "ceiling %u, limit %u, held at the sustained speed in %u, eased in %u\n", d, at,
 			    at < SCMI_LEVELS_MAX ? scmi_khz[d][at] : 0, read ? (int)level : -1, low, high, looks,
 			    sets, guard, cap, scmi_limit_now[d], held_looks, eased_looks);
+			if (may_rest) {
+				hakios_say("scmi-perf: prime_rest=1: the prime cores left out in %u of %u looks, %u times\n", rest_looks, looks, rests);
+				rest_looks = rests = 0;
+			}
 			said = now;
 			looks = sets = high = held_looks = eased_looks = 0;
 			low = UINT32_MAX;
@@ -824,6 +864,7 @@ scmi_govern_start(void)
 	(void)PE_parse_boot_argn("scmi_main_least", &gov_main_least_khz, sizeof(gov_main_least_khz));
 	(void)PE_parse_boot_argn("scmi_sustain", &gov_sustain_ms, sizeof(gov_sustain_ms));
 	(void)PE_parse_boot_argn("cpu_ease", &gov_ease, sizeof(gov_ease));
+	(void)PE_parse_boot_argn("prime_rest", &gov_prime_rest, sizeof(gov_prime_rest));
 	gov_sustain_ms = MIN(gov_sustain_ms, 600000);
 	{
 		extern uint64_t hakios_fast_cores(void);

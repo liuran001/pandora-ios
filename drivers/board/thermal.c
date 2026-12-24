@@ -56,6 +56,7 @@
  * its GMU (bsd/dev/board/adreno.c, boot-arg adreno_speed); hakios_thermal_step() tells it how far to go.
  */
 #include <kern/clock.h>
+#include <kern/locks.h>
 #include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
@@ -282,6 +283,9 @@ static struct th_policy guard_policy = { 800, 700, 1000 };
 static TUNABLE(uint32_t, guard_on, "th_guard", 1);
 static volatile uint32_t guard;                 /* 0 to TH_GUARD_MOST */
 static bool guard_may_park, guard_parked;
+static bool prime_resting, prime_out;           /* prime_rest=1 (scmi_perf.c) wants them out; what the scheduler was told */
+static LCK_GRP_DECLARE(prime_group, "hakios-prime");
+static LCK_MTX_DECLARE(prime_lock, &prime_group);
 static bool battery_hot;                        /* (the battery's floor under the guard is where the prime cores are left out, below) */
 
 /*
@@ -334,24 +338,64 @@ hakios_thermal_guard(void)
 	return MAX(guard, least);
 }
 
+/* the cores by the loader's word: the ones it calls small, and all; false: there are no two kinds, or parking is cpufreq.c's */
+static bool
+prime_masks(uint32_t *small, uint32_t *all)
+{
+	const ml_topology_info_t *topology = ml_get_topology_info();
+
+	*small = *all = 0;
+	for (unsigned i = 0; i < topology->num_cpus && i < 32; i++) {
+		uint32_t bit = 1u << topology->cpus[i].cpu_id;
+
+		*all |= bit;
+		*small |= topology->cpus[i].l2_access_penalty != 0 ? bit : 0;
+	}
+	return guard_may_park && *small != 0 && *small != *all;
+}
+
+/* the scheduler told, when either of the two who may leave them out has changed its mind; under prime_lock */
+static void
+prime_tell(uint32_t small, uint32_t all)
+{
+	bool out = guard_parked || prime_resting;
+
+	if (out != prime_out) {
+		sched_perfcontrol_update_recommended_cores(out ? small : all);
+		prime_out = out;
+	}
+}
+
+/* (scmi_perf.c, prime_rest=1) left out while the main cores have room, or given back; false: they cannot be */
+bool hakios_thermal_prime_rest(bool rest);
+bool
+hakios_thermal_prime_rest(bool rest)
+{
+	uint32_t small, all;
+
+	if (!prime_masks(&small, &all)) {
+		return false;
+	}
+	lck_mtx_lock(&prime_lock);
+	prime_resting = rest;
+	prime_tell(small, all);
+	lck_mtx_unlock(&prime_lock);
+	return true;
+}
+
 /* the prime cores (those the loader does not call small) left out of the scheduler's recommended ones, or given back */
 static void
 guard_park(bool park)
 {
-	const ml_topology_info_t *topology = ml_get_topology_info();
-	uint32_t small = 0, all = 0;
+	uint32_t small, all;
 
-	for (unsigned i = 0; i < topology->num_cpus && i < 32; i++) {
-		uint32_t bit = 1u << topology->cpus[i].cpu_id;
-
-		all |= bit;
-		small |= topology->cpus[i].l2_access_penalty != 0 ? bit : 0;
-	}
-	if (!guard_may_park || small == 0 || small == all || park == guard_parked) {
+	if (!prime_masks(&small, &all) || park == guard_parked) {
 		return;
 	}
-	sched_perfcontrol_update_recommended_cores(park ? small : all);
+	lck_mtx_lock(&prime_lock);
 	guard_parked = park;
+	prime_tell(small, all);
+	lck_mtx_unlock(&prime_lock);
 	say("thermal: the guard: the prime cores (%#x) %s\n", all & ~small, park ? "parked" : "back");
 }
 
