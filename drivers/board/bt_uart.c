@@ -1394,14 +1394,30 @@ controller_receive(uint8_t *h4, unsigned room, unsigned wait_ms)
 	return (int)have;
 }
 
+#include "bt_irq.h"
+
+static bool
+controller_sleep(void)
+{
+	return bt_irq_sleep(rx_left != 0 || rx_kept_count != 0);
+}
+
+static void
+controller_kick(void)
+{
+	hakios_irq_kick(&bt_irq);
+}
+
 static const struct board_bt_controller qualcomm_uart = {
 	.name = "the Qualcomm controller on the UART", .send = controller_send, .receive = controller_receive,
+	.sleep = controller_sleep, .kick = controller_kick,
 };
 
 void
 hakios_bt_uart_quiesce(void)
 {
 	returning = true;
+	bt_irq_stop();
 	bt_cleanup();
 	returning = false;
 }
@@ -1509,10 +1525,12 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
 			hakios_say("bt-uart: the controller's address not read or all-00s: the loader's valid MAC is kept\n");
 		}
 		rx_poll_us = 1000;      /* (inside a packet; between packets board/bt_host.c waits, and looks with no wait at all) */
+		bt_irq_start(W->serial_engine);
 		error = board_bt_start(&qualcomm_uart);
 
 		if (error != 0) {
 			hakios_say("bt-uart: not handed to Darwin (%d)\n", error);
+			bt_irq_stop();
 			goto failed;
 		}
 		hakios_say("bt-uart: the controller is Darwin's from here on\n");

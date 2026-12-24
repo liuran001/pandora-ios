@@ -14,6 +14,12 @@ struct board_bt_controller {
 	int (*send)(const uint8_t *h4, unsigned length);
 	/* one whole H4 packet from it, waiting WAIT_MS at most: its length; 0 when none came; < 0 when it failed */
 	int (*receive)(uint8_t *h4, unsigned room, unsigned wait_ms);
+	/*
+	 * NULL, or: a sleep until it has something to say, kick() or a while. false: it cannot tell (any more), nothing was slept: the
+	 * thread looks at its own times
+	 */
+	bool (*sleep)(void);
+	void (*kick)(void);                     /* any context: the sleep ends */
 };
 
 /* The Darwin side made, and a thread carrying packets for good: 0, or an errno (nothing is made then) */

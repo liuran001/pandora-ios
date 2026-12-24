@@ -127,6 +127,9 @@ carry_wake_locked(void)
 {
 	carry_wanted = true;
 	thread_wakeup((event_t)&carry_wanted);
+	if (controller != NULL && controller->kick != NULL) {
+		controller->kick();
+	}
 }
 
 /* what bluetoothd wrote, not sent yet (a line: whole packets, perhaps the start of one more), and the whole packets for
@@ -1214,6 +1217,17 @@ carry(__unused void *parameter, __unused wait_result_t result)
 		if (busy) {
 			last = mach_absolute_time();
 			continue;
+		}
+		if (controller->sleep != NULL) {
+			bool wanted;
+
+			/* (what is wanted from here on kicks, and a kick before the sleep ends it at once) */
+			lck_mtx_lock(&bt_host_lock);
+			wanted = carry_wanted;
+			lck_mtx_unlock(&bt_host_lock);
+			if (wanted || controller->sleep()) {
+				continue;
+			}
 		}
 		clock_interval_to_deadline(look_again_ms(last), NSEC_PER_MSEC, &deadline);
 		lck_mtx_lock(&bt_host_lock);
