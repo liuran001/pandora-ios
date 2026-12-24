@@ -61,7 +61,8 @@ static int rates_from_ies(const unsigned char *p, size_t n, unsigned frequency,
 }
 static int suite(const unsigned char *p, unsigned type)
 { return !p[0] && p[1] == 15 && p[2] == 172 && p[3] == type; }
-static int rsn_supported(const unsigned char *p, size_t n)
+/* akm: 2 WPA2 with a passphrase, 8 WPA3 (SAE), which goes with protected management frames */
+static int rsn_supported(const unsigned char *p, size_t n, unsigned akm)
 {
     if (n < 8 || u16(p) != 1 || !suite(p + 2, 4)) return 0;
     p += 6; n -= 6;
@@ -70,12 +71,12 @@ static int rsn_supported(const unsigned char *p, size_t n)
         unsigned count = u16(p), found = 0;
         p += 2; n -= 2;
         if (!count || count > n / 4) return 0;
-        for (unsigned i = 0; i < count; i++) if (suite(p + 4 * i, list ? 2 : 4)) found = 1;
+        for (unsigned i = 0; i < count; i++) if (suite(p + 4 * i, list ? akm : 4)) found = 1;
         if (!found) return 0;
         p += count * 4; n -= count * 4;
     }
-    if (!n) return 1; /* omitted RSN capabilities = zero */
-    if (n < 2 || (u16(p) & 0x40)) return 0; /* no required PMF support yet */
+    if (!n) return akm == 2; /* omitted RSN capabilities = zero */
+    if (n < 2 || (akm == 2 ? (u16(p) & 0x40) != 0 : !(u16(p) & 0x80))) return 0; /* with WPA2 no required PMF */
     p += 2; n -= 2;
     if (!n) return 1;
     if (n < 2) return 0;
@@ -84,8 +85,20 @@ static int rsn_supported(const unsigned char *p, size_t n)
     p += count * 16; n -= count * 16;
     return !n || (n == 4 && suite(p, 6));
 }
-static int bss_security(unsigned security, const PeachWmiBss *b)
+unsigned peach_station_sae_enable;
+static unsigned char password[63];
+static unsigned password_bytes;
+void peach_station_password(const void *p, size_t bytes)
 {
+    volatile unsigned char *v = password;
+    for (unsigned i = 0; i < sizeof(password); i++) v[i] = 0;
+    password_bytes = p && bytes <= sizeof(password) ? (unsigned)bytes : 0;
+    if (password_bytes) memcpy(password, p, bytes);
+}
+/* akm: which of the network's kinds is used, 0 for an open one */
+static int bss_security(unsigned security, const PeachWmiBss *b, unsigned *akm)
+{
+    *akm = 0;
     const unsigned char *rsn = NULL; unsigned bytes = 0;
     for (size_t off = 0; off < b->ie_bytes;) {
         if (b->ie_bytes - off < 2 || b->ies[off + 1] > b->ie_bytes - off - 2)
@@ -99,8 +112,9 @@ static int bss_security(unsigned security, const PeachWmiBss *b)
     }
     if (security == PeachStationOpen)
         return (b->capability & 16) || rsn ? PeachMhiInvalid : 0;
-    if (!(b->capability & 16) || !rsn || !rsn_supported(rsn, bytes)) return PeachMhiInvalid;
-    return 0;
+    if (!(b->capability & 16) || !rsn) return PeachMhiInvalid;
+    *akm = rsn_supported(rsn, bytes, 2) ? 2 : peach_station_sae_enable && password_bytes && rsn_supported(rsn, bytes, 8) ? 8 : 0;
+    return *akm ? 0 : PeachMhiInvalid;
 }
 int peach_station_candidate(const PeachWmiBss *b, unsigned security)
 {
@@ -108,8 +122,8 @@ int peach_station_candidate(const PeachWmiBss *b, unsigned security)
         b->ies_truncated || !b->beacon_interval || !b->dtim_period || (b->capability & 3) != 1 ||
         (b->frequency >= 2500 && (b->frequency < 4900 || b->frequency >= 5925)))
         return PeachMhiInvalid;
-    int err = bss_security(security, b);
-    unsigned char rates[12]; unsigned count;
+    unsigned char rates[12]; unsigned count, akm;
+    int err = bss_security(security, b, &akm);
     return err ? err : rates_from_ies(b->ies, b->ie_bytes, b->frequency, rates, &count);
 }
 int peach_station_init(PeachStation *s, PeachWmi *w, PeachHtt *h, PeachRx *r, PeachTx *t)
@@ -187,6 +201,64 @@ static int authenticate(PeachStation *s)
         if (u16(p + 24) || u16(p + 26) != 2) return PeachCeProtocol;
         s->on_air_status = u16(p + 28);
         return s->on_air_status ? PeachMhiDeviceError : 0;
+    }
+    return PeachMhiTimeout;
+}
+/* (wifi_sae) the next message of SAE's of this number (1 commit, 2 confirm); the ones sent again meanwhile are passed over */
+static int sae_wait(PeachStation *s, unsigned number, uint64_t timeout_us)
+{
+    uint64_t end = now(s) + timeout_us;
+    for (;;) {
+        uint64_t at = now(s);
+        int err = response_timeout(s, 0xb0, 30, at < end ? end - at : 0);
+        if (err) return err;
+        const unsigned char *p = s->received.frame;
+        if (u16(p + 24) == 3 && u16(p + 26) == number) { s->on_air_status = u16(p + 28); return 0; }
+    }
+}
+/*
+ * SAE: our commit and theirs, our confirm and theirs. An access point under load wants its token back in a second commit (status 76).
+ * A wrong password shows in the confirm alone: theirs does not verify, or it says 15, or nothing any more.
+ */
+static int sae_authenticate(PeachStation *s)
+{
+    unsigned char token[256], sent = 0;
+    unsigned token_bytes = 0, tokens = 0;
+    int err = peach_sae_begin(&s->sae, s->wmi->mac, s->bssid, password, password_bytes);
+    if (err) return PeachMhiInvalid;
+    for (;;) {
+        if (sent++ == 5) return PeachMhiTimeout;
+        header(s, 0xb0); p16(s->frame + 24, 3); p16(s->frame + 26, 1); p16(s->frame + 30, PEACH_SAE_GROUP);
+        memcpy(s->frame + 32, token, token_bytes);
+        memcpy(s->frame + 32 + token_bytes, s->sae.own, PEACH_SAE_COMMIT);
+        err = peach_wmi_mgmt_tx(s->wmi, s->frame, 32 + token_bytes + PEACH_SAE_COMMIT);
+        if (err && err != PeachMhiDeviceError) return err;
+        err = sae_wait(s, 1, 1000000);
+        if (err == PeachMhiTimeout) continue;
+        if (err) return err;
+        const unsigned char *p = s->received.frame;
+        unsigned bytes = s->received.bytes;
+        if (s->on_air_status == 76 && bytes > 32 && bytes - 32 <= sizeof(token) && tokens++ < 3 && u16(p + 30) == PEACH_SAE_GROUP) {
+            token_bytes = bytes - 32; memcpy(token, p + 32, token_bytes); sent = 0; continue;
+        }
+        if (s->on_air_status) return PeachMhiDeviceError;
+        if (bytes < 32 + PEACH_SAE_COMMIT || u16(p + 30) != PEACH_SAE_GROUP || peach_sae_commit(&s->sae, p + 32)) return PeachCeProtocol;
+        break;
+    }
+    s->sae_status = 1;                  /* (from here on a failure is the password's) */
+    for (unsigned count = 1; count <= 4; count++) {
+        header(s, 0xb0); p16(s->frame + 24, 3); p16(s->frame + 26, 2); p16(s->frame + 30, count);
+        peach_sae_sign(&s->sae, count, s->frame + 32);
+        err = peach_wmi_mgmt_tx(s->wmi, s->frame, 32 + PEACH_SAE_CONFIRM);
+        if (err && err != PeachMhiDeviceError) return err;
+        err = sae_wait(s, 2, 1000000);
+        if (err == PeachMhiTimeout) continue;
+        if (err) return err;
+        if (s->on_air_status) return PeachMhiDeviceError;
+        if (s->received.bytes < 32 + PEACH_SAE_CONFIRM ||
+            peach_sae_verify(&s->sae, u16(s->received.frame + 30), s->received.frame + 32)) return PeachCeProtocol;
+        s->sae_status = 2;
+        return 0;
     }
     return PeachMhiTimeout;
 }
@@ -387,6 +459,7 @@ static int associate(PeachStation *s, const PeachWmiBss *b)
     PeachWmiAssociation *a = &s->association;
     a->aid = u16(p + 28) & 0x3fff; a->capabilities = u16(p + 24);
     a->protected_network = s->security == PeachStationWpa2Psk;
+    a->pmf = s->akm == 8;
     a->qos = qos && wmm_parameters(p + 30, s->received.bytes - 30);
     if (!a->aid || a->aid > 2007 || (a->capabilities & 3) != 1 ||
         !!(a->capabilities & 16) != a->protected_network) return PeachCeProtocol;
@@ -427,9 +500,17 @@ int peach_station_associate(PeachStation *s, unsigned bss_index, unsigned securi
     const PeachWmiRegDomain *reg = &s->wmi->regulatory[s->wmi->radio.phy];
     if (!reg->valid || reg->generation != s->wmi->scan_reg_generation) return PeachMhiInvalid;
     s->security = security; memcpy(s->bssid, b->bssid, 6);
+    s->wmi->pmf = 0;                    /* (until the keys are in: PeachRsn.c) */
     if (security) {
         static const unsigned char selected[] = {48,20,1,0,0,15,172,4,1,0,0,15,172,4,1,0,0,15,172,2,0,0};
         memcpy(s->rsn, selected, sizeof(selected)); s->rsn_bytes = sizeof(selected);
+        (void)bss_security(security, b, &s->akm);
+        if (s->akm == 8) {
+            /* SAE; protected management frames able and required; no PMKID; their broadcast ones signed with AES-128-CMAC */
+            static const unsigned char more[] = {0xc0,0,0,0,0,15,172,6};
+            s->rsn[1] = 26; s->rsn[19] = 8;
+            memcpy(s->rsn + 20, more, sizeof(more)); s->rsn_bytes = 28;
+        }
     }
     STRY(s, rates_from_ies(b->ies, b->ie_bytes, b->frequency, s->rates, &s->rate_count));
     s->requested_caps = 1u | (b->capability & 0x420) | (security ? 16u : 0);
@@ -451,7 +532,7 @@ int peach_station_associate(PeachStation *s, unsigned bss_index, unsigned securi
     /* Vendor initializes both default data and non-QoS queues. No BA. */
     STRY(s, peach_wmi_peer_queue(s->wmi, s->htt, s->bssid, 0, peach_rx_queue(s->rx, 0)));
     STRY(s, peach_wmi_peer_queue(s->wmi, s->htt, s->bssid, 16, peach_rx_queue(s->rx, 16)));
-    s->phase = PeachStationAuth; STRY(s, authenticate(s));
+    s->phase = PeachStationAuth; STRY(s, s->akm == 8 ? sae_authenticate(s) : authenticate(s));
     s->phase = PeachStationAssoc; STRY(s, associate(s, b));
     STRY(s, peach_wmi_wmm(s->wmi, s->association.qos ? s->received.frame + 30 : NULL,
         s->association.qos ? s->received.bytes - 30 : 0));
@@ -465,6 +546,72 @@ int peach_station_associate(PeachStation *s, unsigned bss_index, unsigned securi
     s->tx->qos = s->association.qos;
     s->phase = security ? PeachStationAwaitKeys : PeachStationOpenAssociated;
     return 0; /* caller still has no authorized TX/NIC */
+}
+/* a management frame that has to be protected once the keys are in: with CCMP's header, the firmware encrypts and signs it */
+static int robust_tx(PeachStation *s, unsigned bytes)
+{
+    if (!s->pmf) return peach_wmi_mgmt_tx(s->wmi, s->frame, bytes);
+    if (bytes + 16 > sizeof(s->frame)) return PeachMhiInvalid;
+    uint64_t pn = ++s->mgmt_pn;
+    memmove(s->frame + 32, s->frame + 24, bytes - 24);
+    memset(s->frame + 8 + bytes, 0, 8);
+    s->frame[1] |= 0x40;
+    s->frame[24] = (unsigned char)pn; s->frame[25] = (unsigned char)(pn >> 8); s->frame[26] = 0; s->frame[27] = 0x20;
+    for (unsigned i = 0; i < 4; i++) s->frame[28 + i] = (unsigned char)(pn >> (16 + 8 * i));
+    return peach_wmi_mgmt_tx(s->wmi, s->frame, bytes + 16);
+}
+/* a broadcast frame's signature (element 76, the last 18 bytes: key, packet number, CMAC-128 cut to 8 bytes over addresses and body) */
+static int broadcast_genuine(PeachStation *s)
+{
+    unsigned char *f = s->received.frame, head[20], theirs[8], mac[16];
+    unsigned n = s->received.bytes, bad = 0;
+    uint64_t pn = 0;
+    if (!s->igtk_there || n < 24 + 2 + 18 || f[n - 18] != 76 || f[n - 17] != 16 || u16(f + n - 16) != s->igtk_id) return 0;
+    for (unsigned i = 0; i < 6; i++) pn |= (uint64_t)f[n - 14 + i] << (8 * i);
+    if (pn <= s->igtk_pn) return 0;
+    head[0] = f[0]; head[1] = f[1] & 0xc7;              /* (retry, power save and more data do not count) */
+    memcpy(head + 2, f + 4, 18);
+    memcpy(theirs, f + n - 8, 8); memset(f + n - 8, 0, 8);
+    if (peach_cmac(s->igtk, head, sizeof(head), f + 24, n - 24, mac)) return 0;
+    for (unsigned i = 0; i < 8; i++) bad |= mac[i] ^ theirs[i];
+    if (bad) return 0;
+    s->igtk_pn = pn;
+    return 1;
+}
+/*
+ * (wifi_sae) A goodbye that is not signed may be anybody's: the access point is asked whether it still knows us (SA Query). It answers,
+ * and the goodbye was forged; or a second passes, and it has forgotten us.
+ */
+static int goodbye_counts(PeachStation *s)
+{
+    if (!s->pmf || s->received.guarded) return 1;
+    if (s->received.frame[4] & 1) {
+        if (broadcast_genuine(s)) return 1;
+        s->pmf_forged++; return 0;
+    }
+    if (!s->sa_asking) {
+        s->sa_asking = 1; s->sa_id++; s->sa_reason = s->received.bytes >= 26 ? u16(s->received.frame + 24) : 0xffff;
+        s->sa_next = now(s); s->sa_deadline = s->sa_next + 1000000;
+    }
+    return 0;
+}
+unsigned peach_station_sa_due(PeachStation *s)
+{ return s && s->wmi && s->pmf && !s->error && (s->sa_answer || (s->sa_asking && now(s) >= s->sa_next)); }
+int peach_station_sa_query(PeachStation *s)
+{
+    int err;
+    if (!peach_station_sa_due(s)) return 0;
+    if (s->sa_answer) {
+        s->sa_answer = 0;
+        header(s, 0xd0); s->frame[24] = 8; s->frame[25] = 1; p16(s->frame + 26, s->sa_answer_id);
+        err = robust_tx(s, 28); s->sa_answered++;
+        return err == PeachMhiDeviceError ? 0 : err;
+    }
+    if (now(s) >= s->sa_deadline) { s->on_air_status = s->sa_reason; return fail(s, PeachMhiDeviceError); }
+    s->sa_next = now(s) + 200000;
+    header(s, 0xd0); s->frame[24] = 8; p16(s->frame + 26, s->sa_id);
+    err = robust_tx(s, 28); s->sa_asked++;
+    return err == PeachMhiDeviceError ? 0 : err;
 }
 int peach_station_poll(PeachStation *s)
 {
@@ -480,8 +627,15 @@ int peach_station_poll(PeachStation *s)
         if (err) return fail(s, err);
         unsigned subtype = s->received.frame[0] & 0xfc;
         if (subtype == 0xc0 || subtype == 0xa0) {
+            if (!goodbye_counts(s)) continue;
             s->on_air_status = s->received.bytes >= 26 ? u16(s->received.frame + 24) : 0xffff;
             return fail(s, PeachMhiDeviceError);
+        }
+        if (subtype == 0xd0 && s->received.guarded && s->received.bytes >= 28 && s->received.frame[24] == 8) {
+            const unsigned char *f = s->received.frame;
+            if (f[25] == 0) { s->sa_answer = 1; s->sa_answer_id = (uint16_t)u16(f + 26); }
+            else if (f[25] == 1 && s->sa_asking && u16(f + 26) == s->sa_id) { s->sa_asking = 0; s->pmf_forged++; }
+            continue;
         }
         if (subtype == 0xd0 && s->received.bytes >= 26 && s->received.frame[24] == 3) {
             const unsigned char *f = s->received.frame;
@@ -511,7 +665,7 @@ int peach_station_block_ack_off(PeachStation *s, unsigned tid)
     s->frame[24] = 3; s->frame[25] = 2;
     p16(s->frame + 26, tid << 12);                               /* recipient (initiator bit 11 clear), TID */
     p16(s->frame + 28, 39);
-    int err = peach_wmi_mgmt_tx(s->wmi, s->frame, 30);
+    int err = robust_tx(s, 30);
     if (err && err != PeachMhiDeviceError) return err;
     unsigned slot = peach_station_ba_pool_used;
     if (!peach_station_ba_pool.bytes || (slot + 1) * 512u > peach_station_ba_pool.capacity) return 0;
@@ -554,7 +708,7 @@ int peach_station_block_ack(PeachStation *s)
     p16(s->frame + 27, status);
     p16(s->frame + 29, status ? (params & 0x3c) | 2u : 2u | tid << 2 | window << 6);
     p16(s->frame + 31, s->ba_timeout);
-    int err = peach_wmi_mgmt_tx(s->wmi, s->frame, 33);
+    int err = robust_tx(s, 33);
     s->ba_last_tid = tid; s->ba_last_window = window; s->ba_last_status = status; s->ba_last_error = err;
     if (err && err != PeachMhiDeviceError) { s->ba_failed++; return err; }  /* transport: the caller's to handle */
     if (status) { s->ba_declined++; return 0; }

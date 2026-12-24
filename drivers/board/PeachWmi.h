@@ -55,11 +55,13 @@ typedef struct {
 typedef struct {
     unsigned bytes, frequency;
     int rssi;
+    unsigned guarded; /* (wifi_sae) it came encrypted with our key; frame[] is without what that adds */
     unsigned char frame[PEACH_WMI_MGMT_BYTES];
 } PeachWmiMgmt;
 
 typedef struct {
     unsigned aid, capabilities, protected_network, rate_count, qos;
+    unsigned pmf; /* (wifi_sae) management frames are protected on this network */
     unsigned char rates[12]; /* 500kbps, including the basic-rate bit */
     /* (HakiOS 2026-12-06) HT20 one stream: the AP's HT capabilities met with ours (ht=0: legacy, as before) */
     unsigned ht, ht_caps, ht_max_mpdu, ht_density, ht_rate_caps, ht_rate_count;
@@ -123,6 +125,7 @@ typedef struct {
     PeachMhiDma mgmt_dma;
     unsigned mgmt_in_flight, mgmt_done, mgmt_id, mgmt_status;
     unsigned mgmt_head, mgmt_count, mgmt_dropped;
+    unsigned pmf, pmf_refused; /* (wifi_sae) keys are in: management frames are protected; how many that had to be and were not */
     PeachWmiMgmt mgmt[PEACH_WMI_MGMT_FRAMES];
     PeachWmiKey keys[5]; /* pairwise slot0, GTK indices 0..3 in slots1..4 */
     unsigned key_pending, key_done, key_index, key_group;

@@ -27,7 +27,7 @@ static int fail(PeachRsn *r, int error)
     (void)peach_tx_authorize(r->station->tx, 0);
     r->phase = PeachRsnFailed; r->station->phase = PeachStationFailed;
     erase(r->pmk, sizeof(r->pmk)); erase(r->ptk, sizeof(r->ptk));
-    erase(r->gtk, sizeof(r->gtk)); erase(r->plain, sizeof(r->plain));
+    erase(r->gtk, sizeof(r->gtk)); erase(r->plain, sizeof(r->plain)); erase(r->igtk, sizeof(r->igtk));
     return r->error = error;
 }
 #define RTRY(r, expr) do { int err_ = (expr); if (err_) return fail((r), err_); } while (0)
@@ -77,11 +77,19 @@ static void derive_ptk(PeachRsn *r)
     first = memcmp(r->snonce, r->anonce, 32) < 0;
     memcpy(data + off, first ? r->snonce : r->anonce, 32);
     memcpy(data + off + 32, first ? r->anonce : r->snonce, 32); off += 64;
-    for (unsigned i = 0; i < 3; i++) {
+    if (r->sae) peach_kdf_sha256(r->pmk, 32, (const char *)label, data + sizeof(label), 76, r->ptk, sizeof(r->ptk));
+    else for (unsigned i = 0; i < 3; i++) {
         data[off] = i; hmac(r->pmk, 32, data, sizeof(data), out);
         memcpy(r->ptk + i * 20, out, i == 2 ? 8 : 20);
     }
     erase(data, sizeof(data)); erase(out, sizeof(out));
+}
+/* a message's signature: HMAC-SHA1, after SAE AES-CMAC */
+static void sign(PeachRsn *r, const unsigned char *e, size_t bytes, unsigned char mic[20])
+{
+    if (!r->sae) { hmac(r->ptk, 16, e, bytes, mic); return; }
+    memset(mic, 0, 20);
+    if (peach_cmac(r->ptk, e, bytes, NULL, 0, mic)) read_random(mic, 16);   /* (no signature: one that fits nothing) */
 }
 static int unwrap(PeachRsn *r, const unsigned char *p, size_t bytes, size_t *plain_bytes)
 {
@@ -118,6 +126,11 @@ static int key_data(PeachRsn *r, size_t bytes, unsigned group)
         } else if (p[0] == 221 && n >= 4 && !memcmp(p + 2, "\x00\x0f\xac\x01", 4)) {
             if (gtk++ || n != 22 || (p[6] & ~7u) || p[7]) return PeachCeProtocol;
             r->group_index = p[6] & 3; memcpy(r->gtk, p + 8, 16);
+        } else if (r->sae && p[0] == 221 && n >= 4 && !memcmp(p + 2, "\x00\x0f\xac\x09", 4)) {
+            if (n != 28 || (p[6] != 4 && p[6] != 5) || p[7]) return PeachCeProtocol;
+            r->igtk_there = 1; r->igtk_id = p[6]; r->igtk_pn = 0;
+            for (unsigned i = 0; i < 6; i++) r->igtk_pn |= (uint64_t)p[8 + i] << (8 * i);
+            memcpy(r->igtk, p + 14, 16);
         }
         off += n + 2;
     }
@@ -131,11 +144,11 @@ static void make_reply(PeachRsn *r, const unsigned char *in, unsigned info,
     r->reply[12] = 0x88; r->reply[13] = 0x8e;
     unsigned char *e = r->reply + 14, *key = e + 4;
     e[0] = in[0]; e[1] = 3; put16(e + 2, 95 + data_bytes);
-    key[0] = 2; put16(key + 1, info); memcpy(key + 5, in + 9, 8);
+    key[0] = 2; put16(key + 1, r->sae ? info & ~7u : info); memcpy(key + 5, in + 9, 8);
     if (nonce) memcpy(key + 13, r->snonce, 32);
     put16(key + 93, data_bytes);
     if (data_bytes) memcpy(key + 95, r->station->rsn, data_bytes);
-    unsigned char mic[20]; hmac(r->ptk, 16, e, 99 + data_bytes, mic);
+    unsigned char mic[20]; sign(r, e, 99 + data_bytes, mic);
     memcpy(key + 77, mic, 16); erase(mic, sizeof(mic));
     r->reply_bytes = 113 + data_bytes;
 }
@@ -145,7 +158,7 @@ static int mic_valid(PeachRsn *r, unsigned char *e, size_t bytes)
 {
     unsigned char saved[16], expected[20];
     memcpy(saved, e + 81, 16); memset(e + 81, 0, 16);
-    hmac(r->ptk, 16, e, bytes, expected); memcpy(e + 81, saved, 16);
+    sign(r, e, bytes, expected); memcpy(e + 81, saved, 16);
     int valid = equal(saved, expected, 16);
     erase(saved, sizeof(saved)); erase(expected, sizeof(expected)); return valid;
 }
@@ -179,6 +192,11 @@ int peach_rsn_start(PeachRsn *r)
     if (s->phase != PeachStationAwaitKeys || s->error ||
         s->security != PeachStationWpa2Psk || !s->rsn_bytes || !s->tx->bound ||
         memcmp(s->bssid, r->ap_bssid, 6)) return PeachMhiInvalid;
+    r->sae = s->akm == 8;
+    if (r->sae) {
+        if (s->sae_status != 2) return PeachMhiInvalid;
+        memcpy(r->pmk, s->sae.pmk, 32); peach_sae_clear(&s->sae);
+    }
     r->phase = PeachRsnM1; r->deadline = now(r) + 10000000;
     return 0;
 }
@@ -254,8 +272,9 @@ static int process(PeachRsn *r, unsigned char *e, size_t bytes)
     unsigned char *key = e + 4;
     unsigned info = be16(key + 1), data_bytes = be16(key + 93), pair = !!(info & 8);
     uint64_t replay = be64(key + 5);
-    if (key[0] != 2 || (info & 7) != 2 || (info & 0xec30) ||
+    if (key[0] != 2 || (info & 7) != (r->sae ? 0u : 2u) || (info & 0xec30) ||
         bytes != 99u + data_bytes) return 0;
+    info |= 2;                          /* (the kind of signature is checked: the numbers below are WPA2's) */
     if (info == 0x008a) {
         if (be16(key + 3) != 16 || zero(key + 13, 32) || !zero(key + 77, 16)) return 0;
         if (r->phase == PeachRsnM3 && equal(key + 13, r->anonce, 32)) {
@@ -287,6 +306,7 @@ static int process(PeachRsn *r, unsigned char *e, size_t bytes)
         (pair ? (r->phase != PeachRsnM3 && !repeat_m3) || !equal(key + 13, r->anonce, 32) :
                 r->phase != PeachRsnConnected)) return 0;
     size_t plain_bytes;
+    r->igtk_there = 0;
     int err = unwrap(r, key + 95, data_bytes, &plain_bytes);
     if (!err) err = key_data(r, plain_bytes, !pair);
     if (err) return fail(r, err); /* authenticated but unsupported/inconsistent key data */
@@ -298,7 +318,7 @@ static int process(PeachRsn *r, unsigned char *e, size_t bytes)
         const PeachWmiKey *g = &r->station->wmi->keys[r->group_index + 1];
         unsigned same = t->installed && g->installed &&
             equal(t->bytes, r->ptk + 32, 16) && equal(g->bytes, r->gtk, 16);
-        erase(r->gtk, sizeof(r->gtk));
+        erase(r->gtk, sizeof(r->gtk)); r->igtk_there = 0;
         if (!same) return 0;
     }
     uint64_t rsc = 0;
@@ -336,6 +356,13 @@ static int install(PeachRsn *r, unsigned pair)
     if (pair) RTRY(r, peach_wmi_install_ccmp(s->wmi, s->htt, 0, 0, r->ptk + 32, 0));
     RTRY(r, peach_wmi_install_ccmp(s->wmi, s->htt, 1, r->group_index, r->gtk, r->group_rsc));
     erase(r->gtk, sizeof(r->gtk));
+    if (r->igtk_there) {
+        /* (the same key again: its packet number stays) */
+        if (!s->igtk_there || s->igtk_id != r->igtk_id || !equal(s->igtk, r->igtk, 16)) {
+            memcpy(s->igtk, r->igtk, 16); s->igtk_id = r->igtk_id; s->igtk_pn = r->igtk_pn; s->igtk_there = 1;
+        }
+        erase(r->igtk, sizeof(r->igtk)); r->igtk_there = 0;
+    }
     r->phase = PeachRsnKeys; r->deadline = now(r) + 10000000; return 0;
 }
 int peach_rsn_poll(PeachRsn *r)
@@ -383,6 +410,7 @@ int peach_rsn_poll(PeachRsn *r)
         RTRY(r, peach_wmi_authorize(s->wmi, s->htt));
         if (s->error) return fail(r, s->error);
         RTRY(r, peach_tx_authorize(s->tx, 1)); r->phase = PeachRsnConnected;
+        s->pmf = s->wmi->pmf = r->sae;
     }
     if (r->phase != PeachRsnConnected && now(r) >= r->deadline) return fail(r, PeachMhiTimeout);
     if (r->count) {

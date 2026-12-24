@@ -158,7 +158,9 @@ run half_test -I"$SRC" "$HERE/half_test.c" -lm
 run haptic_feel_test -I"$SRC/board" "$HERE/haptic_feel_test.c" -lm
 run light_colour_test -I"$HERE/../userland/userland/src" "$HERE/light_colour_test.c" -lm
 # (what the join never calls is left out by the linker)
-run peach_join_test -ffunction-sections -Wl,--gc-sections -I"$SRC/board" "$HERE/peach_join_test.c" "$SRC/board/PeachWmi.c"
+PEACH_CRYPTO=(-I"$HERE/peachkernel" "$HERE/peachkernel/peachkernel.c" "$SRC/board/PeachSae.c")
+run peach_join_test -ffunction-sections -Wl,--gc-sections -I"$SRC/board" "${PEACH_CRYPTO[@]}" "$HERE/peach_join_test.c" "$SRC/board/PeachWmi.c"
+run peach_sae_test -ffunction-sections -Wl,--gc-sections -I"$SRC/board" "${PEACH_CRYPTO[@]}" "$HERE/peach_sae_test.c" "$SRC"/board/Peach{Wmi,Station,Rsn}.c
 run awdl_send_test -I"$SRC/board" "$HERE/awdl_send_test.c" "$SRC/board/awdl_wire.c"
 run hotspot_core_test -std=gnu11 "$HERE/hotspot_core_test.c"
 run hotspot_radio_test -std=gnu11 -I"$HERE" "$HERE/hotspot_radio_test.c"

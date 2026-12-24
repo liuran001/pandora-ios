@@ -754,6 +754,49 @@ join_kinds_not_built(void)
 	CHECK(strstr(log_text, "A JOIN WITH A KEY OF KIND 2 (13 bytes) IS REFUSED") != NULL, "and said: %s", log_text);
 }
 
+/* wifi_sae=1: WPA3 is among what the card can do, and a join of it reaches the station with the password, whatever kind of key it comes as */
+static void
+join_wpa3(void)
+{
+	static const uint32_t kinds[] = { CIPHER_PASSPHRASE, 8, 0 };
+	uint8_t bits[16] = { 0 };
+	struct { uint32_t version, lower, upper, extended; } how;
+	struct apple80211_assoc assoc;
+
+	boot_args = "wifi_sae=1";
+	CHECK(request(false, 12, bits, 13, NULL) == 0, "answered");
+	CHECK((bits[52 / 8] & 1u << 52 % 8) != 0 && (bits[75 / 8] & 1u << 75 % 8) != 0, "52 (MFP) and 75 (SAE)");
+	memset(&assoc, 0, sizeof(assoc));
+	assoc.ssid_length = 4;
+	memcpy(assoc.ssid, "home", 4);
+	assoc.auth_lower = 1;
+	assoc.auth_upper = 0x1000;
+	assoc.key_length = 12;
+	memcpy(assoc.key, "secretpass12", 12);
+	for (unsigned i = 0; i < 3; i++) {
+		assoc.key_cipher = kinds[i];
+		CHECK(request(true, 20, &assoc, sizeof(assoc), NULL) == 0 && joins == i + 1, "a key of kind %u", kinds[i]);
+		CHECK(asked_join.security == HAKIOS_STA_WPA2_PSK && asked_join.passphrase_length == 12 &&
+		    memcmp(asked_join.passphrase, "secretpass12", 12) == 0, "the password arrives");
+	}
+	CHECK(strstr(log_text, "secretpass12") == NULL && !printed_has("secretpass12"), "and is not in the log");
+	assoc.key_cipher = CIPHER_PMK;
+	assoc.key_length = 32;
+	CHECK(request(true, 20, &assoc, sizeof(assoc), NULL) == 0 && joins == 4 && asked_join.passphrase_length == 0 &&
+	    memcmp(asked_join.pmk, "secretpass12", 12) == 0, "a PMK is no password: it stays one, good for WPA2 alone");
+	assoc.key_cipher = CIPHER_PASSPHRASE;
+	assoc.key_length = 12;
+	assoc.auth_upper = 0x0400;
+	CHECK(request(true, 20, &assoc, sizeof(assoc), NULL) == EINVAL && joins == 4, "the other kinds stay refused");
+
+	state.phase = HAKIOS_STA_JOINED;
+	state.sae = true;
+	CHECK(request(false, 2, &how, sizeof(how), NULL) == 0 && how.upper == 0x1000, "joined with WPA3: %#x", how.upper);
+	state.sae = false;
+	CHECK(request(false, 2, &how, sizeof(how), NULL) == 0 && how.upper == 8, "or with WPA2: %#x", how.upper);
+	boot_args = "";
+}
+
 /* what the card says it can do: WPA2 among it, and neither protected management frames (52) nor SAE (75), not done */
 static void
 capabilities(void)
@@ -959,7 +1002,7 @@ main(int argc, char **argv)
 		{ "rates_in_two_elements", rates_in_two_elements }, { "a_cut_off_element", a_cut_off_element }, { "refusals", refusals },
 		{ "power_and_state", power_and_state }, { "channels_marked", channels_marked }, { "rssi_bounds", rssi_bounds }, { "link_changes", link_changes }, { "the_most_rates", the_most_rates },
 		{ "sets_by_root_alone", sets_by_root_alone }, { "scan_asked_while_read", scan_asked_while_read },
-		{ "join_not_darwins", join_not_darwins }, { "join_kinds_not_built", join_kinds_not_built }, { "capabilities", capabilities },
+		{ "join_not_darwins", join_not_darwins }, { "join_kinds_not_built", join_kinds_not_built }, { "join_wpa3", join_wpa3 }, { "capabilities", capabilities },
 	};
 
 	if (argc < 2) {

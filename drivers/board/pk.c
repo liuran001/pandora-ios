@@ -2397,6 +2397,7 @@ wifi_connection_request(void)
 	}
 	peach_net_status(&wifi_wmi, PeachNetAssociating, 0);
 	j = &wifi_request.join;
+	peach_station_password(wifi_request.passphrase, wifi_request.passphrase_bytes);     /* (wifi_sae; forgotten at the end) */
 	/* a join asked again within a minute of one on 5 GHz: that one failed, or was of no use. 2.4 GHz until the next start */
 	if (pk_5ghz_since != 0 && !pk_5ghz_off && wifi_now(NULL) - pk_5ghz_since < 60ull * 1000000) {
 		pk_5ghz_off = true;
@@ -2459,6 +2460,10 @@ wifi_connection_request(void)
 		if (!err) {
 			err = peach_station_associate(&wifi_station, selected, j->security);
 		}
+		if (wifi_station.akm == 8) {
+			pk_note("association: WPA3: SAE %s", wifi_station.sae_status == 2 ? "done" : wifi_station.sae_status == 1 ?
+			    "failed at the confirm: the password, most likely" : "failed before the password counted");
+		}
 		pk_note("band: joined on pdev %u, %d; 80 MHz around %u (0: 20 MHz), VHT %u caps %#x, %u streams, HE %u", wifi_wmi.vdev_pdev,
 		    err, wifi_wmi.vdev_center, wifi_station.association.vht, wifi_station.association.vht_caps,
 		    wifi_station.association.vht_nss, wifi_station.association.he);
@@ -2486,6 +2491,7 @@ wifi_connection_request(void)
 		}
 	}
 clear_request:
+	peach_station_password(NULL, 0);
 	{
 		volatile unsigned char *secret = (void *)&wifi_request;
 
@@ -2507,6 +2513,9 @@ wifi_connection_recover(int error)
 	}
 	pk_note("connection failed %d, on-air status %u, station/RSN/action %u/%u/%u", error, wifi_station.on_air_status,
 	    wifi_station.phase, wifi_rsn.phase, wifi_rsn.tx_action);
+	if (wifi_station.sae_status == 1) {
+		error = EAUTH;                  /* (iOS asks for the password again) */
+	}
 	peach_rsn_clear(&wifi_rsn);
 	err = peach_station_recover_unkeyed(&wifi_station);
 	if (err) {
@@ -2634,6 +2643,7 @@ hakios_pk_start(void)
 	peach_station_ht_enable = pk_arg("nw_pk_ht", 1) != 0;
 	peach_station_nss = pk_arg("nw_pk_nss", 2) >= 2 ? 2 : 1;
 	peach_station_he_enable = pk_arg("nw_pk_he", 1) != 0;
+	peach_station_sae_enable = pk_arg("wifi_sae", 0) != 0;       /* WPA3 (PeachSae.h) */
 	peach_station_wide_enable = pk_arg("nw_pk_80", 1) != 0;
 	pk_5ghz_off = pk_arg("nw_pk_5ghz", 1) == 0;
 	peach_wmi_chain_mask = pk_arg("nw_pk_chains", 0);
@@ -2711,6 +2721,13 @@ hakios_pk_start(void)
 		}
 		if (!err && wifi_station.ba_pending) {
 			err = wifi_block_ack();
+		}
+		if (!err && peach_station_sa_due(&wifi_station)) {
+			unsigned reason = wifi_station.sa_reason;
+
+			err = peach_station_sa_query(&wifi_station);
+			pk_note("link: SA Query: answered %u, asked %u (goodbye %u), %u goodbyes were forged, %d", wifi_station.sa_answered,
+			    wifi_station.sa_asked, reason, wifi_station.pmf_forged, err);
 		}
 		if (!err && wifi_ba_watch) {
 			err = wifi_ba_check();
@@ -3466,6 +3483,7 @@ sta_state(struct hakios_sta_state *state)
 		 */
 		state->phase = HAKIOS_STA_JOINED;
 		pk_bss_to_sta(&pk_current, &state->bss);
+		state->sae = wifi_station.akm == 8;
 		if (state->bss.rssi == 0 || state->bss.rssi < -100) {
 			state->bss.rssi = -65;
 		}

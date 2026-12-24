@@ -231,6 +231,21 @@ static const struct {
 	{ 0x1 | 0x4 | 0x80 | 0x800 | 0x4000 | 0x8000, "an enterprise network (802.1X)", "the station has no EAP" },
 };
 
+/* (boot-arg wifi_sae=1, off by default) WPA3 networks are joined too: PeachSae.h */
+static bool
+sae_on(void)
+{
+	static int known;
+
+	if (known == 0) {
+		uint32_t on = 0;
+
+		PE_parse_boot_argn("wifi_sae", &on, sizeof(on));
+		known = on != 0 ? 1 : -1;
+	}
+	return known == 1;
+}
+
 /*
  * Which of auth_unbuilt[] a join asks for when it asks for nothing the station does (-1: none of them, or WPA2 with a
  * passphrase as well, as Darwin may ask of a network that takes both: that is joined as before). Only kinds whose number
@@ -243,6 +258,9 @@ auth_refused(uint32_t upper)
 		return -1;
 	}
 	for (unsigned i = 0; i < sizeof(auth_unbuilt) / sizeof(auth_unbuilt[0]); i++) {
+		if (i == 0 && sae_on() && (upper & 0x1000)) {
+			return -1;
+		}
 		if (upper & auth_unbuilt[i].bits) {
 			return (int)i;
 		}
@@ -499,14 +517,18 @@ get(struct apple80211req *request)
 		 * bits alone, from the first (the framework hands in a buffer that begins after the old
 		 * header's version word). AES, AES-CCM, power management, short slot and preamble, WPA2, WME,
 		 * short guard interval at 20 MHz. Read wrong, the framework sees no WPA2 and builds no join
-		 * for a WPA2 network ("Unable to join"). Not 52 (protected management frames) nor 75 (SAE): the
-		 * station does neither, and with them Darwin would build joins of the kinds set_join() refuses.
+		 * for a WPA2 network ("Unable to join"). 52 (protected management frames) and 75 (SAE) with wifi_sae=1 alone: without
+		 * it the station does neither, and with them Darwin would build joins of the kinds set_join() refuses.
 		 */
 		uint8_t bits[13] = { 0 };
 		static const uint8_t has[] = { 2, 3, 6, 9, 10, 14, 17, 19 };
 
 		for (unsigned i = 0; i < sizeof(has); i++) {
 			bits[has[i] / 8] |= (uint8_t)(1u << (has[i] % 8));
+		}
+		if (sae_on()) {
+			bits[52 / 8] |= 1u << (52 % 8);
+			bits[75 / 8] |= 1u << (75 % 8);
 		}
 		if (board_awdl_capable()) {
 			bits[4] |= 1u;          /* (AirDrop) bit 32: AWDL, what wifip2pd makes awdl0 for (drivers/board/awdl0.c) */
@@ -672,7 +694,7 @@ get(struct apple80211req *request)
 	case 2: {                               /* how it was joined: open system, then WPA2 with a passphrase */
 		struct {
 			uint32_t version, lower, upper, extended;
-		} answer = { .version = 1, .lower = 1, .upper = 8 };
+		} answer = { .version = 1, .lower = 1, .upper = state->sae ? 0x1000 : 8 };
 
 		error = state->phase != HAKIOS_STA_JOINED ? ENXIO : give(request, &answer, sizeof(answer));
 		break;
@@ -827,7 +849,9 @@ set_join(const struct apple80211req *request, char *said, size_t said_size)
 	memcpy(what->bssid, asked->bssid, sizeof(what->bssid));
 	if (asked->key_length == 0) {
 		what->security = HAKIOS_STA_OPEN;
-	} else if (asked->key_cipher == CIPHER_PASSPHRASE && asked->key_length >= 8 && asked->key_length <= 63) {
+	} else if ((asked->key_cipher == CIPHER_PASSPHRASE || (sae_on() && (auth_upper & 0x1000) && asked->key_cipher != CIPHER_PMK)) &&
+	    /* (which kind a WPA3 password comes as is not known: any but a key's) */
+	    asked->key_length >= 8 && asked->key_length <= 63) {
 		what->security = HAKIOS_STA_WPA2_PSK;
 		what->passphrase_length = (uint8_t)asked->key_length;
 		memcpy(what->passphrase, asked->key, asked->key_length);

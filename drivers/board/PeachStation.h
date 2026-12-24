@@ -4,6 +4,7 @@
 #include "PeachWmi.h"
 #include "PeachRx.h"
 #include "PeachTx.h"
+#include "PeachSae.h"
 
 enum { PeachStationIdle, PeachStationPeer, PeachStationAuth, PeachStationAssoc,
        PeachStationAwaitKeys, PeachStationOpenAssociated, PeachStationFailed };
@@ -15,7 +16,7 @@ typedef struct {
     PeachTx *tx;
     unsigned phase, security, sequence, on_air_status, requested_caps;
     uint32_t peer_generation;
-    unsigned char bssid[6], rates[12], rsn[22], frame[512];
+    unsigned char bssid[6], rates[12], rsn[28], frame[512];
     unsigned rate_count, rsn_bytes;
     PeachWmiMgmt received;
     PeachWmiAssociation association;
@@ -26,6 +27,14 @@ typedef struct {
     unsigned ba_last_tid, ba_last_window, ba_last_status;
     int ba_last_error;
     unsigned ba_window[8], ba_off;
+    /* (wifi_sae) WPA3: this network's (akm 8, not WPA2's 2); its keys are in and its management frames protected (pmf); our packet number
+     * for those, the access point's key and number for its broadcast ones; what SA Query has to answer and has asked */
+    unsigned akm, sae_status, pmf, igtk_id, igtk_there;
+    uint64_t mgmt_pn, igtk_pn, sa_deadline, sa_next;
+    unsigned char igtk[16];
+    unsigned sa_answer, sa_asking, sa_answered, sa_asked, sa_reason, pmf_forged;
+    uint16_t sa_answer_id, sa_id;
+    PeachSae sae;
 } PeachStation;
 
 /* (HakiOS 2026-12-06) 1: answer the AP's ADDBA requests (boot-arg nw_pk_ba, default 1); peach_station_ba_max: the
@@ -48,8 +57,16 @@ int peach_station_candidate(const PeachWmiBss *, unsigned security);
  * 802.11 auth + real association response, legacy 20MHz and optional WMM.
  * WPA2 supports PSK/CCMP selection and stops in AwaitKeys; no ordinary data
  * authorization, key installation, NIC or address acquisition is implied.
- * Hidden SSIDs, required PMF, enterprise, WPA1 and WPA3 are unsupported. */
+ * Hidden SSIDs, enterprise and WPA1 are unsupported. (wifi_sae) A network that
+ * takes WPA3 alone is joined with SAE and protected management frames when
+ * peach_station_password() was given one; WPA2 is taken wherever it is offered. */
 int peach_station_associate(PeachStation *, unsigned bss_index, unsigned security);
+/* (wifi_sae=1) the password for a WPA3 network, kept until it is given none; 0 bytes: none, and such a network is no candidate */
+extern unsigned peach_station_sae_enable;
+void peach_station_password(const void *password, size_t bytes);
+/* SA Query, both ways. It sends and waits: the worker's top loop only, whenever peach_station_sa_due() */
+unsigned peach_station_sa_due(PeachStation *);
+int peach_station_sa_query(PeachStation *);
 /* Single worker; called by protocol progress, never recursively polls HTC.
  * Unmap/deauth/regulatory changes revoke TX and propagate failure. */
 int peach_station_poll(PeachStation *);

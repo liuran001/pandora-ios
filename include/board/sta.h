@@ -57,6 +57,7 @@ enum hakios_sta_phase { HAKIOS_STA_OFF, HAKIOS_STA_IDLE, HAKIOS_STA_SCANNING, HA
 struct hakios_sta_state {
 	enum hakios_sta_phase phase;
 	struct hakios_sta_bss bss;             /* the network joined or being joined */
+	bool sae;                               /* joined with WPA3 */
 	int last_error;                         /* why the last join failed or the network was lost (an errno); 0: it was not */
 };
 

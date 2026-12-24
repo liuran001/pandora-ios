@@ -442,6 +442,22 @@ static void management_event(PeachWmi *w, const unsigned char *p, size_t n)
         /* (HakiOS 2026-12-06) + unprotected Block Ack action frames (category 3: ADDBA request / DELBA) to us:
          * without an ADDBA response the AP never aggregates (12-13 Mb/s) */
         unsigned block_ack = subtype == 0xd0 && bytes >= 26 && frame[24] == 3 && !(frame[4] & 1);
+        /*
+         * (wifi_sae) A frame to us that came encrypted: the firmware has decrypted it and says no error, the bit, CCMP's header and its
+         * signature are still there (Linux' ath12k_mgmt_rx_event). Block Ack and SA Query (category 8) are of use to us.
+         */
+        if (fc & 0x4000) {
+            if (!w->pmf || (frame[4] & 1) || (fc & 0x0400) || (u16(frame + 22) & 15) || bytes < 24 + 8 + 2 + 8 ||
+                bytes > PEACH_WMI_MGMT_BYTES ||
+                (subtype != 0xa0 && subtype != 0xc0 && (subtype != 0xd0 || (frame[32] != 3 && frame[32] != 8)))) return;
+            if (w->mgmt_count == PEACH_WMI_MGMT_FRAMES) { w->mgmt_dropped++; return; }
+            PeachWmiMgmt *g = &w->mgmt[(w->mgmt_head + w->mgmt_count) % PEACH_WMI_MGMT_FRAMES];
+            g->bytes = bytes - 16; g->frequency = frequency; g->rssi = (int32_t)u32(p + 48); g->guarded = 1;
+            memcpy(g->frame, frame, 24); g->frame[1] &= 0xbf;
+            memcpy(g->frame + 24, frame + 32, bytes - 40); w->mgmt_count++;
+            return;
+        }
+        if (w->pmf && block_ack) { w->pmf_refused++; return; }
         if (subtype == 0xb0 || subtype == 0x10 || subtype == 0x30 ||
             subtype == 0xa0 || subtype == 0xc0 || block_ack) {
             /* These are on-air packets, not firmware control responses.
@@ -454,7 +470,7 @@ static void management_event(PeachWmi *w, const unsigned char *p, size_t n)
                 (response && memcmp(frame + 4, w->mac, 6))) return;
             if (w->mgmt_count == PEACH_WMI_MGMT_FRAMES) { w->mgmt_dropped++; return; }
             PeachWmiMgmt *m = &w->mgmt[(w->mgmt_head + w->mgmt_count) % PEACH_WMI_MGMT_FRAMES];
-            m->bytes = bytes; m->frequency = frequency; m->rssi = (int32_t)u32(p + 48);
+            m->bytes = bytes; m->frequency = frequency; m->rssi = (int32_t)u32(p + 48); m->guarded = 0;
             memcpy(m->frame, frame, bytes); w->mgmt_count++;
         }
     }
@@ -1635,7 +1651,7 @@ int peach_wmi_mgmt_tx(PeachWmi *w, const void *packet, size_t bytes)
     const unsigned char *frame = packet;
     if (!w || !frame || !w->vdev_started || w->vdev_stop_sent || w->mgmt_in_flight ||
         !w->mgmt_dma.bytes || bytes < 24 || bytes > PEACH_WMI_MGMT_BYTES ||
-        w->mgmt_id == 0xffffffffu || (u16(frame) & 0x430f) ||
+        w->mgmt_id == 0xffffffffu || (u16(frame) & (w->pmf ? 0x030f : 0x430f)) ||
         memcmp(frame + 4, w->vdev_bssid, 6) || memcmp(frame + 10, w->mac, 6) ||
         memcmp(frame + 16, w->vdev_bssid, 6)) return PeachMhiInvalid;
     if (w->error) return w->error;
@@ -1687,7 +1703,8 @@ int peach_wmi_peer_assoc(PeachWmi *w, const PeachHtt *h, const PeachWmiAssociati
     /* Native protected association requests PTK/GTK handshakes. PRIV
      * would enable encryption before a pairwise key exists for M2. */
     unsigned ht = a->ht && a->qos && w->vdev_ht && a->ht_rate_count && a->ht_rate_count <= sizeof(a->ht_rates);
-    p32(p + 24, (a->protected_network ? 0x14 : 1) | (a->qos ? 2u : 0) | (ht ? 0x1000u : 0)); /* WMI_PEER_HT */
+    p32(p + 24, (a->protected_network ? 0x14 : 1) | (a->qos ? 2u : 0) | (ht ? 0x1000u : 0) | /* WMI_PEER_HT */
+        (a->pmf ? 0x08000000u : 0)); /* (wifi_sae) WMI_PEER_PMF */
     p32(p + 28, a->capabilities); p32(p + 32, 10); p32(p + 52, 1);
     unsigned mode = w->vdev_frequency < 2500 ? 1 : 0;
     for (unsigned i = 0; i < w->channel_count; i++)

@@ -27,6 +27,10 @@ typedef struct {
     uint64_t pn[5][17]; /* separate key generations and QoS/non-QoS replay spaces */
     unsigned char amsdu_open[5][17]; /* (12-08) the last MPDU taken here was an A-MSDU's first MSDU, its PN in pn[][] */
     unsigned char pmk[32], ptk[48], snonce[32], anonce[32], gtk[16];
+    /* (wifi_sae) WPA3: other hashes in the same messages; the key of the access point's broadcast management frames, if one came */
+    unsigned sae, igtk_there, igtk_id;
+    uint64_t igtk_pn;
+    unsigned char igtk[16];
     unsigned char ap_bssid[6], ap_rsn[257], response_digest[20];
     unsigned ap_rsn_bytes, reply_bytes, packet_bytes[PEACH_RSN_QUEUE];
     unsigned char reply[PEACH_RSN_PACKET], packets[PEACH_RSN_QUEUE][PEACH_RSN_PACKET];
@@ -35,8 +39,9 @@ typedef struct {
 } PeachRsn;
 
 /* WPA2-PSK/CCMP128, descriptor v2. PMK is supplied by the connection owner;
- * password derivation/UI are outside the firmware protocol. No WPA1/3, FT,
- * enterprise, PMF, aggregation or opportunistic security downgrade. */
+ * password derivation/UI are outside the firmware protocol. (wifi_sae) After
+ * SAE the PMK is that exchange's and the messages are WPA3's. No WPA1, FT,
+ * enterprise or opportunistic security downgrade. */
 /* Prepare before association so WMI waits can retain the AP's first EAPOL.
  * Start after association/TX binding; it preserves that queue and starts the
  * handshake deadline. Preparation never permits TX or ordinary data. */
