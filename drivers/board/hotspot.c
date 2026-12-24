@@ -3,6 +3,7 @@
  * wifid starts the access point, misd bridges ap1 to its own network, hands out addresses and does the NAT to cellular.
  */
 #include <kern/locks.h>
+#include <kern/thread_call.h>            /* (net/pktsched wants it and does not say so) */
 #include <libkern/crypto/aes.h>
 #include <libkern/crypto/sha1.h>
 #include <libkern/libkern.h>
