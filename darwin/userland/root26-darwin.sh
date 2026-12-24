@@ -748,7 +748,7 @@ fi
 # (ios-hyper) the lines the phone's image got after the first generation
 cat >> "$T/etc/inject.conf" <<'CONF'
 /hakios/lib/libhakios-appleaccount.dylib appleaccountd
-/hakios/lib/libhakios-applecompat.dylib akd accountsd appleaccountd Preferences ind familycircled cdpd cloudd apsd bird cloudphotod photolibraryd dataaccessd calaccessd com.apple.sbd ProtectedCloudKeySyncing fileproviderd ckdiscretionaryd identityservicesd amsaccountsd itunesstored appstored storekitd AppStore amsengagementd Passwords
+/hakios/lib/libhakios-applecompat.dylib akd accountsd appleaccountd Preferences ind familycircled cdpd cloudd apsd bird cloudphotod photolibraryd dataaccessd calaccessd com.apple.sbd ProtectedCloudKeySyncing fileproviderd ckdiscretionaryd identityservicesd amsaccountsd itunesstored appstored storekitd AppStore amsengagementd Passwords passd nehelper Music MobileStore Podcasts musicd atc videosubscriptionsd askpermissiond itunescloudd
 /hakios/lib/libhakios-accountpane.dylib Preferences
 /hakios/lib/libhakios-oslog.dylib jetpackassetd wifid
 /hakios/lib/libhakios-busy.dylib Weather Maps

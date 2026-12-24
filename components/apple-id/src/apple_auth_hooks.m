@@ -86,6 +86,8 @@ static bool g_is_store_proc = false;
 static bool g_is_fp_guard_only = false;
 static bool g_fp_guard_on = false;
 static bool g_fp_active = false;
+static bool g_passd_active = false;
+static bool g_ne_vpn_on = false;
 static bool g_is_icloud_auth_client = false;
 static bool g_needs_kc_interpose = false;
 
@@ -4352,6 +4354,268 @@ install_ams_store_hooks(void)
 	}
 }
 
+/* passd FinanceKit / CloudStore crash guards (strictly apple_auth/apple_passd opt-in). */
+static bool
+hakios_passd_financed_store(id store_type, id options)
+{
+	if (!g_passd_active || ![store_type isKindOfClass:[NSString class]] ||
+	    ![(NSString *)store_type isEqualToString:@"NSXPCStore"] ||
+	    ![options isKindOfClass:[NSDictionary class]]) {
+		return false;
+	}
+	id service = [(NSDictionary *)options objectForKey:@"NSXPCStoreServiceName"];
+	return [service isKindOfClass:[NSString class]] &&
+	       [(NSString *)service hasPrefix:@"com.apple.financed."];
+}
+
+static void (*orig_passd_psc_desc)(id, SEL, id, id);
+static void
+hook_passd_psc_desc(id self, SEL _cmd, id desc, id completion)
+{
+	SEL typeSel = sel_registerName("type");
+	SEL optsSel = sel_registerName("options");
+	id type = [desc respondsToSelector:typeSel] ? ((id (*)(id, SEL))objc_msgSend)(desc, typeSel) : nil;
+	id options = [desc respondsToSelector:optsSel] ? ((id (*)(id, SEL))objc_msgSend)(desc, optsSel) : nil;
+	if (hakios_passd_financed_store(type, options)) {
+		id copy = [desc copy];
+		if (copy != nil) {
+			SEL setType = sel_registerName("setType:");
+			SEL setURL = sel_registerName("setURL:");
+			SEL setOption = sel_registerName("setOption:forKey:");
+			SEL setCloud = sel_registerName("setCloudKitContainerOptions:");
+			if ([copy respondsToSelector:setType]) {
+				((void (*)(id, SEL, id))objc_msgSend)(copy, setType, @"SQLite");
+			}
+			if ([copy respondsToSelector:setURL]) {
+				((void (*)(id, SEL, id))objc_msgSend)(copy, setURL, [NSURL fileURLWithPath:@"/dev/null"]);
+			}
+			if ([copy respondsToSelector:setOption]) {
+				((void (*)(id, SEL, id, id))objc_msgSend)(copy, setOption, nil, @"NSXPCStoreServiceName");
+				((void (*)(id, SEL, id, id))objc_msgSend)(copy, setOption, nil, @"NSXPCStoreDaemonize");
+				((void (*)(id, SEL, id, id))objc_msgSend)(copy, setOption, nil,
+				    @"NSPersistentStoreRemoteChangeNotificationOptionKey");
+			}
+			if ([copy respondsToSelector:setCloud]) {
+				((void (*)(id, SEL, id))objc_msgSend)(copy, setCloud, nil);
+			}
+			void (*fn)(id, SEL, id, id) = __atomic_load_n(&orig_passd_psc_desc, __ATOMIC_ACQUIRE);
+			if (fn != NULL) fn(self, _cmd, copy, completion);
+			return;
+		}
+	}
+	void (*fn)(id, SEL, id, id) = __atomic_load_n(&orig_passd_psc_desc, __ATOMIC_ACQUIRE);
+	if (fn != NULL) fn(self, _cmd, desc, completion);
+}
+
+static id (*orig_passd_psc_type)(id, SEL, id, id, id, id, NSError *__autoreleasing *);
+static id
+hook_passd_psc_type(id self, SEL _cmd, id type, id configuration, id url, id options,
+    NSError *__autoreleasing *error)
+{
+	id (*fn)(id, SEL, id, id, id, id, NSError *__autoreleasing *) =
+	    __atomic_load_n(&orig_passd_psc_type, __ATOMIC_ACQUIRE);
+	if (hakios_passd_financed_store(type, options)) {
+		NSMutableDictionary *clean = [options mutableCopy];
+		[clean removeObjectForKey:@"NSXPCStoreServiceName"];
+		[clean removeObjectForKey:@"NSXPCStoreDaemonize"];
+		[clean removeObjectForKey:@"NSPersistentStoreRemoteChangeNotificationOptionKey"];
+		return fn != NULL ? fn(self, _cmd, @"SQLite", configuration,
+		    [NSURL fileURLWithPath:@"/dev/null"], clean, error) : nil;
+	}
+	return fn != NULL ? fn(self, _cmd, type, configuration, url, options, error) : nil;
+}
+
+static id
+hook_passd_nil0(id self, SEL _cmd)
+{
+	(void)self; (void)_cmd;
+	return nil;
+}
+
+__attribute__((ns_returns_retained)) static id
+hook_passd_nil_init(__attribute__((ns_consumed)) id self, SEL _cmd)
+{
+	(void)self; (void)_cmd;
+	return nil;
+}
+
+static void
+hook_passd_noop0(id self, SEL _cmd)
+{
+	(void)self; (void)_cmd;
+}
+
+static void
+hook_passd_noop1(id self, SEL _cmd, id a)
+{
+	(void)self; (void)_cmd; (void)a;
+}
+
+static void
+hook_passd_noop2(id self, SEL _cmd, id a, id b)
+{
+	(void)self; (void)_cmd; (void)a; (void)b;
+}
+
+static id
+hook_passd_nil2(id self, SEL _cmd, id a, id b)
+{
+	(void)self; (void)_cmd; (void)a; (void)b;
+	return nil;
+}
+
+static BOOL
+hook_passd_yes_err(id self, SEL _cmd, NSError *__autoreleasing *error)
+{
+	(void)self; (void)_cmd;
+	if (error != NULL) *error = nil;
+	return YES;
+}
+
+static BOOL
+hook_passd_yes_arg_err(id self, SEL _cmd, id arg, NSError *__autoreleasing *error)
+{
+	(void)self; (void)_cmd; (void)arg;
+	if (error != NULL) *error = nil;
+	return YES;
+}
+
+static BOOL
+hook_passd_no(id self, SEL _cmd)
+{
+	(void)self; (void)_cmd;
+	return NO;
+}
+
+static void
+hook_passd_process_messages(id self, SEL _cmd, id handler)
+{
+	(void)self; (void)_cmd;
+	if (handler != nil) ((void (^)(void))handler)();
+}
+
+static void
+install_passd_hooks(void)
+{
+	if (!g_passd_active) return;
+	(void)hakios_swizzle_method("NSPersistentStoreCoordinator",
+	    "addPersistentStoreWithDescription:completionHandler:", false,
+	    (IMP)hook_passd_psc_desc, (IMP *)&orig_passd_psc_desc);
+	(void)hakios_swizzle_method("NSPersistentStoreCoordinator",
+	    "addPersistentStoreWithType:configuration:URL:options:error:", false,
+	    (IMP)hook_passd_psc_type, (IMP *)&orig_passd_psc_type);
+	(void)hakios_swizzle_method("FKPaymentTransactionProcessor", "makeTransactionProcessor", true,
+	    (IMP)hook_passd_nil0, NULL);
+	(void)hakios_swizzle_method("FKPaymentTransactionProcessor", "init", false,
+	    (IMP)hook_passd_nil_init, NULL);
+
+	static const char *const cloud_classes[] = {
+		"PDCloudStoreContainer", "PDPassCloudStoreContainer",
+		"PDPassSyncCloudStoreContainer", "PDApplePayCloudStoreContainer",
+	};
+	for (size_t i = 0; i < sizeof(cloud_classes) / sizeof(cloud_classes[0]); i++) {
+		(void)hakios_swizzle_method(cloud_classes[i], "_queue_canInitializeContainer", false,
+		    (IMP)hook_passd_no, NULL);
+	}
+	(void)hakios_swizzle_method("PDMerchantTokenMetadataCache", "startRefreshingMetadata", false,
+	    (IMP)hook_passd_noop0, NULL);
+	(void)hakios_swizzle_method("PDMerchantTokenMetadataCache", "enqueueResetRequestIfNecessary", false,
+	    (IMP)hook_passd_noop0, NULL);
+	(void)hakios_swizzle_method("PDMerchantTokenMetadataCache",
+	    "performScheduledActivityWithIdentifier:activityCriteria:", false, (IMP)hook_passd_noop2, NULL);
+	(void)hakios_swizzle_method("PDMerchantTokenMetadataCache", "updateMetadataInFinanceWithMerchantTokens:error:",
+	    false, (IMP)hook_passd_yes_arg_err, NULL);
+	(void)hakios_swizzle_method("PDMerchantTokenMetadataCache",
+	    "deleteMetadataInFinanceForMerchantTokenWithIdentifier:error:", false, (IMP)hook_passd_yes_arg_err, NULL);
+	(void)hakios_swizzle_method("PDMerchantTokenMetadataCache", "deleteAllMetadataInFinanceWithError:",
+	    false, (IMP)hook_passd_yes_err, NULL);
+	(void)hakios_swizzle_method("PDMerchantTokenMetadataCache", "deleteUsageMetadataInFinanceWithError:",
+	    false, (IMP)hook_passd_yes_err, NULL);
+	(void)hakios_swizzle_method("PDMerchantTokenMetadataCache", "scheduleUpcomingPaymentNotificationsAtDate:error:",
+	    false, (IMP)hook_passd_yes_arg_err, NULL);
+	(void)hakios_swizzle_method("PDPredictedTransactionNotificationCoordinator", "scheduleActivity", false,
+	    (IMP)hook_passd_noop0, NULL);
+	(void)hakios_swizzle_method("PDPredictedTransactionNotificationCoordinator",
+	    "performScheduledActivityWithIdentifier:activityCriteria:", false, (IMP)hook_passd_noop2, NULL);
+	(void)hakios_swizzle_method("FDWalletMessagingProvider", "processMessagesWithCompletionHandler:", false,
+	    (IMP)hook_passd_process_messages, NULL);
+	(void)hakios_swizzle_method("FDWalletMessagingProvider", "connectApplicationMessageSink:", false,
+	    (IMP)hook_passd_noop1, NULL);
+	(void)hakios_swizzle_method("FDWalletMessagingProvider",
+	    "applicationMessageSink:createContentForMessageWithRegistration:", false, (IMP)hook_passd_nil2, NULL);
+	(void)hakios_swizzle_method("FDWalletMessagingProvider",
+	    "applicationMessageSink:removedMessageWithRegistration:", false, (IMP)hook_passd_noop2, NULL);
+	(void)hakios_swizzle_method("FDWalletMessagingProvider",
+	    "applicationMessageSink:tappedMessageWithRegistration:", false, (IMP)hook_passd_noop2, NULL);
+	(void)hakios_swizzle_method("FDAccountNotificationHandler", "primaryAppleAccountWasAdded", false,
+	    (IMP)hook_passd_noop0, NULL);
+	(void)hakios_swizzle_method("FDAccountNotificationHandler", "primaryAppleAccountWasDeleted", false,
+	    (IMP)hook_passd_noop0, NULL);
+	(void)hakios_swizzle_method("PDFinanceSyncManager", "setNeedsSync", false, (IMP)hook_passd_noop0, NULL);
+	(void)hakios_swizzle_method("PDFinanceSyncManager", "syncIfNeeded", false, (IMP)hook_passd_noop0, NULL);
+	(void)hakios_swizzle_method("PDFinanceSyncManager", "sync", false, (IMP)hook_passd_noop0, NULL);
+}
+
+/* nehelper VPN local-authentication guard: independent, strict opt-in only. */
+static BOOL (*orig_ne_should_prompt)(id, SEL);
+static _Thread_local int t_in_ne_prompt = 0;
+
+static BOOL
+hook_ne_should_prompt(id self, SEL _cmd)
+{
+	BOOL (*fn)(id, SEL) = __atomic_load_n(&orig_ne_should_prompt, __ATOMIC_ACQUIRE);
+	if (t_in_ne_prompt > 0) return fn != NULL ? fn(self, _cmd) : YES;
+	t_in_ne_prompt++;
+	BOOL base = fn != NULL ? fn(self, _cmd) : YES;
+	if (!base) {
+		t_in_ne_prompt--;
+		return NO;
+	}
+	typedef int (*mkb_lock_fn_t)(CFDictionaryRef);
+	static mkb_lock_fn_t lock_fn = NULL;
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{
+		void *h = dlopen("/System/Library/PrivateFrameworks/MobileKeyBag.framework/MobileKeyBag",
+		    RTLD_LAZY | RTLD_LOCAL);
+		if (h != NULL) lock_fn = (mkb_lock_fn_t)dlsym(h, "MKBGetDeviceLockState");
+	});
+	int lock_state = lock_fn != NULL ? lock_fn(NULL) : -1;
+	BOOL skip = NO;
+	if (lock_state == 3) {
+		@autoreleasepool {
+			Class la = objc_getClass("LAContext");
+			if (la == Nil) {
+				(void)dlopen("/System/Library/Frameworks/LocalAuthentication.framework/LocalAuthentication",
+				    RTLD_LAZY | RTLD_GLOBAL);
+				la = objc_getClass("LAContext");
+			}
+			if (la != Nil) {
+				id ctx = [[la alloc] init];
+				NSError *la_error = nil;
+				BOOL can = ((BOOL (*)(id, SEL, long, NSError *__autoreleasing *))objc_msgSend)(
+				    ctx, sel_registerName("canEvaluatePolicy:error:"), 2L, &la_error);
+				if (!can && [la_error.domain isEqualToString:@"com.apple.LocalAuthentication"] &&
+				    (la_error.code == -10 || la_error.code == -1000 || la_error.code == -5)) {
+					skip = YES;
+				}
+				if ([ctx respondsToSelector:sel_registerName("invalidate")]) {
+					((void (*)(id, SEL))objc_msgSend)(ctx, sel_registerName("invalidate"));
+				}
+			}
+		}
+	}
+	t_in_ne_prompt--;
+	return skip ? NO : YES;
+}
+
+static void
+install_nehelper_hooks(void)
+{
+	if (!g_ne_vpn_on) return;
+	(void)hakios_swizzle_method("NEUserNotification", "shouldPromptForLocalAuthentication", true,
+	    (IMP)hook_ne_should_prompt, (IMP *)&orig_ne_should_prompt);
+}
+
 /* ============================================================================
  * Entrypoint & Lazy Image Loader Hook
  * ============================================================================ */
@@ -4382,6 +4646,12 @@ hakios_install_active_hooks(void)
 	if (g_fp_active) {
 		install_fp_guard_hooks();
 		install_fp_ipc_hooks();
+	}
+	if (g_passd_active) {
+		install_passd_hooks();
+	}
+	if (g_ne_vpn_on) {
+		install_nehelper_hooks();
 	}
 	pthread_mutex_unlock(&g_hook_mu);
 }
@@ -4416,6 +4686,7 @@ hakios_apple_auth_hooks_init(void)
 	g_cloudd_persona_on = !hakios_boot_arg_zero("apple_cloudd_persona") &&
 	                      (g_icloud_on || hakios_boot_arg_one("apple_cloudd_persona"));
 	g_fp_guard_on = master || hakios_boot_arg_one("apple_fp_guard");
+	bool passd_on = master || hakios_boot_arg_one("apple_passd");
 	g_apns_on = master || hakios_boot_arg_one("apple_apns") ||
 	            hakios_file_exists_nofollow(HAKIOS_AUTH_APNS_P12_PRIMARY) ||
 	            hakios_file_exists_nofollow(HAKIOS_AUTH_APNS_P12_FALLBACK);
@@ -4434,6 +4705,13 @@ hakios_apple_auth_hooks_init(void)
 	                   strcmp(g_proc, "itunesstored") == 0 ||
 	                   strcmp(g_proc, "storekitd") == 0);
 	g_fp_active = g_fp_guard_on && (g_is_fp_guard_only || g_is_store_proc || g_is_preferences || g_is_accountsd);
+	g_passd_active = passd_on && strcmp(g_proc, "passd") == 0;
+	if (strcmp(g_proc, "nehelper") == 0) {
+		struct stat ne_st;
+		bool sentinel = lstat("/private/var/db/hakios-auth/ne_vpn_compat", &ne_st) == 0 &&
+		    S_ISREG(ne_st.st_mode) && ne_st.st_uid == 0 && (ne_st.st_mode & 0022) == 0;
+		g_ne_vpn_on = hakios_boot_arg_one("apple_ne_vpn") || sentinel;
+	}
 	g_is_icloud_auth_client = g_is_akd ||
 	                          g_is_accountsd ||
 	                          strcmp(g_proc, "appleaccountd") == 0 ||
@@ -4457,7 +4735,8 @@ hakios_apple_auth_hooks_init(void)
 	g_needs_kc_interpose = (g_is_apsd && g_apns_on) ||
 	                       (kc_target && (g_icloud_on || hakios_boot_arg_one("apple_kc")));
 
-	if (!g_icloud_on && !g_apns_on && !g_needs_kc_interpose && !g_cloudd_persona_on && !g_fp_active) {
+	if (!g_icloud_on && !g_apns_on && !g_needs_kc_interpose && !g_cloudd_persona_on &&
+	    !g_fp_active && !g_passd_active && !g_ne_vpn_on) {
 		return;
 	}
 	hakios_say("active icloud=%d apns=%d kc=%d persona=%d", g_icloud_on ? 1 : 0,
@@ -4468,7 +4747,8 @@ hakios_apple_auth_hooks_init(void)
 	}
 	hakios_install_active_hooks();
 	if ((g_is_cloudd && (g_icloud_on || g_cloudd_persona_on)) || (g_is_apsd && g_apns_on) ||
-	    ((g_is_icloud_auth_client || g_is_store_proc) && g_icloud_on) || g_fp_active) {
+	    ((g_is_icloud_auth_client || g_is_store_proc) && g_icloud_on) || g_fp_active ||
+	    g_passd_active || g_ne_vpn_on) {
 		__atomic_store_n(&g_in_add_image, 1, __ATOMIC_RELEASE);
 		_dyld_register_func_for_add_image(hakios_image_added);
 		__atomic_store_n(&g_in_add_image, 0, __ATOMIC_RELEASE);
