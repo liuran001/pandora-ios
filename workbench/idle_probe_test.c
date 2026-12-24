@@ -19,6 +19,8 @@ ml_io_map(vm_offset_t phys, vm_size_t size __unused)
 	return phys == 0x81d00000 ? (vm_offset_t)area : phys == 0x0c3f0000 ? (vm_offset_t)stats : 0;
 }
 
+vm_offset_t ml_io_map_wcomb(vm_offset_t phys __unused, vm_size_t size __unused) { return 0; }    /* (no command DB: names stay addresses) */
+
 uint32_t hakios_test_rd(vm_offset_t a) { return *(volatile uint32_t *)a; }
 void hakios_test_wr(vm_offset_t a __unused, uint32_t v __unused) { abort(); }          /* (it only reads) */
 

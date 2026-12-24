@@ -58,6 +58,7 @@
 #include <sys/board/camera.h>       /* (12377) /dev/hakios-camera's interface, shared with components/camera */
 
 #include "board.h"                  /* (12377) hakios_board_has: the board's "camera-sm8850" */
+#include "rpmh_votes.h"
 #include "mm_votes.h"               /* the rails and MM1 are the video decoder's too (iris_sm8850.c): the higher vote is sent */
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
@@ -636,6 +637,7 @@ rpmh_write(const uint32_t *address, const uint32_t *data, unsigned count)
 		wr(TCS(TCS_CMD_MSGID(i)), MSGID_WRITE_4_BYTES | MSGID_RESPONSE);
 		wr(TCS(TCS_CMD_ADDR(i)), address[i]);
 		wr(TCS(TCS_CMD_DATA(i)), data[i]);
+		hakios_vote_note(address[i], data[i]);
 	}
 	wr(TCS(TCS_WAIT_FOR_COMPLETION), (1u << count) - 1);
 	wr(TCS(TCS_CMD_ENABLE), (1u << count) - 1);

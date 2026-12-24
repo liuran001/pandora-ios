@@ -18,6 +18,7 @@
 #define HAKIOS_RPMH_H
 
 #include "time.h"
+#include "rpmh_votes.h"
 
 /* a slot set's registers, from where it begins */
 #define TCS_IRQ_ENABLE          0x00            /* a bit per slot set of the sequencer; ours is the first */
@@ -83,6 +84,7 @@ hakios_rpmh_send_with(vm_offset_t tcs, struct hakios_rpmh_layout l, const uint32
 		wr(tcs + l.msgid + l.stride * i, MSGID_WRITE_4_BYTES | MSGID_RESPONSE);
 		wr(tcs + l.msgid + l.stride * i + 4, address[i]);
 		wr(tcs + l.msgid + l.stride * i + 8, data[i]);
+		hakios_vote_note(address[i], data[i]);
 	}
 	wr(tcs + l.wait, (uint32_t)((1ull << count) - 1));
 	wr(tcs + l.cmd_enable, (uint32_t)((1ull << count) - 1));

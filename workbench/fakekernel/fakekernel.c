@@ -594,6 +594,7 @@ lck_mtx_sleep_deadline(struct fake_lock *lock, int flags __unused, event_t event
 
 /* the cores the scheduler is told to prefer (kern/sched_prim.c), as the CPU frequency driver parks the small ones */
 uint32_t fake_recommended_cores = ~0u;
+__attribute__((weak)) void hakios_vote_note(uint32_t address, uint32_t data) { (void)address; (void)data; }     /* board/idle_probe.c */
 void sched_perfcontrol_update_recommended_cores(uint32_t recommended_cores) { fake_recommended_cores = recommended_cores; }
 
 /*

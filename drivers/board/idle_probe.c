@@ -43,6 +43,9 @@
  * asked of voltages, charging or thermal limits. The screen going on takes the change back at once and the probe waits for the next time it
  * is off. When all are through it makes all that worked together, says that too, and ends.
  *
+ * THE CENSUS (boot-arg vote_census=1; needs nothing of the above): half a minute into the first dark stretches a line of what this kernel has asked
+ * of RPMh and not taken back (board/rpmh_votes.h), and when the screen goes on again who slept meanwhile. Nothing is changed.
+ *
  * Also said, only read: how long the other processors slept (their sleep counters in the shared memory) and how often the SoC
  * itself did (qcom,rpmh-stats of the device tree). Layouts: Linux drivers/soc/qcom/qcom_stats.c.
  */
@@ -53,6 +56,7 @@
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <machine/machine_routines.h>
+#include <os/atomic_private.h>
 #include <pexpert/pexpert.h>
 #include <sys/board/input.h>
 #include <sys/systm.h>
@@ -63,6 +67,8 @@
 #include "mmio.h"
 #include "smem.h"
 #include "idle_probe_core.h"
+#include "cmd_db.h"
+#include "rpmh_votes.h"
 
 HAKIOS_DEFINE_SAY(ml_get_interrupts_enabled())
 
@@ -300,6 +306,109 @@ say_who_slept(const struct sleep_look *was, const struct sleep_look *is)
 		}
 	}
 	say("idle: the memory's time, %u modes:%s\n", is->ddr_modes, line[0] ? line : is->ddr_modes ? " nothing counted" : " no table found");
+}
+
+/* ---- the census of our own votes ---------------------------------------------------------------------------------------- */
+
+static struct { volatile uint32_t address, data, times; } vote[VOTES_MOST];
+static volatile uint32_t votes_lost;
+static uint32_t census;                         /* boot-arg vote_census */
+
+void
+hakios_vote_note(uint32_t address, uint32_t data)
+{
+	if (address == 0) {
+		return;
+	}
+	for (unsigned i = 0; i < VOTES_MOST; i++) {
+		if (vote[i].address != address && (vote[i].address != 0 || (!os_atomic_cmpxchg(&vote[i].address, 0u, address, acq_rel) &&
+		    vote[i].address != address))) {
+			continue;
+		}
+		vote[i].data = data;
+		vote[i].times++;
+		return;
+	}
+	votes_lost++;
+}
+
+/* the name and the kind of what RPMh knows by that address (a regulator's is its first of a few) */
+static unsigned
+vote_name(const struct cmd_db_header *db, uint32_t size, uint32_t address, char name[9])
+{
+	for (unsigned pass = 0; pass < 2; pass++) {
+		for (unsigned s = 0; s < CMD_DB_SLAVES; s++) {
+			const struct cmd_db_entry *e;
+
+			for (unsigned i = 0; (e = hakios_cmd_db_entry(db, size, s, i)) != NULL; i++) {
+				if (e->address == address || (pass == 1 && db->slave[s].id == CMD_DB_VRM && e->address == (address & ~0xfu))) {
+					memcpy(name, e->id, 8);
+					name[8] = 0;
+					return db->slave[s].id;
+				}
+			}
+		}
+	}
+	strlcpy(name, "?", 9);
+	return 0;
+}
+
+static void
+say_votes(void)
+{
+	const struct hakios_board *b = hakios_board();
+	const struct cmd_db_header *db = (const struct cmd_db_header *)ml_io_map_wcomb(b->rpmh.cmd_db, b->rpmh.cmd_db_size);
+	char line[300] = "";
+	size_t n = 0;
+	unsigned held = 0, noted = 0;
+
+	for (unsigned i = 0; i < VOTES_MOST && vote[i].address != 0; i++) {
+		const uint32_t data = vote[i].data;
+		char name[9];
+		unsigned kind = vote_name(db, b->rpmh.cmd_db_size, vote[i].address, name);
+
+		noted++;
+		if (!hakios_vote_holds(kind, vote[i].address, data)) {
+			continue;
+		}
+		held++;
+		n += scnprintf(line + n, sizeof(line) - n, kind == CMD_DB_BCM ? " %s=%#x" : " %s=%u", name, kind == CMD_DB_BCM ? data & 0x3fff : data);
+		if (n > sizeof(line) - 40) {
+			say("idle: our votes:%s\n", line);
+			n = 0;
+			line[0] = 0;
+		}
+	}
+	say("idle: our votes:%s; %u held of %u resources we ever asked for%s\n", line, held, noted, votes_lost != 0 ? " (THE TABLE IS FULL)" : "");
+}
+
+static void
+census_loop(__unused void *argument, __unused wait_result_t result)
+{
+	static struct sleep_look first, second;
+
+	for (uint32_t round = 0;;) {
+		if (!wait_dark(DARK_S)) {
+			assert_wait_timeout(&probe_wait, THREAD_UNINT, 10 * probe_ms, NSEC_PER_MSEC);
+			if (dark()) {
+				clear_wait(current_thread(), THREAD_AWAKENED);
+			}
+			thread_block(THREAD_CONTINUE_NULL);
+			continue;
+		}
+		if (++round > 10 && round % 10 != 0) {  /* (the first ten dark stretches, then one in ten) */
+			while (wait_dark(DARK_S)) {
+			}
+			continue;
+		}
+		say_votes();
+		look_who_sleeps(&first);
+		/* (the screen on, or an hour) */
+		for (unsigned i = 0; i < 3600 / DARK_S && wait_dark(DARK_S); i++) {
+		}
+		look_who_sleeps(&second);
+		say_who_slept(&first, &second);
+	}
 }
 
 /* ---- the measurement ------------------------------------------------------------------------------------------------- */
@@ -612,6 +721,16 @@ hakios_idle_probe_init(void)
 	}
 	(void)PE_parse_boot_argn("idle_probe", &probe_level, sizeof(probe_level));
 	savings = savings_wanted();
+	(void)PE_parse_boot_argn("vote_census", &census, sizeof(census));
+	if (census != 0) {
+		stats_at = ml_io_map(STATS_PHYS, STATS_SIZE);
+		probe_smem = ml_io_map(PROBE_SMEM, PROBE_SMEM_SIZE);
+		idle_runs = true;
+		if (kernel_thread_start(census_loop, NULL, &thread) == KERN_SUCCESS) {
+			thread_set_thread_name(thread, "vote census");
+			thread_deallocate(thread);
+		}
+	}
 	if (probe_level == 0 && !savings) {
 		return;
 	}

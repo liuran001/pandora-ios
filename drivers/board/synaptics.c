@@ -34,6 +34,7 @@
 #include <pexpert/pexpert.h>
 #include <sys/board/input.h>
 #include "log.h"          /* (iOS 27 track) the loader's log at once: the kernel's ring is overwritten */
+#include "rpmh_votes.h"
 #include <sys/systm.h>
 #include <vm/vm_kern.h>
 #include <vm/vm_kern_xnu.h>  /* xnu-12377: the KMA flags and kmem_alloc moved to the internal header */
@@ -250,6 +251,7 @@ rpmh_write(const uint32_t *address, const uint32_t *data, unsigned count)
 		wr(TCS(TCS_CMD_MSGID(i)), MSGID_WRITE_4_BYTES | MSGID_RESPONSE);
 		wr(TCS(TCS_CMD_ADDR(i)), address[i]);
 		wr(TCS(TCS_CMD_DATA(i)), data[i]);
+		hakios_vote_note(address[i], data[i]);
 	}
 	wr(TCS(TCS_WAIT_FOR_COMPLETION), (1u << count) - 1);
 	wr(TCS(TCS_CMD_ENABLE), (1u << count) - 1);

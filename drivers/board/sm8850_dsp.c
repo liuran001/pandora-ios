@@ -114,6 +114,7 @@
 #include <sys/board/input.h>
 
 #include "board.h"
+#include "rpmh_votes.h"
 #include "ipcc_irq.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
@@ -1062,6 +1063,7 @@ rails_named2(const char *one, uint32_t level_one, const char *other, uint32_t le
 		wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_COMMAND(r), MSGID_WRITE_WAITED);
 		wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_COMMAND(r) + 4, addresses[r]);
 		wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_COMMAND(r) + 8, values[r]);
+		hakios_vote_note(addresses[r], values[r]);
 	}
 	wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_WAIT_FOR_DONE, 3);
 	wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_ENABLED, 3);
@@ -1172,6 +1174,7 @@ bcm_votes(const struct bcm_vote *votes, unsigned count, bool on)
 		wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_COMMAND(c), MSGID_WRITE_WAITED);
 		wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_COMMAND(c) + 4, addresses[c]);
 		wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_COMMAND(c) + 8, values[c]);
+		hakios_vote_note(addresses[c], values[c]);
 	}
 	wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_WAIT_FOR_DONE, (1u << n) - 1);
 	wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_ENABLED, (1u << n) - 1);

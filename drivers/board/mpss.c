@@ -82,6 +82,7 @@
 #include <vm/vm_kern_xnu.h>  /* xnu-12377: the KMA flags and kmem_alloc moved to the internal header */
 #include <sys/board/input.h>
 #include "board.h"
+#include "rpmh_votes.h"
 #include "ipcc_irq.h"
 #include "cache.h"
 #include <sys/board/ipa.h>
@@ -1075,6 +1076,7 @@ rails(uint32_t level)
 		wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_COMMAND(r), MSGID_WRITE_WAITED);
 		wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_COMMAND(r) + 4, addresses[r]);
 		wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_COMMAND(r) + 8, values[r]);
+		hakios_vote_note(addresses[r], values[r]);
 	}
 	wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_WAIT_FOR_DONE, 3);
 	wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_ENABLED, 3);
@@ -1131,6 +1133,7 @@ rpmh_command(const char *name, uint32_t value)
 	wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_COMMAND(0), MSGID_WRITE_WAITED);
 	wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_COMMAND(0) + 4, address);
 	wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_COMMAND(0) + 8, value);
+	hakios_vote_note(address, value);
 	wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_WAIT_FOR_DONE, 1);
 	wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_ENABLED, 1);
 	settle();
