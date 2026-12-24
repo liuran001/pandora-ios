@@ -127,7 +127,7 @@ LD_FLAGS=()
 if [ "$DARWIN_LLD" = 0 ]; then
 	LD_FLAGS=(--ld-path="$DARWIN_LD")
 else
-	LD_FLAGS=(-Wl,-fixup_chains)
+	LD_FLAGS=("-Wl,-fixup_chains")
 fi
 "$XNU_CXX" -std=c++20 -fobjc-arc $IOS_CFLAGS "${LD_FLAGS[@]}" \
 	-I"$SRC_DIR" -I"$AA_SRC/include" -I"$AA_GEN_INC" -I"$MBED_SRC/include" \
