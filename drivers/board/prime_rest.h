@@ -2,7 +2,7 @@
  * (2026-12-24, boot-arg prime_rest=1, off by default) The prime cores left out while the main ones have room.
  *
  * Two cores of six and two cost several times what the others do for the same work, and woken for a moment each they keep their
- * whole group's clock and voltage up. iola1999's K90 (SM8750, docs of hackios-redmi-k90-annibale) measured 0.40 W less while
+ * whole group's clock and voltage up. iola1999's K90 (SM8750, docs of iola1999/hackios-redmi-k90-annibale) measured 0.40 W less while
  * scrolling with them left out; what it is worth on the SM8850 is not known, so it is to be measured. The idea alone is theirs.
  *
  * Asked every look (20 ms) of the prime cores' governor (scmi_perf.c). Given back when a main core is full at its group's highest

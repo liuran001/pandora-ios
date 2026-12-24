@@ -8,7 +8,7 @@
  * Origin: UniXNU-iceland (mzakamin-hub, a059578), drivers/xnu/bsd/dev/hakios_iceland_pcie.c hakios_iceland_pcie_imsi_*, run on an
  * SM8850 tablet, itself after UniXNU-sheng 9a69dc2 package/WifiProbe.cpp (BSD-2-Clause-Patent): the receiver's address is the one
  * the radio already has; a receiver found running is not ours; every write is read back; the interrupt masks the receiver and the
- * thread unmasks it before it sleeps, so that a busy radio interrupts once a turn. The other way (hackios-xnu-kernel, 8df78e8,
+ * thread unmasks it before it sleeps, so that a busy radio interrupts once a turn. The other way (iola1999, 8df78e8,
  * dev/annibale/annibale_lx.c: the interrupt controller's ITS, as the vendor's tree has it) needs LPIs, which our GIC driver has not.
  *
  * The registers: Linux's pcie-designware.h (PCIE_MSI_ADDR_LO 0x820 ... INTR0_STATUS 0x830, write one to clear). The line: Linux's

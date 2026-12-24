@@ -14,7 +14,7 @@ index 0f4f090..4cdd6ab 100644
 +/* (hakios) Wave slots of a uSPTP are numbered 0 to 31, also when each holds a doubled wave of 128 fibers, and a wave's private memory is
 + * found by that number. While the shader cores stay on, only the first 16 seem to be given out on gen8, which is what
 + * info->fibers_per_sp has room for; after they have been without power (IFPC) higher ones are, and reach into the next uSPTP's
-+ * memory and past the end of the last one's. Found on an Adreno 830 by HackiOS for the Redmi K90 Pro Max
++ * memory and past the end of the last one's. Found on an Adreno 830 by iola1999 for the Redmi K90 Pro Max
 + * (iola1999/hackios-xnu-userland, tools/mesa/rebase-26/0038-a830-private-memory-of-32-waves.patch), which has 128 * 2 * 32 in the
 + * table; here only with boot-arg gpu8_ifpc=1, or bit 256 of tu_gen8. Read once: the size is the same for as long as the process lives.
 + */

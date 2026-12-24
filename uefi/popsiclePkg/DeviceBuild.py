@@ -3,13 +3,9 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 ##
 
-import datetime
 import logging
 import os
-import uuid
 
-from io import StringIO
-from pathlib import Path
 
 from edk2toolext.environment import shell_environment
 from edk2toolext.environment.uefi_build import UefiBuilder
@@ -18,7 +14,6 @@ from edk2toolext.invocables.edk2_pr_eval import PrEvalSettingsManager
 from edk2toolext.invocables.edk2_setup import (RequiredSubmodule, SetupSettingsManager)
 from edk2toolext.invocables.edk2_update import UpdateSettingsManager
 from edk2toolext.invocables.edk2_parse import ParseSettingsManager
-from edk2toollib.utility_functions import RunCmd
 
 # ####################################################################################### #
 #                                Common Configuration                                     #

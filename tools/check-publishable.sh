@@ -45,7 +45,7 @@ scan -HIoE "[A-Za-z0-9._%+-]+@(gmail|qq|163|outlook|hotmail|icloud|me)\\.com" | 
 scan -lIi "cl[a]ude\\|anthrop[i]c" | while read -r f; do echo "tool name: $f"; done | grep . && bad=1
 # the project's old name (it is HakiOS now); keep citations to third-party repos whose upstream GitHub names use that spelling
 scan -HIi --exclude=export.local "hac[k]ios" |
-	grep -viE "(fangliyan473-svg/hac[k]ios-redmi-k80Pro-miro|iola1999/hac[k]ios-redmi-k90-annibale)" |
+	grep -viE "(fangliyan473-svg/hac[k]ios-redmi-k80Pro-miro|iola1999/hac[k]ios-redmi-k90-annibale|iola1999/hac[k]ios-xnu-(kernel|userland))" |
 	cut -d: -f1 | sort -u | while read -r f; do echo "old name: $f"; done | grep . && bad=1
 tr '\0' '\n' < "$list" | grep -i "hac[k]ios" | while read -r f; do echo "old name in path: $f"; done | grep . && bad=1
 # embedded byte arrays (a firmware turned into a header) above 64 rows; the Metal library's test fixtures are
