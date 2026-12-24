@@ -2218,6 +2218,181 @@ hook_aa_ctx_appleid_hdrs(id self, SEL _cmd, id session, id task, id response,
 	});
 }
 
+/* iOS 27 AuthKit / RemoteUI compatibility. NAC relay remains explicit; the local signer is added
+ * by the nac-sapd module. No signature bytes or account data are logged. */
+static NSData *
+hakios_nac_sign_authkit(NSData *body)
+{
+	hakios_nac_signer_conf_t conf;
+	hakios_read_cached_nac_conf(&conf);
+	if (!conf.bridge_enabled || body == nil || body.length == 0u ||
+	    body.length > HAKIOS_NAC_MAX_BODY_BYTES || hakios_nac_cb_is_open()) {
+		return nil;
+	}
+	NSData *sig = hakios_nac_bridge_sign(&conf, body);
+	if (sig != nil) {
+		hakios_nac_cb_ok();
+	} else {
+		hakios_nac_cb_fail();
+	}
+	return sig;
+}
+
+static NSString *(*orig_ak_absinthe_req)(id, SEL, NSURLRequest *);
+static void (*orig_ak_absinthe_req_comp)(id, SEL, NSURLRequest *, void (^)(NSString *, NSError *));
+
+static NSString *
+hook_ak_absinthe_req(id self, SEL _cmd, NSURLRequest *req)
+{
+	(void)self;
+	(void)_cmd;
+	(void)orig_ak_absinthe_req;
+	NSData *body = req.HTTPBody.length > 0u ? [req.HTTPBody copy] : [NSData data];
+	NSData *sig = hakios_nac_sign_authkit(body);
+	return sig.length > 0u ? [sig base64EncodedStringWithOptions:0] : nil;
+}
+
+static void
+hook_ak_absinthe_req_comp(id self, SEL _cmd, NSURLRequest *req, void (^completion)(NSString *, NSError *))
+{
+	(void)self;
+	(void)_cmd;
+	(void)orig_ak_absinthe_req_comp;
+	if (completion == nil) return;
+	NSData *body = req.HTTPBody.length > 0u ? [req.HTTPBody copy] : [NSData data];
+	void (^cb)(NSString *, NSError *) = [completion copy];
+	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+		@autoreleasepool {
+			NSData *sig = hakios_nac_sign_authkit(body);
+			cb(sig.length > 0u ? [sig base64EncodedStringWithOptions:0] : nil, nil);
+		}
+	});
+}
+
+static void
+hakios_align_webview_request(NSMutableURLRequest *req)
+{
+	if (![req isKindOfClass:[NSMutableURLRequest class]] ||
+	    !hakios_is_icloud_https_url(req.URL)) {
+		return;
+	}
+	hakios_apply_gsa_identity_to_request(req, true);
+}
+
+static void (*orig_ak_srl_sign_comp)(id, SEL, NSMutableURLRequest *, void (^)(void));
+static void (*orig_ak_srl_sign_common)(id, SEL, NSMutableURLRequest *);
+
+static void
+hook_ak_srl_sign_comp(id self, SEL _cmd, NSMutableURLRequest *req, void (^completion)(void))
+{
+	void (*fn)(id, SEL, NSMutableURLRequest *, void (^)(void)) =
+	    __atomic_load_n(&orig_ak_srl_sign_comp, __ATOMIC_ACQUIRE);
+	if (fn != NULL) {
+		void (^cb)(void) = completion != nil ? [completion copy] : nil;
+		fn(self, _cmd, req, ^{
+			hakios_align_webview_request(req);
+			if (cb != nil) cb();
+		});
+		return;
+	}
+	hakios_align_webview_request(req);
+	if (completion != nil) completion();
+}
+
+static void
+hook_ak_srl_sign_common(id self, SEL _cmd, NSMutableURLRequest *req)
+{
+	void (*fn)(id, SEL, NSMutableURLRequest *) = __atomic_load_n(&orig_ak_srl_sign_common, __ATOMIC_ACQUIRE);
+	if (fn != NULL) fn(self, _cmd, req);
+	hakios_align_webview_request(req);
+}
+
+static void (*orig_ak_add_common_hdrs)(id, SEL);
+
+static void
+hook_ak_add_common_hdrs(id self, SEL _cmd)
+{
+	void (*fn)(id, SEL) = __atomic_load_n(&orig_ak_add_common_hdrs, __ATOMIC_ACQUIRE);
+	if (fn != NULL) fn(self, _cmd);
+	if ([self isKindOfClass:[NSMutableURLRequest class]]) {
+		hakios_align_webview_request((NSMutableURLRequest *)self);
+	}
+}
+
+static void (*orig_rui_load)(id, SEL, NSMutableURLRequest *);
+static void (*orig_rui_load_main)(id, SEL, NSMutableURLRequest *);
+static void (*orig_rui_load_main_public)(id, SEL, NSMutableURLRequest *);
+
+static void
+hook_rui_load(id self, SEL _cmd, NSMutableURLRequest *req)
+{
+	hakios_align_webview_request(req);
+	void (*fn)(id, SEL, NSMutableURLRequest *) = __atomic_load_n(&orig_rui_load, __ATOMIC_ACQUIRE);
+	if (fn != NULL) fn(self, _cmd, req);
+}
+
+static void
+hook_rui_load_main(id self, SEL _cmd, NSMutableURLRequest *req)
+{
+	hakios_align_webview_request(req);
+	void (*fn)(id, SEL, NSMutableURLRequest *) = __atomic_load_n(&orig_rui_load_main, __ATOMIC_ACQUIRE);
+	if (fn != NULL) fn(self, _cmd, req);
+}
+
+static void
+hook_rui_load_main_public(id self, SEL _cmd, NSMutableURLRequest *req)
+{
+	hakios_align_webview_request(req);
+	void (*fn)(id, SEL, NSMutableURLRequest *) =
+	    __atomic_load_n(&orig_rui_load_main_public, __ATOMIC_ACQUIRE);
+	if (fn != NULL) fn(self, _cmd, req);
+}
+
+static void (*orig_ak_session_headers)(id, SEL, id, id, id, void (^)(BOOL, NSDictionary *));
+
+static void
+hook_ak_session_headers(id self, SEL _cmd, id session, id task, id response,
+    void (^completion)(BOOL, NSDictionary *))
+{
+	void (*fn)(id, SEL, id, id, id, void (^)(BOOL, NSDictionary *)) =
+	    __atomic_load_n(&orig_ak_session_headers, __ATOMIC_ACQUIRE);
+	if (fn == NULL) {
+		if (completion != nil) completion(NO, nil);
+		return;
+	}
+	NSURL *url = nil;
+	if ([task respondsToSelector:@selector(currentRequest)]) {
+		url = ((NSURLRequest *)((id (*)(id, SEL))objc_msgSend)(task, @selector(currentRequest))).URL;
+	}
+	if (url == nil && [task respondsToSelector:@selector(originalRequest)]) {
+		url = ((NSURLRequest *)((id (*)(id, SEL))objc_msgSend)(task, @selector(originalRequest))).URL;
+	}
+	if (completion == nil || (!hakios_is_icloud_https_url(url) && !hakios_is_gsa_url(url))) {
+		fn(self, _cmd, session, task, response, completion);
+		return;
+	}
+	void (^cb)(BOOL, NSDictionary *) = [completion copy];
+	fn(self, _cmd, session, task, response, ^(BOOL retry, NSDictionary *headers) {
+		if (retry) {
+			NSDictionary *ani = hakios_fetch_anisette_headers();
+			NSString *ci = hakios_gsa_client_info(ani);
+			NSString *dev = hakios_gsa_device_id(ani);
+			if (ci.length > 0 && dev.length > 0) {
+				NSMutableDictionary *m = [headers isKindOfClass:[NSDictionary class]]
+				    ? [headers mutableCopy] : [NSMutableDictionary dictionaryWithCapacity:8];
+				hakios_dict_set_ci(m, @"X-MMe-Client-Info", ci);
+				hakios_dict_set_ci(m, @"X-Mme-Device-Id", dev);
+				hakios_dict_set_ci(m, @"Device-UDID", dev);
+				hakios_dict_set_ci(m, @"X-Apple-I-Provisioning-Device-Id", dev);
+				hakios_dict_set_ci(m, @"X-Apple-Device-Id", dev);
+				cb(retry, [m copy]);
+				return;
+			}
+		}
+		cb(retry, headers);
+	});
+}
+
 static void
 install_auth_hooks(void)
 {
@@ -2360,8 +2535,27 @@ install_auth_hooks(void)
 
 	(void)hakios_swizzle_method("AKAppleIDServerResourceLoadDelegate", "signRequest:",
 	    false, (IMP)hook_ak_sign_request, (IMP *)&orig_ak_sign_request);
+	(void)hakios_swizzle_method("AKAppleIDServerResourceLoadDelegate", "signRequest:withCompletionHandler:",
+	    false, (IMP)hook_ak_srl_sign_comp, (IMP *)&orig_ak_srl_sign_comp);
+	(void)hakios_swizzle_method("AKAppleIDServerResourceLoadDelegate", "signRequestWithCommonHeaders:",
+	    false, (IMP)hook_ak_srl_sign_common, (IMP *)&orig_ak_srl_sign_common);
+	(void)hakios_swizzle_method("AKAbsintheSigner", "signatureForURLRequest:",
+	    false, (IMP)hook_ak_absinthe_req, (IMP *)&orig_ak_absinthe_req);
+	(void)hakios_swizzle_method("AKAbsintheSigner", "signatureForURLRequest:completionHandler:",
+	    false, (IMP)hook_ak_absinthe_req_comp, (IMP *)&orig_ak_absinthe_req_comp);
+	(void)hakios_swizzle_method("RUIHTTPRequest", "loadRequest:",
+	    false, (IMP)hook_rui_load, (IMP *)&orig_rui_load);
+	(void)hakios_swizzle_method("RUIHTTPRequest", "_loadRequestMain:",
+	    false, (IMP)hook_rui_load_main, (IMP *)&orig_rui_load_main);
+	(void)hakios_swizzle_method("RUIHTTPRequest", "loadRequestOnMainThread:",
+	    false, (IMP)hook_rui_load_main_public, (IMP *)&orig_rui_load_main_public);
+	(void)hakios_swizzle_method("AKAppleIDSession",
+	    "URLSession:task:getAppleIDHeadersForResponse:completionHandler:", false,
+	    (IMP)hook_ak_session_headers, (IMP *)&orig_ak_session_headers);
 	(void)hakios_swizzle_method("NSMutableURLRequest", "ak_addAnisetteHeaders",
 	    false, (IMP)hook_ak_add_ani_hdrs, (IMP *)&orig_ak_add_ani_hdrs);
+	(void)hakios_swizzle_method("NSMutableURLRequest", "ak_addCommonHeaders",
+	    false, (IMP)hook_ak_add_common_hdrs, (IMP *)&orig_ak_add_common_hdrs);
 	(void)hakios_swizzle_method("NSMutableURLRequest", "ak_addAttestationDataHeaders",
 	    false, (IMP)hook_ak_add_att_hdrs, (IMP *)&orig_ak_add_att_hdrs);
 	(void)hakios_swizzle_method("NSMutableURLRequest", "ak_addClientInfoHeader",
