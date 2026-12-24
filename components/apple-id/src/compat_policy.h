@@ -538,6 +538,14 @@ rw_proc_needs_kc_compat(const char *proc)
 	return false;
 }
 
+/* NAC route priority: an explicit Mac relay is exclusive; otherwise explicit local NAC wins,
+ * or apple_auth may use a healthy local daemon. No route is enabled by default. */
+static inline RW_COMPAT_UNUSED bool
+rw_nac_local_route_allowed(bool relay_configured, bool explicit_local, bool auth_master, bool health_ready)
+{
+	return !relay_configured && (explicit_local || (auth_master && health_ready));
+}
+
 #ifdef __cplusplus
 }
 #endif

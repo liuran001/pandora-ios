@@ -54,7 +54,25 @@
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
-#include <xpc/xpc.h>
+
+/* The iPhoneOS16.5 SDK used by the isolated Linux build has no xpc/xpc.h. These are the only
+ * public libSystem XPC ABI declarations used by the FairPlay IPC guard below. */
+typedef void *xpc_object_t;
+typedef void *xpc_connection_t;
+typedef void *xpc_endpoint_t;
+typedef void (^xpc_handler_t)(xpc_object_t event);
+extern xpc_connection_t xpc_connection_create(const char *name, dispatch_queue_t targetq);
+extern xpc_endpoint_t xpc_endpoint_create(xpc_connection_t connection);
+extern xpc_connection_t xpc_connection_create_from_endpoint(xpc_endpoint_t endpoint);
+extern void xpc_connection_set_target_queue(xpc_connection_t connection, dispatch_queue_t targetq);
+extern void xpc_connection_set_event_handler(xpc_connection_t connection, xpc_handler_t handler);
+extern void xpc_connection_cancel(xpc_connection_t connection);
+extern void xpc_connection_resume(xpc_connection_t connection);
+extern xpc_connection_t xpc_connection_create_mach_service(const char *name,
+    dispatch_queue_t targetq, uint64_t flags);
+extern kern_return_t bootstrap_look_up(mach_port_t bp, const char *name, mach_port_t *sp);
+extern kern_return_t bootstrap_look_up2(mach_port_t bp, const char *name, mach_port_t *sp,
+    pid_t pid, uint64_t flags);
 
 #include "hakios_anisette_util.h"
 #include "compat_policy.h"
@@ -74,6 +92,8 @@
 static char g_proc[64] = "";
 static bool g_disabled = false;
 static bool g_icloud_on = false;
+static bool g_auth_master_on = false;
+static bool g_nac_local_on = false;
 static bool g_apns_on = false;
 static bool g_is_akd = false;
 static bool g_is_apsd = false;
@@ -1711,6 +1731,12 @@ static pthread_mutex_t g_nac_cb_mu = PTHREAD_MUTEX_INITIALIZER;
 static int64_t g_nac_cb_open_until_ms = 0LL;
 static uint32_t g_nac_cb_fails = 0u;
 static uint64_t g_nac_req_seq = 0ULL;
+static pthread_mutex_t g_nac_local_health_mu = PTHREAD_MUTEX_INITIALIZER;
+static int64_t g_nac_local_health_cached_ms = 0LL;
+static bool g_nac_local_health_ready = false;
+
+static bool hakios_nac_local_allowed(bool relay_configured);
+static NSData *hakios_nac_sign_authkit(NSData *body);
 
 static void
 hakios_read_cached_nac_conf(hakios_nac_signer_conf_t *out)
@@ -1809,6 +1835,111 @@ hakios_nac_write_all(int fd, const void *buf, size_t len)
 		off += (size_t)nw;
 	}
 	return true;
+}
+
+/* Minimal HTTP/1.1 client for the optional unified daemon on 127.0.0.1:8099.
+ * The daemon closes every response; no chunked decoding, redirects, DNS, proxies, or NSURLSession recursion. */
+static NSData *
+hakios_nac_local_http(const char *method, const char *path, NSData *body, int timeout_ms, long *status_out)
+{
+	if (status_out != NULL) *status_out = 0L;
+	if (method == NULL || path == NULL || timeout_ms <= 0 ||
+	    body.length > HAKIOS_NAC_MAX_BODY_BYTES) return nil;
+	int fd = socket(AF_INET, SOCK_STREAM, 0);
+	if (fd < 0) return nil;
+	int one = 1;
+	(void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+	int flags = fcntl(fd, F_GETFL, 0);
+	if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) {
+		close(fd);
+		return nil;
+	}
+	struct sockaddr_in addr;
+	memset(&addr, 0, sizeof(addr));
+	addr.sin_len = sizeof(addr);
+	addr.sin_family = AF_INET;
+	addr.sin_port = htons(8099);
+	addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	int rc = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
+	if (rc != 0) {
+		if (errno != EINPROGRESS) { close(fd); return nil; }
+		struct pollfd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
+		int pr;
+		int connect_ms = timeout_ms < 2000 ? timeout_ms : 2000;
+		do { pr = poll(&pfd, 1, connect_ms); } while (pr < 0 && errno == EINTR);
+		int so_err = 0;
+		socklen_t so_len = sizeof(so_err);
+		if (pr <= 0 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &so_len) != 0 || so_err != 0) {
+			close(fd);
+			return nil;
+		}
+	}
+	if (fcntl(fd, F_SETFL, flags) != 0) { close(fd); return nil; }
+	struct timeval tv = { .tv_sec = timeout_ms / 1000, .tv_usec = (timeout_ms % 1000) * 1000 };
+	(void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+	(void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+	NSString *head = [NSString stringWithFormat:
+	    @"%s %s HTTP/1.1\r\nHost: 127.0.0.1:8099\r\nAccept: application/json\r\n"
+	    @"Connection: close\r\nContent-Type: application/octet-stream\r\nContent-Length: %lu\r\n\r\n",
+	    method, path, (unsigned long)body.length];
+	NSMutableData *request = [[head dataUsingEncoding:NSUTF8StringEncoding] mutableCopy];
+	if (request == nil) { close(fd); return nil; }
+	if (body.length > 0u) [request appendData:body];
+	if (!hakios_nac_write_all(fd, request.bytes, request.length)) { close(fd); return nil; }
+
+	NSMutableData *response = [NSMutableData dataWithCapacity:1024u];
+	uint8_t chunk[8192];
+	const size_t max_response = 128u * 1024u;
+	for (;;) {
+		ssize_t nr = read(fd, chunk, sizeof(chunk));
+		if (nr < 0 && errno == EINTR) continue;
+		if (nr < 0) { close(fd); return nil; }
+		if (nr == 0) break;
+		if (response.length + (NSUInteger)nr > max_response) { close(fd); return nil; }
+		[response appendBytes:chunk length:(NSUInteger)nr];
+	}
+	close(fd);
+	NSUInteger raw_len = response.length;
+	const uint8_t zero = 0;
+	[response appendBytes:&zero length:1u];
+	const char *wire = (const char *)response.bytes;
+	long status = 0L;
+	if (raw_len < 12u || sscanf(wire, "HTTP/%*s %ld", &status) != 1) return nil;
+	if (status_out != NULL) *status_out = status;
+	const uint8_t *bytes = (const uint8_t *)response.bytes;
+	for (NSUInteger i = 0u; i + 3u < raw_len; ++i) {
+		if (bytes[i] == '\r' && bytes[i + 1u] == '\n' && bytes[i + 2u] == '\r' && bytes[i + 3u] == '\n') {
+			NSUInteger start = i + 4u;
+			return [NSData dataWithBytes:bytes + start length:raw_len - start];
+		}
+	}
+	return nil;
+}
+
+static bool
+hakios_nac_local_allowed(bool relay_configured)
+{
+	if (relay_configured || (!g_nac_local_on && !g_auth_master_on)) return false;
+	bool health_ready = false;
+	if (g_nac_local_on) return rw_nac_local_route_allowed(relay_configured, true, g_auth_master_on, false);
+	int64_t now = hakios_monotonic_ms();
+	pthread_mutex_lock(&g_nac_local_health_mu);
+	if (g_nac_local_health_cached_ms != 0LL && now >= g_nac_local_health_cached_ms &&
+	    now - g_nac_local_health_cached_ms < 5000LL) {
+		health_ready = g_nac_local_health_ready;
+		pthread_mutex_unlock(&g_nac_local_health_mu);
+		return rw_nac_local_route_allowed(relay_configured, false, g_auth_master_on, health_ready);
+	}
+	pthread_mutex_unlock(&g_nac_local_health_mu);
+	long status = 0L;
+	(void)hakios_nac_local_http("GET", "/absinthe-healthz", nil, 250, &status);
+	health_ready = (status == 200L);
+	pthread_mutex_lock(&g_nac_local_health_mu);
+	g_nac_local_health_cached_ms = now;
+	g_nac_local_health_ready = health_ready;
+	pthread_mutex_unlock(&g_nac_local_health_mu);
+	return rw_nac_local_route_allowed(relay_configured, false, g_auth_master_on, health_ready);
 }
 
 static NSData *
@@ -1911,33 +2042,27 @@ hook_aa_absinthe_signer_sig(id self, SEL _cmd, NSData *data, void (^completion)(
 	hakios_nac_signer_conf_t conf;
 	hakios_read_cached_nac_conf(&conf);
 	size_t in_len = [data isKindOfClass:[NSData class]] ? (size_t)data.length : 0u;
+	bool local = hakios_nac_local_allowed(conf.bridge_enabled);
 	static int s_nac_seen = 0;
 	if (__atomic_add_fetch(&s_nac_seen, 1, __ATOMIC_RELAXED) <= 5) {
-		hakios_say("AAAbsintheSigner requested (%zu B, bridge=%d)", in_len, conf.bridge_enabled ? 1 : 0);
+		hakios_say("AAAbsintheSigner requested (%zu B, relay=%d local=%d)",
+		    in_len, conf.bridge_enabled ? 1 : 0, local ? 1 : 0);
 	}
 
-	if (conf.bridge_enabled && completion != nil &&
+	if ((conf.bridge_enabled || local) && completion != nil &&
 	    [data isKindOfClass:[NSData class]] && in_len > 0u && in_len <= HAKIOS_NAC_MAX_BODY_BYTES &&
 	    !hakios_nac_cb_is_open()) {
 		void (^cb)(NSData *, NSError *) = [completion copy];
 		NSData *bodyCopy = [data copy];
-		hakios_nac_signer_conf_t confCopy = conf;
+		bool diag = conf.diag_enabled;
 		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
 			@autoreleasepool {
-				NSData *outSig = hakios_nac_bridge_sign(&confCopy, bodyCopy);
-				if (outSig != nil) {
-					hakios_nac_cb_ok();
-					if (confCopy.diag_enabled) {
-						hakios_say("NAC relay sign OK (in=%zuB sig=%luB)", in_len, (unsigned long)outSig.length);
-					}
-					cb(outSig, nil);
-					return;
+				NSData *outSig = hakios_nac_sign_authkit(bodyCopy);
+				if (diag) {
+					hakios_say("NAC sign %s (in=%zuB sig=%luB)", outSig != nil ? "OK" : "unavailable",
+					    in_len, (unsigned long)outSig.length);
 				}
-				hakios_nac_cb_fail();
-				if (confCopy.diag_enabled) {
-					hakios_say("NAC relay unavailable -> skipping local Absinthe");
-				}
-				cb(nil, nil);
+				cb(outSig, nil);
 			}
 		});
 		return;
@@ -2095,7 +2220,7 @@ hakios_nac_bridge_is_configured(void)
 	if (!hakios_proc_wants_nac_hooks(g_proc)) return false;
 	hakios_nac_signer_conf_t conf;
 	hakios_read_cached_nac_conf(&conf);
-	return conf.bridge_enabled;
+	return conf.bridge_enabled || hakios_nac_local_allowed(conf.bridge_enabled);
 }
 
 static void (*orig_aa_absinthe_flow)(id, SEL, id, id, void (^)(NSDictionary *, NSError *));
@@ -2250,18 +2375,22 @@ hook_aa_ctx_appleid_hdrs(id self, SEL _cmd, id session, id task, id response,
 static NSData *
 hakios_nac_sign_authkit(NSData *body)
 {
+	if (body == nil || body.length > HAKIOS_NAC_MAX_BODY_BYTES || hakios_nac_cb_is_open()) return nil;
 	hakios_nac_signer_conf_t conf;
 	hakios_read_cached_nac_conf(&conf);
-	if (!conf.bridge_enabled || body == nil || body.length == 0u ||
-	    body.length > HAKIOS_NAC_MAX_BODY_BYTES || hakios_nac_cb_is_open()) {
+	NSData *sig = nil;
+	if (conf.bridge_enabled) {
+		/* An explicit Mac relay owns the decision: never silently fall through to another identity source. */
+		if (body.length > 0u) sig = hakios_nac_bridge_sign(&conf, body);
+	} else if (hakios_nac_local_allowed(conf.bridge_enabled)) {
+		long status = 0L;
+		sig = hakios_nac_local_http("POST", "/absinthe-sign", body, 20000, &status);
+		if (status != 200L || sig.length == 0u || sig.length > 16384u) sig = nil;
+	} else {
 		return nil;
 	}
-	NSData *sig = hakios_nac_bridge_sign(&conf, body);
-	if (sig != nil) {
-		hakios_nac_cb_ok();
-	} else {
-		hakios_nac_cb_fail();
-	}
+	if (sig != nil) hakios_nac_cb_ok();
+	else hakios_nac_cb_fail();
 	return sig;
 }
 
@@ -2617,6 +2746,25 @@ install_auth_hooks(void)
 		(void)hakios_swizzle_method("AALoginAccountResponse", "_parseResponse:responseBody:",
 		    false, (IMP)hook_aa_login_acct_parse, (IMP *)&orig_aa_login_acct_parse);
 	}
+}
+
+/* Explicit local-NAC-only mode: no account, keychain, store, or WebView behavior is enabled as a side effect. */
+static void
+install_nac_only_hooks(void)
+{
+	if (!hakios_proc_wants_nac_hooks(g_proc)) return;
+	(void)hakios_swizzle_method("AAAbsintheSigner", "signatureForData:completion:",
+	    false, (IMP)hook_aa_absinthe_signer_sig, (IMP *)&orig_aa_absinthe_signer_sig);
+	(void)hakios_swizzle_method("AKAbsintheSigner", "signatureForURLRequest:",
+	    false, (IMP)hook_ak_absinthe_req, (IMP *)&orig_ak_absinthe_req);
+	(void)hakios_swizzle_method("AKAbsintheSigner", "signatureForURLRequest:completionHandler:",
+	    false, (IMP)hook_ak_absinthe_req_comp, (IMP *)&orig_ak_absinthe_req_comp);
+	(void)hakios_swizzle_method("AAURLSessionContext",
+	    "_additionalAbsintheHeadersForData:withFlowID:completion:", false,
+	    (IMP)hook_aa_absinthe_flow, (IMP *)&orig_aa_absinthe_flow);
+	(void)hakios_swizzle_method("AAURLSessionContext",
+	    "_additionalAbsintheHeadersForData:completion:", false,
+	    (IMP)hook_aa_absinthe_noflow, (IMP *)&orig_aa_absinthe_noflow);
 }
 
 /* cloudd dual-persona normalization (AppleAuthStoreCompat, 5f35c8e). Only the legacy
@@ -4053,7 +4201,7 @@ hook_fp_bootstrap_look_up2(mach_port_t bp, const char *name, mach_port_t *sp, pi
 	return bootstrap_look_up2(bp, name, sp, pid, flags);
 }
 
-static XPC_RETURNS_RETAINED xpc_connection_t
+static xpc_connection_t
 hook_fp_xpc_create_mach(const char *name, dispatch_queue_t targetq, uint64_t flags)
 {
 	if (__atomic_load_n(&g_fp_ipc_active, __ATOMIC_ACQUIRE) && hakios_fp_service_name(name)) {
@@ -4639,6 +4787,8 @@ hakios_install_active_hooks(void)
 	}
 	if (g_is_icloud_auth_client && g_icloud_on) {
 		install_auth_hooks();
+	} else if (g_is_icloud_auth_client && g_nac_local_on) {
+		install_nac_only_hooks();
 	}
 	if ((g_is_store_proc || g_is_preferences || g_is_accountsd) && g_icloud_on) {
 		install_ams_store_hooks();
@@ -4682,6 +4832,8 @@ hakios_apple_auth_hooks_init(void)
 
 	bool master = hakios_boot_arg_one("apple_auth") ||
 	              hakios_file_exists_nofollow(HAKIOS_AUTH_ENABLE_PATH);
+	g_auth_master_on = master;
+	g_nac_local_on = hakios_boot_arg_one("apple_nac_local");
 	g_icloud_on = master || hakios_boot_arg_one("apple_icloud");
 	g_cloudd_persona_on = !hakios_boot_arg_zero("apple_cloudd_persona") &&
 	                      (g_icloud_on || hakios_boot_arg_one("apple_cloudd_persona"));
@@ -4736,7 +4888,8 @@ hakios_apple_auth_hooks_init(void)
 	                       (kc_target && (g_icloud_on || hakios_boot_arg_one("apple_kc")));
 
 	if (!g_icloud_on && !g_apns_on && !g_needs_kc_interpose && !g_cloudd_persona_on &&
-	    !g_fp_active && !g_passd_active && !g_ne_vpn_on) {
+	    !g_fp_active && !g_passd_active && !g_ne_vpn_on &&
+	    !(g_is_icloud_auth_client && g_nac_local_on)) {
 		return;
 	}
 	hakios_say("active icloud=%d apns=%d kc=%d persona=%d", g_icloud_on ? 1 : 0,
@@ -4747,8 +4900,8 @@ hakios_apple_auth_hooks_init(void)
 	}
 	hakios_install_active_hooks();
 	if ((g_is_cloudd && (g_icloud_on || g_cloudd_persona_on)) || (g_is_apsd && g_apns_on) ||
-	    ((g_is_icloud_auth_client || g_is_store_proc) && g_icloud_on) || g_fp_active ||
-	    g_passd_active || g_ne_vpn_on) {
+	    ((g_is_icloud_auth_client || g_is_store_proc) && g_icloud_on) ||
+	    (g_is_icloud_auth_client && g_nac_local_on) || g_fp_active || g_passd_active || g_ne_vpn_on) {
 		__atomic_store_n(&g_in_add_image, 1, __ATOMIC_RELEASE);
 		_dyld_register_func_for_add_image(hakios_image_added);
 		__atomic_store_n(&g_in_add_image, 0, __ATOMIC_RELEASE);

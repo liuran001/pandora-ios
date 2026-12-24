@@ -134,6 +134,17 @@ if [ ! -f "$OBJ/hakios-anisetted" ] && [ -f "$XNUDEPS/external/anisetted/build-a
 	bash "$RN/../external/anisetted/build.sh"
 fi
 [ -f "$OBJ/hakios-anisetted" ] && cp "$OBJ/hakios-anisetted" "$T/bin/hakios-anisetted"
+# Optional local NAC: only a complete daemon + verified AOSKit payload is packed. The launcher remains
+# present either way and execs the existing Go sapd unless apple_nac_local=1 selects the complete local stack.
+cp "$RN/../external/nac-sapd/launch.sh" "$T/bin/nac-sapd-launch.sh"
+chmod 755 "$T/bin/nac-sapd-launch.sh"
+if [ -f "$OBJ/hakios-nac-sapd" ] && [ -f "$OBJ/nac-sapd/AOSKit_x86_64.zlib" ]; then
+	cp "$OBJ/hakios-nac-sapd" "$T/bin/hakios-nac-sapd"
+	cp "$RN/../external/nac-sapd/com.ioshyper.nac-sapd.plist" "$T/LaunchDaemons/com.ioshyper.nac-sapd.plist"
+	mkdir -p "$T/share/nac-sapd"
+	cp "$OBJ/nac-sapd/AOSKit_x86_64.zlib" "$T/share/nac-sapd/AOSKit_x86_64.zlib"
+	echo "  optional local NAC: daemon + verified AOSKit (apple_nac_local=1 only)"
+fi
 mkdir -p "$T/lib/RearDisplayModule.bundle"
 cp "$OBJ/RearDisplayModule" "$T/lib/RearDisplayModule.bundle/RearDisplayModule"
 python3 -c "import plistlib,sys; plistlib.dump({'CFBundleIdentifier':'com.ioshyper.controlcenter.rear','CFBundleName':'RearDisplayModule','CFBundleDisplayName':'Rear Display','CFBundleExecutable':'RearDisplayModule','CFBundlePackageType':'BNDL','CFBundleInfoDictionaryVersion':'6.0','CFBundleShortVersionString':'1.0','CFBundleVersion':'1','CFBundleSupportedPlatforms':['iPhoneOS'],'MinimumOSVersion':'16.0','NSPrincipalClass':'HKRearModule','UIDeviceFamily':[1]}, open(sys.argv[1],'wb'), fmt=plistlib.FMT_BINARY)" "$T/lib/RearDisplayModule.bundle/Info.plist"
@@ -992,8 +1003,9 @@ if [ -n "${MUSIC_CAR:-}" ]; then
 	[ "$(head -c 8 "$MUSIC_CAR")" = BOMStore ] || { echo "root26-darwin.sh: $MUSIC_CAR is not an asset catalog" >&2; exit 1; }
 	mkdir -p "$T/share/music-27.2"; install -m 0644 "$MUSIC_CAR" "$T/share/music-27.2/Assets.car"
 fi
-# (ios-hyper) sapd, the App Store's signer on the system image (/usr/local/sapd), started first
-{ echo "/usr/local/sapd >> /var/sapd.log &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
+# (ios-hyper) sapd, the App Store's signer on the system image (/usr/local/sapd), started first.
+# The wrapper preserves that default; only apple_nac_local=1 with a complete local NAC payload chooses the other daemon.
+{ echo "/var/jb/bin/sh /hakios/bin/nac-sapd-launch.sh >> /var/sapd.log &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
 # (ios-hyper) ENROLLMENT_SNAPSHOT=FILE: YOUR App Store decryption snapshot, made on your own Apple-silicon Mac (Documentation:
 # the App Store guide). It is personal: the image is then readable by you alone, and never to be passed on.
 if [ -n "${ENROLLMENT_SNAPSHOT:-}" ]; then

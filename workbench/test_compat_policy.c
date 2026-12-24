@@ -336,6 +336,20 @@ test_role_classifiers(void)
 	assert(!rw_proc_needs_kc_compat("SpringBoard"));
 }
 
+static void
+test_nac_route_policy(void)
+{
+	/* Relay is exclusive even when every local opt-in is also present. */
+	assert(!rw_nac_local_route_allowed(true, true, true, true));
+	/* Explicit local NAC needs no master switch or preliminary health response. */
+	assert(rw_nac_local_route_allowed(false, true, false, false));
+	/* Automatic local selection requires both apple_auth and a healthy endpoint. */
+	assert(rw_nac_local_route_allowed(false, false, true, true));
+	assert(!rw_nac_local_route_allowed(false, false, true, false));
+	assert(!rw_nac_local_route_allowed(false, false, false, true));
+	assert(!rw_nac_local_route_allowed(false, false, false, false));
+}
+
 int
 main(void)
 {
@@ -343,6 +357,7 @@ main(void)
 	test_disabled_plist_bplist();
 	test_fp_daemon_effective_presence();
 	test_role_classifiers();
+	test_nac_route_policy();
 	puts("PASS: test_compat_policy");
 	return 0;
 }
