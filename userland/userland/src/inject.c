@@ -878,6 +878,7 @@ service_copy_property(__unused void *target, void *refcon, __unused IOHIDService
 #define TOUCH_MODE_WAKE         0xfe
 #define TOUCH_MODE_OFF          0xff
 static volatile int touch_mode;
+static volatile uint64_t touch_mode_at;         /* since when, in absolute time */
 
 /* What the event server tells a service of ours: said once per name, to learn what there is. */
 static Boolean
@@ -899,6 +900,7 @@ service_set_property(__unused void *target, void *refcon, __unused IOHIDServiceC
 		CFNumberGetValue(value, kCFNumberIntType, &mode);
 		if (mode != touch_mode) {
 			say("hakios: input: touch detection mode %#x\n", mode);
+			touch_mode_at = mach_absolute_time();
 		}
 		touch_mode = mode;
 	}
@@ -1375,6 +1377,7 @@ cm_orientation_hooks(void)
 #include "hid_hub.h"
 /* ... and the keyboards bluetoothd connects, each as one more */
 #include "hid_devices.h"
+#include "tap_wake.h"
 
 /*
  * /dev/hakios-touch, opened for reading. One program may read it (board/input.c): while another does -- a
@@ -1402,6 +1405,42 @@ open_touch_device(void)
 	return device;
 }
 
+/* the lock button is what wakes the display here: pressed and let go for a finger */
+static void
+wake_display(IOHIDServiceClientRef buttons, uint64_t time)
+{
+	struct hakios_touch press = { .time = time, .type = HAKIOS_BUTTON_DOWN, .finger = HAKIOS_BUTTON_LOCK };
+
+	send_button(buttons, &press);
+	press.type = HAKIOS_BUTTON_UP;
+	send_button(buttons, &press);
+}
+
+/* (tap_wake=1) a touch of the dark screen, kept from iOS: only a clean tap wakes it (tap_wake.h) */
+static void
+tap_wake_touch(IOHIDServiceClientRef buttons, const struct hakios_touch *t)
+{
+	static struct tap_wake wake;
+	uint64_t now = micros(t->time) / 1000;
+
+	if (t->type == HAKIOS_TOUCH_DOWN) {
+		tap_wake_down(&wake, t->finger, t->x, t->y, now, micros(touch_mode_at) / 1000);
+	} else if (t->type == HAKIOS_TOUCH_MOVE) {
+		tap_wake_move(&wake, t->x, t->y);
+	} else {
+		bool wakes = tap_wake_up(&wake, t->finger, t->x, t->y, now, orientation_kernel_number("hw.sensors.proximity") == 1);
+
+		/* (the display may have come on by another way meanwhile: the button would put it out) */
+		if (wakes && (touch_mode & 0xff) == TOUCH_MODE_WAKE) {
+			wake_display(buttons, t->time);
+		}
+		if (wake.taps + wake.passed_over <= 40) {
+			say("hakios: input: tap_wake: %s (%u ms; %u woke it, %u passed over)\n", wakes ? "a tap" : "no tap",
+			    (unsigned)(now - wake.down_ms), wake.taps, wake.passed_over);
+		}
+	}
+}
+
 static void *
 input_thread(__unused void *arg)
 {
@@ -1411,6 +1450,7 @@ input_thread(__unused void *arg)
 	struct hakios_touch t;
 	unsigned count = 0, waking = 0;         /* waking: the fingers whose touch went into waking the display */
 	int device;
+	bool tap_wake = false;                  /* boot-arg tap_wake=1 */
 
 	pthread_setname_np("hakios input");
 	{
@@ -1419,6 +1459,7 @@ input_thread(__unused void *arg)
 
 		if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0) {
 			touch_latency = strstr(arguments, "touch_lat=1") != NULL;
+			tap_wake = strstr(arguments, "tap_wake=1") != NULL;
 		}
 		mach_timebase_info(&timebase);
 	}
@@ -1495,13 +1536,16 @@ input_thread(__unused void *arg)
 			 * The display is off and a tap is to wake it. The lock button is what wakes it here:
 			 * press it for the finger, and keep the rest of this touch to ourselves.
 			 */
-			struct hakios_touch press = { .time = t.time, .type = HAKIOS_BUTTON_DOWN, .finger = HAKIOS_BUTTON_LOCK };
-
-			send_button(buttons, &press);
-			press.type = HAKIOS_BUTTON_UP;
-			send_button(buttons, &press);
+			if (tap_wake) {
+				tap_wake_touch(buttons, &t);
+			} else {
+				wake_display(buttons, t.time);
+			}
 			waking |= 1u << (t.finger & 31);
 		} else if (waking & (1u << (t.finger & 31))) {
+			if (tap_wake) {
+				tap_wake_touch(buttons, &t);
+			}
 			if (t.type == HAKIOS_TOUCH_UP) {
 				waking &= ~(1u << (t.finger & 31));
 			}

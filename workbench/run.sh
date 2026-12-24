@@ -170,6 +170,7 @@ run synaptics_report_test -I"$SRC" "$HERE/synaptics_report_test.c"
 run frame_test -I"$SRC" "$HERE/frame_test.c"
 run swap_test -std=gnu11 -I"$SRC" "$HERE/swap_test.c"
 run touch_hold_test -I"$SRC" "$HERE/touch_hold_test.c"
+run tap_wake_test -I"$HERE/../userland/userland/src" "$HERE/tap_wake_test.c"
 run prime_rest_test -I"$SRC" "$HERE/prime_rest_test.c"
 run ddr_follow_test -I"$SRC" "$HERE/ddr_follow_test.c"
 run fusion_report_test -std=gnu11 "$HERE/fusion_report_test.c" -lm
