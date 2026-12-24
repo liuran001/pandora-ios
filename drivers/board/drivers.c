@@ -27,6 +27,7 @@
 
 extern void hakios_bt_uart_init(void);
 extern void hakios_scmi_perf_init(void);
+extern void hakios_usb_console_init(void);      /* bsd/dev/board/usb_console.c */
 extern void hakios_prof_start(void);            /* osfmk/arm64/prof.c */
 extern void hakios_rear_init(void);             /* bsd/dev/board/rear.c */
 extern void hakios_backlight_init(void);        /* bsd/dev/board/backlight.c */
@@ -178,6 +179,7 @@ hakios_drivers_init(void)
 	}
 	hakios_vbat_init();  /* boot-arg vbat=1: popsicle's battery level from its voltage (after the buttons' SPMI lock exists) */
 	hakios_soccp_battery_init();  /* boot-arg soccp=N: an SM8850's battery and charger as their own processor tells them */
+	hakios_usb_console_init();    /* boot-arg usb=1: the log over the USB cable, to a computer (needs soccp=N) */
 	hakios_idle_probe_init();     /* boot-arg idle_probe=N: what each thing left on costs, measured with the screen off (needs soccp=2 gauge=1) */
 	if (CONFIG_CAMERA_SM7325) {
 		hakios_camera_init();  /* boot-arg cam=N: the cameras */

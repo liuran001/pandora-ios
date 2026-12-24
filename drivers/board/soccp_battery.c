@@ -62,6 +62,7 @@ static uint32_t gauge_cfg_more = 1u << 13;
 #define I2C_GPIO_HELD_MOST      2000            /* (10 ms: TI's gauges hold the clock while they work) */
 #include "i2c_gpio.h"
 #include "fuel_gauge.h"
+#include "charge_policy.h"              /* CHARGER_* */
 
 #define SOCCP_SMEM              0x81d00000u     /* qcom,smem of this SoC: where, how long */
 #define SOCCP_SMEM_SIZE         0x00200000u
@@ -134,6 +135,29 @@ static struct {
 } soccp;
 
 static uint64_t spoke_at;                       /* when it last answered all of a round (mach time; 0: never) */
+
+/*
+ * What is at the USB port, for usb_console.c: the last round's word, in one so that it is of one piece (a count of the readings, above
+ * bit 7: there is power, above the type as the charge manager counts them, CHARGER_*). Only with soccp=N; ROUND_SECONDS old at most.
+ */
+static uint32_t usb_source;
+
+bool
+hakios_usb_source(uint32_t *type, uint32_t *reading)
+{
+	uint32_t is = __atomic_load_n(&usb_source, __ATOMIC_ACQUIRE);
+
+	*type = is & 0x7f;
+	*reading = is >> 8;
+	return (is & 0x80) != 0;
+}
+
+static void
+usb_source_is(bool power, uint32_t type)
+{
+	__atomic_store_n(&usb_source, ((usb_source >> 8) + 1) << 8 | (power ? 0x80 : 0) | (type < CHARGER_TYPES ? type : CHARGER_UNKNOWN),
+	    __ATOMIC_RELEASE);
+}
 
 /* true while the SoCCP's own readings reach iOS (the last less than half a minute ago): vbat.c's guess is then not handed on */
 bool
@@ -598,6 +622,9 @@ xiaomi_round(unsigned round)
 	if (manager) {
 		cable = bus > 4000000 || charge.running;        /* (the port is taken from the PMIC while the pump runs) */
 		(void)mca_read(MCA_BUS_CURRENT, &bus_current);
+		usb_source_is(cable, cable && mca_read(MCA_CHARGE_TYPE, &type) ? type : CHARGER_UNKNOWN);
+	} else {
+		usb_source_is(false, CHARGER_UNKNOWN);
 	}
 	/*
 	 * The guard against heat goes by the pack's temperature too: the gauge's, which is also what HyperOS shows. The manager's is another
@@ -687,6 +714,10 @@ battery_round(unsigned round)
 			b.usb_voltage_uv = (int32_t)port_volt;
 			b.usb_current_ua = (int32_t)port_current;
 		}
+		/* (its numbers for the type are Linux's POWER_SUPPLY_USB_TYPE_*) */
+		static const uint8_t types[] = { CHARGER_UNKNOWN, CHARGER_SDP, CHARGER_DCP, CHARGER_CDP, CHARGER_ACA, CHARGER_TYPEC, CHARGER_PD,
+			CHARGER_PD, CHARGER_PPS };
+		usb_source_is(usb != 0, type < sizeof(types) ? types[type] : CHARGER_UNKNOWN);
 		tell_ios(&b);
 	}
 	if (round < 3 || round % 6 == 0 || !good) {

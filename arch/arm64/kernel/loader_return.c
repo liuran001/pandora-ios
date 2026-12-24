@@ -55,6 +55,7 @@ extern void hakios_adsp_quiesce(void);
 extern void hakios_mpss_stop(void);
 extern void hakios_mpss_quiesce(void);
 extern void hakios_ddr_quiesce(void);
+extern void hakios_usb_quiesce(void);
 extern void hakios_haptic_quiesce(void);
 extern void hakios_haptic_cs40l26_quiesce(void);
 extern void hakios_haptic_pmih_quiesce(void);
@@ -114,6 +115,10 @@ static uint32_t loader_log_lock;
 static bool     loader_log_lock_broken;
 
 static void loader_log_put_locked(char c);
+
+/* one who gets every character as it comes, under the lock and with interrupts off (usb_console.c), or none */
+static void     (*loader_log_tap)(char c);
+void loader_log_tap_install(void (*tap)(char c), uint32_t before);
 
 /* With interrupts off. true: taken, to be let go of; false: the log is written without it. */
 static bool
@@ -430,9 +435,36 @@ loader_log_line(const char *line)
 	__builtin_arm_wsr64("DAIF", daif);
 }
 
+/* tap: from now on (NULL: nobody any more), with the last `before` characters of the log first */
+void
+loader_log_tap_install(void (*tap)(char c), uint32_t before)
+{
+	uint64_t daif = __builtin_arm_rsr64("DAIF");
+	uint32_t ring, all;
+	bool locked;
+
+	__builtin_arm_wsr("DAIFSet", DAIFSC_IRQF | DAIFSC_FIQF);
+	locked = loader_log_lock_take();
+	loader_log_tap = tap;
+	ring = loader_log_wrapped ? LOADER_LOG_RING : loader_log_ring_at;
+	all = loader_log_linear ? loader_log_len : (loader_log_len < LOADER_LOG_HEAD ? loader_log_len : LOADER_LOG_HEAD) + ring;
+	for (uint32_t n = tap == NULL ? 0 : before < all ? before : all; n != 0; n--) {
+		/* the n-th character from the end */
+		tap(loader_log_linear || n > ring ? loader_log[all - n] :
+		    loader_log[LOADER_LOG_HEAD + (loader_log_ring_at + LOADER_LOG_RING - n) % LOADER_LOG_RING]);
+	}
+	if (locked) {
+		os_atomic_store(&loader_log_lock, 0, release);
+	}
+	__builtin_arm_wsr64("DAIF", daif);
+}
+
 static void
 loader_log_put_locked(char c)
 {
+	if (loader_log_tap != NULL) {
+		loader_log_tap(c);
+	}
 	if (!loader_log_linear && !loader_keep_replaying) {
 		loader_keep_char(c);
 	}
@@ -689,6 +721,7 @@ loader_return(void)
 	(void) ml_set_interrupts_enabled(FALSE);
 	/* (a panic in one of them comes back here: the rest is not tried again, the loader is gone back to) */
 	if (quiescing) {
+		hakios_usb_quiesce();
 		loader_jump(loader_return_why, 0);
 		return;
 	}
@@ -746,6 +779,7 @@ loader_return(void)
 			loader_log_putc(*c);
 		}
 	}
+	hakios_usb_quiesce();          /* the log over the USB cable (usb=1): the rest of it sent, the controller halted */
 	loader_jump(loader_return_why, 0);
 }
 
