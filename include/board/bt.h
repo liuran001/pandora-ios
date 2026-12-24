@@ -6,6 +6,7 @@
 #ifndef _SYS_BOARD_BT_H
 #define _SYS_BOARD_BT_H
 
+#include <stdbool.h>
 #include <stdint.h>
 
 struct board_bt_controller {
