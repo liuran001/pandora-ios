@@ -34,6 +34,7 @@
 #include <sys/param.h>
 #include "gov_ease.h"
 #include "prime_rest.h"
+#include "ddr_follow.h"
 
 #define SCMI_SHMEM_SIZE 0x80UL
 #define SCMI_MAILBOX_SIZE 0x1000UL
@@ -434,6 +435,7 @@ hakios_scmi_perf_quiesce(void)
 {
 	unsigned domain, i;
 
+	ddrf_quiesce();
 	/* (12-07) a range we narrowed given back whole first (the next kernel finds the domain as the firmware had it) */
 	for (domain = 0; domain < scmi_domains; domain++) {
 		uint32_t in[3] = { domain, scmi_limit_top[domain], scmi_limit_floor[domain] };
@@ -725,6 +727,8 @@ scmi_govern_thread(void *argument, __unused wait_result_t result)
 			busiest = MAX(busiest, (uint32_t)(100 * busy / (now - then)));
 		}
 		then = now;
+		absolutetime_to_nanoseconds(now > touched ? now - touched : 0, &ns);
+		ddrf_look(prime, at < SCMI_LEVELS_MAX ? scmi_khz[d][at] : 0, busiest, ns / NSEC_PER_MSEC, hakios_thermal_guard());
 		if (!ours) {
 			hakios_say("scmi-perf: domain %u: none of its cores is the kernel's: left alone\n", d);
 			return;
@@ -771,6 +775,7 @@ scmi_govern_thread(void *argument, __unused wait_result_t result)
 		if (at >= SCMI_LEVELS_MAX || scmi_khz[d][at] == 0) {
 			want = cap;             /* (where it was found, its speed not known) */
 		} else {
+			absolutetime_to_nanoseconds(now > touched ? now - touched : 0, &ns);
 			eased = ease_now(gov_ease, ns / NSEC_PER_MSEC);
 			if (eased) {
 				need = ease_cpu_khz(scmi_khz[d][at], busiest, &full);
@@ -866,6 +871,7 @@ scmi_govern_start(void)
 	(void)PE_parse_boot_argn("cpu_ease", &gov_ease, sizeof(gov_ease));
 	(void)PE_parse_boot_argn("prime_rest", &gov_prime_rest, sizeof(gov_prime_rest));
 	gov_sustain_ms = MIN(gov_sustain_ms, 600000);
+	ddrf_start();
 	{
 		extern uint64_t hakios_fast_cores(void);
 		extern uint32_t hakios_fast_cores_pri(void);

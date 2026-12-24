@@ -171,6 +171,7 @@ run frame_test -I"$SRC" "$HERE/frame_test.c"
 run swap_test -std=gnu11 -I"$SRC" "$HERE/swap_test.c"
 run touch_hold_test -I"$SRC" "$HERE/touch_hold_test.c"
 run prime_rest_test -I"$SRC" "$HERE/prime_rest_test.c"
+run ddr_follow_test -I"$SRC" "$HERE/ddr_follow_test.c"
 run fusion_report_test -std=gnu11 "$HERE/fusion_report_test.c" -lm
 run apfs_devref_test -I"$SRC/.." "$HERE/apfs_devref_test.c"
 # the data volume's store (init/var_store.c), against libmini's header as on the phone, over a sparse file for the partition
