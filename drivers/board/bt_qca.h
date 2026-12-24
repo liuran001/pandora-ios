@@ -61,6 +61,43 @@ bt_qca_le32(const uint8_t *p)
  * signature, download mode, reserved, product, ROM build, patch version) is read for the download mode and the
  * versions, which are said in the log.
  */
+static inline struct bt_qca_file bt_qca_identify(const uint8_t *data, uint32_t size);
+
+/*
+ * Where the value of the tag TAG is in a configuration (NVM, SIZE bytes; alone, or behind the header word of a type 4 file), at
+ * least NEED bytes of it: its offset, or 0. A tag: its number (2 bytes), its length (2), 8 bytes, its value.
+ */
+static inline uint32_t
+bt_qca_nvm_tag(const uint8_t *data, uint32_t size, uint16_t tag, uint32_t need)
+{
+	uint32_t at = 0, end, length;
+
+	if (data == NULL || size < 8) {
+		return 0;
+	}
+	if (data[0] == 4) {
+		at = 4;
+	}
+	if (data[at] != 2) {
+		return 0;
+	}
+	length = bt_qca_le32(data + at) >> 8;
+	at += 4;
+	end = length > size - at ? size : at + length;
+	while (end - at >= 12) {
+		uint32_t n = (uint32_t)data[at + 2] | (uint32_t)data[at + 3] << 8;
+
+		if (n > end - at - 12) {
+			return 0;
+		}
+		if ((data[at] | data[at + 1] << 8) == tag) {
+			return n >= need ? at + 12 : 0;
+		}
+		at += 12 + n;
+	}
+	return 0;
+}
+
 static inline struct bt_qca_file
 bt_qca_identify(const uint8_t *data, uint32_t size)
 {

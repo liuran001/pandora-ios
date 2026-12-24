@@ -2485,6 +2485,147 @@ static void cleanup_stale(void)
 	say("cleanup: %llu MB freed; /var now has %llu MB free", freed >> 20, [fs[NSFileSystemFreeSize] unsignedLongLongValue] >> 20);
 }
 
+/*
+ * The apps that packages bring (Sileo: Filza ...). They land in the prefix's Applications folder and their package runs
+ * "uicache -p", whose call only logs and answers NO on iOS 27 (register_app_once): the package was installed and its icon never
+ * came. Each one is copied into a bundle container of its own, as an IPA's app is, with the owners and modes of its files (a
+ * set-user-ID helper is of no use without), and registered from there. Again when the package's version of it changes. An app of
+ * the system's own Applications (Sileo) has its icon already; one installed from an IPA is not touched. After the package is
+ * removed the copy stays until it is deleted on the Home Screen.
+ */
+#define PREFIX_APPS @"/var/jb/Applications"
+#define PREFIX_MARK @".hakios-from-prefix"
+#define PREFIX_TRY  @"/var/hakios/prefix-app-trying"
+
+/* what tells one version of an app from another: its Info.plist, and its program's size and time */
+static NSString *prefix_stamp(NSString *app)
+{
+	NSData *plist = [NSData dataWithContentsOfFile:[app stringByAppendingPathComponent:@"Info.plist"]];
+	NSDictionary *info = plist != nil ? [NSPropertyListSerialization propertyListWithData:plist options:0 format:NULL error:nil] : nil;
+	NSString *exe = [info isKindOfClass:[NSDictionary class]] ? info[@"CFBundleExecutable"] : nil;
+	struct stat st;
+	if (![exe isKindOfClass:[NSString class]] ||
+	    stat([app stringByAppendingPathComponent:exe].fileSystemRepresentation, &st) != 0 || st.st_size == 0) return nil;
+	return [NSString stringWithFormat:@"%@ %@ %lu %08lx %lld %ld", info[@"CFBundleIdentifier"], info[@"CFBundleVersion"],
+	    (unsigned long)plist.length, (unsigned long)crc32(0, plist.bytes, (uInt)plist.length), (long long)st.st_size,
+	    (long)st.st_mtimespec.tv_sec];
+}
+
+/* TO has FROM's owners and modes, itself and all in it (a copy has root's, and no set-user-ID bit) */
+static BOOL same_owners(NSString *from, NSString *to)
+{
+	NSMutableArray *all = [NSMutableArray arrayWithObject:@""];
+	[all addObjectsFromArray:[[NSFileManager defaultManager] subpathsOfDirectoryAtPath:from error:nil] ?: @[]];
+	for (NSString *rel in all) {
+		const char *a = [from stringByAppendingPathComponent:rel].fileSystemRepresentation;
+		const char *b = [to stringByAppendingPathComponent:rel].fileSystemRepresentation;
+		struct stat st;
+		if (lstat(a, &st) != 0 || lchown(b, st.st_uid, st.st_gid) != 0) return NO;
+		if (!S_ISLNK(st.st_mode) && chmod(b, st.st_mode & 07777) != 0) return NO;
+	}
+	return YES;
+}
+
+static void prefix_app(NSString *name)
+{
+	NSFileManager *fm = [NSFileManager defaultManager];
+	NSString *app = [PREFIX_APPS stringByAppendingPathComponent:name].stringByResolvingSymlinksInPath;
+	NSString *stamp = prefix_stamp(app);
+	NSString *bid = [NSDictionary dictionaryWithContentsOfFile:[app stringByAppendingPathComponent:@"Info.plist"]][@"CFBundleIdentifier"];
+	if (stamp == nil || ![bid isKindOfClass:[NSString class]] || !good_bundle_id(bid)) {
+		say("package app %s: not whole, left alone", name.UTF8String);
+		return;
+	}
+	NSString *container = container_of(bid);
+	NSString *mark = [container stringByAppendingPathComponent:PREFIX_MARK];
+	if (container != nil) {
+		if (![fm fileExistsAtPath:mark]) return;        /* (an IPA's) */
+		if ([[NSString stringWithContentsOfFile:mark encoding:NSUTF8StringEncoding error:nil] isEqualToString:stamp]) return;
+	}
+	/* a start that this app's registration stopped is not stopped by it again at once */
+	if ([[NSString stringWithContentsOfFile:PREFIX_TRY encoding:NSUTF8StringEncoding error:nil] isEqualToString:stamp]) {
+		say("package app %s: its last registration never ended: not tried this time", bid.UTF8String);
+		[fm removeItemAtPath:PREFIX_TRY error:nil];
+		return;
+	}
+	BOOL fresh = container == nil;
+	if (fresh) container = [APPS stringByAppendingPathComponent:[NSUUID UUID].UUIDString];
+	mark = [container stringByAppendingPathComponent:PREFIX_MARK];
+	NSString *dest = [container stringByAppendingPathComponent:name], *made = [container stringByAppendingPathComponent:@".new"];
+	NSError *e = nil;
+	[fm createDirectoryAtPath:container withIntermediateDirectories:YES attributes:nil error:nil];
+	[fm removeItemAtPath:made error:nil];
+	if (![fm copyItemAtPath:app toPath:made error:&e] || !same_owners(app, made)) {
+		say("package app %s: not copied: %s", bid.UTF8String, e != nil ? e.localizedDescription.UTF8String : strerror(errno));
+		[fm removeItemAtPath:fresh ? container : made error:nil];
+		return;
+	}
+	[fm removeItemAtPath:dest error:nil];
+	if (![fm moveItemAtPath:made toPath:dest error:&e]) {
+		say("package app %s: not put in place: %s", bid.UTF8String, e.localizedDescription.UTF8String);
+		return;
+	}
+	NSDictionary *meta = @{ @"MCMMetadataIdentifier": bid, @"MCMMetadataContentClass": @1,
+		@"MCMMetadataUUID": container.lastPathComponent, @"MCMMetadataSchemaVersion": @1, @"MCMMetadataVersion": @5 };
+	NSString *mp = [container stringByAppendingPathComponent:@".com.apple.mobile_container_manager.metadata.plist"];
+	[meta writeToFile:mp atomically:YES];
+	chown(mp.fileSystemRepresentation, 33, 33);
+	chown(container.fileSystemRepresentation, 33, 33);
+	chmod(container.fileSystemRepresentation, 0755);
+	[stamp writeToFile:PREFIX_TRY atomically:YES encoding:NSUTF8StringEncoding error:nil];
+	sync();
+	int refused = register_app(dest, bid);
+	[fm removeItemAtPath:PREFIX_TRY error:nil];
+	if (refused) {
+		say("package app %s: LaunchServices said no", bid.UTF8String);
+		if (fresh) [fm removeItemAtPath:container error:nil];
+		return;
+	}
+	[stamp writeToFile:mark atomically:YES encoding:NSUTF8StringEncoding error:nil];
+	remember(bid);
+	say("package app %s: %s, registered from %s", bid.UTF8String, fresh ? "new" : "updated", container.UTF8String);
+}
+
+/* "installerd prefix": a process of its own, so that a call that never answers ends with it */
+static int prefix_apps(void)
+{
+	int console = open("/dev/console", O_WRONLY | O_NOCTTY);
+	if (console >= 0) { dup2(console, 2); close(console); }
+	alarm(180);
+	for (NSString *n in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:PREFIX_APPS error:nil]) {
+		if (![n hasSuffix:@".app"] || access([@"/Applications" stringByAppendingPathComponent:n].fileSystemRepresentation, F_OK) == 0)
+			continue;
+		@autoreleasepool { prefix_app(n); }
+	}
+	return 0;
+}
+
+/* a minute after the start (not at it: a child then once kept the start from ending), and 8 s after the folder last changed */
+static void prefix_watch(void)
+{
+	static dispatch_source_t folder, later;
+	dispatch_queue_t q = dispatch_queue_create("hakios.installerd.prefix", DISPATCH_QUEUE_SERIAL);
+	later = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
+	dispatch_source_set_event_handler(later, ^{
+		@autoreleasepool {
+			if (folder == nil) {
+				int fd = open(PREFIX_APPS.fileSystemRepresentation, O_EVTONLY);
+				if (fd >= 0) {
+					folder = dispatch_source_create(DISPATCH_SOURCE_TYPE_VNODE, (uintptr_t)fd, DISPATCH_VNODE_WRITE, q);
+					dispatch_source_set_event_handler(folder, ^{
+						dispatch_source_set_timer(later, dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC),
+						    DISPATCH_TIME_FOREVER, NSEC_PER_SEC);
+					});
+					dispatch_resume(folder);
+				}
+			}
+			run(@[ @SELF, @"prefix" ], nil);
+		}
+	});
+	dispatch_source_set_timer(later, dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC), DISPATCH_TIME_FOREVER, NSEC_PER_SEC);
+	dispatch_resume(later);
+}
+
 static int serve(void)
 {
 	signal(SIGPIPE, SIG_IGN);
@@ -2496,6 +2637,7 @@ static int serve(void)
 	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 45 * NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
 		@autoreleasepool { perms_fix(); }
 	});
+	prefix_watch();
 	lsd_watchdog();
 	ls_journal();
 	quarantine();
@@ -2549,6 +2691,7 @@ int main(int argc, char **argv)
 		if (argc >= 3 && strcmp(argv[1], "get") == 0)
 			return get_app(@(argv[2]), argc >= 4 ? atoll(argv[3]) : 0);
 		if (argc == 2 && strcmp(argv[1], "reregister") == 0) return reregister();
+		if (argc == 2 && strcmp(argv[1], "prefix") == 0) return prefix_apps();
 		if (argc == 2 && strcmp(argv[1], "account") == 0) return account();
 		if (argc == 2 && strcmp(argv[1], "purchases") == 0) return purchases();
 		if (argc == 2 && strcmp(argv[1], "login") == 0) return login();

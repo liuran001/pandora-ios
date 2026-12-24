@@ -20,10 +20,16 @@ bt_host.c: a thread carrying packets
    │  what bluetoothd wrote (a line of bytes) → whole packets → answered here (bt_hci.h), or to the controller
    │  what the controller says → changed as bluetoothd is to see it (bt_hci.h) → a ring of whole packets → the channel
    ▼
-bt_uart.c: the controller on the QUP GENI UART, 115200 baud, CTS/RTS
+bt_uart.c: the controller on the QUP GENI UART, 8,000,000 or 115200 baud, CTS/RTS
    power (RPMh votes, the PMIC's BT_EN), clocks, pins → HCI_Reset → EDL_PATCH_GETVER →
    the patch and the configuration (bt_qca.h) → HCI_Reset → board_bt_start()
 ```
+
+The line starts at 115200 baud. On a chip with a PERI core (the WCN7880 of the Xiaomi 17 Pro Max) the driver then asks for
+8,000,000 baud, as Android does, before anything is downloaded: its own loopback at that speed first, then the command, with
+the answer read at the new speed. Two starts are tried that way; if both fail, the third stays at 115200. `bt_fast=0` keeps
+the slow line. `sysctl kern.hakios.bt_baud` says the speed (0: not up yet). libhakios-bt reads it: music is stereo in the
+format iOS and the headphones agree on when the line is fast, and SBC in mono, which is all that fits, when it is slow.
 
 What the bridge does when the two sides go at different speeds, or bluetoothd comes and goes:
 
@@ -80,7 +86,7 @@ As Linux's Qualcomm driver sends it (`board/bt_qca.h`, written from what that dr
 most 243 bytes, each the vendor command 0xfc00 with the TLV request 0x1e; the controller answers a segment with a vendor
 event or a Command Complete, status 0 -- unless a TLV patch's download mode says it leaves that answer out, and the last
 segment is answered whatever the mode. The configuration is sent as it is: Linux turns on the controller's in-band sleep
-and a faster UART in it, which this driver, at 115200 baud and without that sleep protocol, does not want. Then
+and a faster UART in it, which this driver, without that sleep protocol, writes itself: the sleep off, and the speed its line has. Then
 HCI_Reset, and the controller runs what it was given.
 
 ## What is answered or changed (`bt_quirks=`)
@@ -154,8 +160,7 @@ never opens a channel (`bt_host_test.c`).
 ## Not yet
 
 - Seen on a phone.
-- A faster UART (Qualcomm's baud rate command) and the controller's in-band sleep: 115200 baud carries keyboards, mice and
-  LE; audio would want more.
+- The controller's in-band sleep; and the fast line on chips without a PERI core, which stay at 115200 baud.
 - Who may talk to the controller: the kernel control is not CTL_FLAG_PRIVILEGED and the nodes are 0666, so a process
   the sandbox lets reach them could send HCI commands, or take the kernel control (one socket at a time) or open the
   channel before bluetoothd does. What bluetoothd

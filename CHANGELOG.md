@@ -122,6 +122,9 @@ apps' own calls, memoryless textures that take no memory, and small kernel corre
 - App Store pages in the phone's language
 - No second row of signal bars with one SIM
 - The App Store's progress ring moves during the whole download
+- Apps installed through Sileo, such as Filza, get their Home Screen icon
+- Shorter App Store installs: the package is no longer written twice
+- Bluetooth music in full quality: stereo instead of low-bitrate mono, on the Xiaomi 17 Pro Max
 
 ## Unreleased: one image for a phone, a phone's own repository, Bluetooth, the kernel's own UFS driver
 

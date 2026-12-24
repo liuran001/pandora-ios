@@ -139,7 +139,7 @@ Use dedicated Bluetooth VRM resources; the helper cannot recover another client'
 `bluetooth` with the address the loader put into `/chosen mac-address-bluetooth0` and transport-encoding 3 (H4BC);
 `/dev/btwake`, `/dev/btreset` and `/dev/btpoweroff`; a Skywalk kernel pipe; and the kernel control
 `com.apple.uart.sk.bluetooth`, whose socket options give bluetoothd the channel's UUID and keep its termios. A thread
-carries whole H4 packets between the channel and the UART (115200 baud, packets longer than the FIFO written as it
+carries whole H4 packets between the channel and the UART (8,000,000 baud, or 115200: `bt_fast=`; packets longer than the FIFO written as it
 empties; a stray byte or a packet cut short throws away what follows until the line is quiet, 50 ms at most, to be in
 step again; a packet that goes out in part has its command cancelled, and the controller is sent nothing more).
 Broadcom's and Apple's vendor commands, Default Erroneous Data Reporting and the LE periodic advertiser list size are

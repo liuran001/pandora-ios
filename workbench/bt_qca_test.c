@@ -138,11 +138,37 @@ answers(void)
 	CHECK(bt_qca_segment_answer((const uint8_t[]){ 4, 0x0e, 5, 1, 0x00, 0xfc, 0x00 }, 7) == 1, "one that says more than came: status");
 }
 
+/* the place of a tag's value in a configuration, alone and behind a type 4 word; none in a file cut short or one that lies */
+static void
+nvm_tags(void)
+{
+	uint8_t f[4 + 4 + 12 + 2 + 12 + 6] = { 4, 36, 0, 0, 2, 32, 0, 0 };
+
+	f[8] = 1;                       /* tag 1, 2 bytes */
+	f[10] = 2;
+	f[22] = 17;                     /* tag 17, 6 bytes */
+	f[24] = 6;
+	f[34] = 0x15;
+	CHECK(bt_qca_nvm_tag(f, sizeof(f), 17, 2) == 34, "tag 17 behind a type 4 word");
+	CHECK(bt_qca_nvm_tag(f + 4, sizeof(f) - 4, 17, 2) == 30, "tag 17 of a configuration alone");
+	CHECK(bt_qca_nvm_tag(f, sizeof(f), 17, 7) == 0, "a value shorter than wanted");
+	CHECK(bt_qca_nvm_tag(f, sizeof(f), 27, 1) == 0, "a tag that is not there");
+	for (uint32_t n = 0; n < sizeof(f); n++) {
+		CHECK(bt_qca_nvm_tag(f, n, 17, 2) == 0, "a file cut short");
+	}
+	f[10] = 0xff;
+	f[11] = 0xff;
+	CHECK(bt_qca_nvm_tag(f, sizeof(f), 17, 2) == 0, "a tag longer than its file");
+	f[4] = 1;
+	CHECK(bt_qca_nvm_tag(f, sizeof(f), 17, 2) == 0, "a patch, no configuration");
+}
+
 int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "kinds", kinds }, { "segments", segments }, { "answered", answered }, { "answers", answers },
+		{ "nvm_tags", nvm_tags },
 	};
 
 	if (argc < 2) {

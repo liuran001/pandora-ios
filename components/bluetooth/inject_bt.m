@@ -3,7 +3,7 @@
  * bluetoothd and audiomxd: etc/inject.conf). 2026-11-24, for iOS 27 (24A437): 16.5's tweak Enable Bluetooth 1.3
  * (com.ioshyper.bluetooth, ~/port/tweaks/EnableBluetooth) with 24A437's addresses.
  *
- * The line is stuck at 115200 baud and carries about 11000 bytes a second; bluetoothd sends AAC at up to 256 kbit/s, three
+ * A line at 115200 baud (until 2026-12-23 the only speed; now the fallback) carries about 11000 bytes a second; bluetoothd sends AAC at up to 256 kbit/s, three
  * times that. So:
  *
  * 1. bluetoothd has debug settings for it (com.apple.MobileBluetooth.debug, a dictionary per section):
@@ -19,6 +19,9 @@
  *    -> 2 * bitpool + 8. audiomxd encodes: BTAudioHALPlugin's SBCEncoder (0x3db40) makes an AudioConverter whose output format
  *    is a literal (0x86800) with 2 channels -> 1; it sets joint stereo only "if 2 channels".
  *    All or none: every word is checked first, and so is the plug-in's file on the disk.
+ *
+ *    1 and 2 only while the line is slow: with the kernel's bt_fast (on unless 0) it runs at 8,000,000 baud (kern.hakios.bt_baud), the
+ *    settings are taken out again, and headphones get what they and iOS agree on (AAC, stereo).
  *
  * 3. NO CONTROLLER (2026-11-25): bluetoothd ends with status 0 when the kernel has published no service "bluetooth" (bt= off, the chip
  *    silent, or its firmware still on its way), without taking what is queued on its Mach services; launchd starts it again for the
@@ -39,6 +42,7 @@
 #include <fcntl.h>
 #include <stdlib.h>
 #include <libkern/OSCacheControl.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -278,6 +282,31 @@ plugin_as_expected(void)
 	return good;
 }
 
+/* the controller's line, in baud; 0 while the controller is not up (or this kernel does not say) */
+static unsigned
+line_speed(void)
+{
+	unsigned baud = 0;
+	size_t size = sizeof(baud);
+
+	return sysctlbyname("kern.hakios.bt_baud", &baud, &size, NULL, 0) == 0 ? baud : 0;
+}
+
+/* a fast line: the codec settings of the slow one, kept in /private/var from an earlier start, taken out */
+static void
+settings_fast(void)
+{
+	CFStringRef domain = CFSTR("com.apple.MobileBluetooth.debug");
+	id now = CFBridgingRelease(CFPreferencesCopyAppValue(CFSTR("A2DP"), domain));
+
+	if (now == nil) {
+		say("the line is fast: no codec settings of ours");
+		return;
+	}
+	CFPreferencesSetAppValue(CFSTR("A2DP"), NULL, domain);
+	say("the line is fast: our codec settings taken out: %s", CFPreferencesAppSynchronize(domain) ? "done" : "NOT DONE");
+}
+
 /* the settings, written when they are not there as wanted (cfprefsd keeps them in /private/var/mobile) */
 static void
 settings(unsigned bitpool)
@@ -364,6 +393,13 @@ in_bluetoothd(void)
 		return;
 	}
 	h4_fix(slide);
+	unsigned baud = line_speed();
+
+	say("the controller's line: %u baud", baud);
+	if (baud >= 1000000) {
+		settings_fast();
+		return;
+	}
 	uintptr_t *entry = (uintptr_t *)(uintptr_t)(VTABLE_ENTRY + (uint64_t)slide);
 	uintptr_t expected = (uintptr_t)(ENTRY_NOW + (uint64_t)slide), yes = (uintptr_t)&debug_settings_allowed;
 
@@ -395,13 +431,39 @@ in_bluetoothd(void)
 	settings(mono_done ? 8 : 6);
 }
 
+static void
+encoder_mono(uintptr_t base)
+{
+	uint32_t one = 1;
+
+	if (put(base + HAL_CHANNELS, &one, 4, true, "mono, the encoder's channel count")) {
+		say("mono: the SBC encoder's output format has 1 channel");
+	}
+}
+
+/* audiomxd starts before the controller is up: what the line carries is known only then (two minutes at most, else the slow line's) */
+static void *
+encoder_later(void *base)
+{
+	unsigned baud = 0;
+
+	for (unsigned i = 0; i < 480 && (baud = line_speed()) == 0; i++) {
+		usleep(250000);
+	}
+	say("the controller's line: %u baud%s", baud, baud >= 1000000 ? ": the SBC encoder stays stereo" : "");
+	if (baud < 1000000) {
+		encoder_mono((uintptr_t)base);
+	}
+	return NULL;
+}
+
 /* audiomxd: the plug-in is loaded some time after us */
 static void
 image_added(const struct mach_header *header, intptr_t slide)
 {
 	Dl_info info;
 	uintptr_t base = (uintptr_t)header;
-	uint32_t one = 1;
+	pthread_t thread;
 	size_t n;
 
 	(void)slide;
@@ -417,8 +479,10 @@ image_added(const struct mach_header *header, intptr_t slide)
 		    *(uint32_t *)(base + HAL_CHANNELS));
 		return;
 	}
-	if (put(base + HAL_CHANNELS, &one, 4, true, "mono, the encoder's channel count")) {
-		say("mono: the SBC encoder's output format has 1 channel");
+	if (pthread_create(&thread, NULL, encoder_later, (void *)base) == 0) {
+		pthread_detach(thread);
+	} else {
+		encoder_mono(base);
 	}
 }
 
