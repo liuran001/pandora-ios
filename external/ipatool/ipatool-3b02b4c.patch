@@ -473,6 +473,28 @@ index 676b190..0d72804 100644
  )
  
  type parallelDownloadError struct {
+diff --git a/pkg/appstore/appstore_download_test.go b/pkg/appstore/appstore_download_test.go
+index 4851219..c0fdd5b 100644
+--- a/pkg/appstore/appstore_download_test.go
++++ b/pkg/appstore/appstore_download_test.go
+@@ -708,16 +708,12 @@ var _ = Describe("AppStore (Download)", func() {
+ 
+ 				outputPath = strings.TrimSuffix(tmpFile.Name(), ".tmp")
+ 
+-				mockOS.EXPECT().
+-					OpenFile(gomock.Any(), gomock.Any(), gomock.Any()).
+-					DoAndReturn(os.OpenFile)
+-
+ 				mockOS.EXPECT().
+ 					Stat(gomock.Any()).
+ 					Return(&dummyFileInfo{}, nil)
+ 
+ 				mockOS.EXPECT().
+-					Remove(tmpFile.Name()).
++					Rename(tmpFile.Name(), outputPath).
+ 					Return(nil)
+ 
+ 				zipFile := zip.NewWriter(tmpFile)
 diff --git a/pkg/appstore/appstore_extend_package_test.go b/pkg/appstore/appstore_extend_package_test.go
 new file mode 100644
 index 0000000..b0a9d31
