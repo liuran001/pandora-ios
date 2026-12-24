@@ -115,6 +115,12 @@ Behind boot arguments, all off by default ([the list](Documentation/switches-202
 interrupt, Wi-Fi scans of the channels asked for, frame times for CoreAnimation, device motion for every app, the earpiece for
 apps' own calls, memoryless textures that take no memory, and small kernel corrections.
 
+The Apple Account compatibility stack also has opt-in cloudd persona, media FairPlay, passd and VPN guards; local Absinthe/NAC
+signing (AOSKit supplied separately by the builder); an fpdec offline/kernel-auto decryption API; a `/dev/hakios_fp` pager;
+App Store Variant B; and a software FairPlayIOKit IPC bridge. Their switches remain off. The default download path is still
+ipatool + unfairplay + installerd. Host tests cover policy parsing, Absinthe wire encoding, pager/subpage access, fpdec crypto
+and HTTP routing; these paths have not run on a phone.
+
 ## 2026-12-23
 
 - Faster Wi-Fi: 5 GHz, with Wi-Fi 6 on 80 MHz

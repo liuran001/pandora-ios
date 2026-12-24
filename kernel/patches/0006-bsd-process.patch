@@ -1328,10 +1328,14 @@ diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
  
  	KERNEL_DEBUG_CONSTANT(BSDDBG_CODE(DBG_BSD_PROC, BSD_PROC_EXITREASON_CREATE) | DBG_FUNC_NONE,
  	    proc_getpid(p), reason_namespace,
-@@ -1647,6 +1662,17 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate,
+@@ -1647,6 +1662,21 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate,
  	int error = 0;
  	bool proc_exiting = false;
  
++	/* hakios: opt-in account-process exit status, without account or device data */
++	extern void MiniAppleIDNoteExit(proc_t p, int rv);
++	MiniAppleIDNoteExit(p, rv);
++
 +	/* hakios: an exit by a signal with a reason (a guard exception, code signing...) says which */
 +	if (WIFSIGNALED(rv) && exit_reason != OS_REASON_NULL && exit_reason->osr_namespace != 0) {
 +		extern void loader_log_line(const char *line);
@@ -1346,7 +1350,7 @@ diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
  #if DEVELOPMENT || DEBUG
  	/*
  	 * Debug boot-arg: panic here if matching process is exiting with non-zero code.
-@@ -1658,6 +1684,21 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate,
+@@ -1658,6 +1688,21 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate,
  	}
  #endif
  
