@@ -767,6 +767,20 @@ hw_receive(struct session *s, unsigned ms, bool *ended)
 			(void)iris_decoder_picture(s->hw, &e, NULL, 0, NULL, 0);
 			return "pictures of another size or depth";
 		}
+		if (e.flags & HAKIOS_IRIS_DAMAGED) {
+			/* (a picture made without what it refers to: after a jump in an open-GOP clip, or of broken data. It is dropped, as
+			 * Linux does with it, and the last good one stays; yzddmr6/onepluspad-2pro-macos 32a9fa3) */
+			static unsigned told;
+
+			if (told++ < 8) {
+				vtpv_say("paravirtual: session %dx%d: frame %llu came damaged: dropped", s->width, s->height, (unsigned long long)e.frame);
+			}
+			(void)iris_decoder_picture(s->hw, &e, NULL, 0, NULL, 0);
+			if (take_pending(s, e.frame, &request, &sync)) {
+				hand_over_dropped(s, e.frame, request, sync);
+			}
+			continue;
+		}
 		if (take_pending(s, e.frame, &request, &sync)) {
 			emit_picture(s, e.frame, request, sync, NULL, &e);
 			if (s->hw_uncopied) {
