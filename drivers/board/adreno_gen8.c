@@ -45,6 +45,15 @@
 #include "adreno_gen8_regs.h"
 #include "gov_ease.h"
 
+static vm_offset_t llcc8_any, llcc8_every;      /* the system cache's registers (llcc8.h) */
+static bool llcc8_gpu;                          /* the GPU's slice is active */
+#define LLCC8_READ(at)          (*(volatile uint32_t *)(llcc8_any + (at)))
+#define LLCC8_READ_ALL(at)      (*(volatile uint32_t *)(llcc8_every + (at)))
+#define LLCC8_WRITE(at, v)      do { *(volatile uint32_t *)(llcc8_any + (at)) = (v); __builtin_arm_dsb(DSB_SY); } while (0)
+#define LLCC8_WAIT()            delay(1)
+#define LLCC8_SAY(...)          printf(__VA_ARGS__)
+#include "llcc8.h"
+
 extern void hakios_tl(const char *format, ...) __printflike(1, 2);
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
@@ -938,6 +947,10 @@ phase_gmu_start(void)
 		Gw(G8_GBIF_QSB_SIDE0 + i, 0x00071e20);
 	}
 	Gw(G8_GBIF_CX_CONFIG, 0x20023000);
+	if (llcc8_gpu) {                        /* llcc8=4: its traffic goes through its slice of the system cache */
+		Gw(G8_GBIF_SCACHE_CNTL1, LLCC8_GBIF_CNTL1);
+		Gw(G8_GBIF_SCACHE_CNTL0, LLCC8_GBIF_CNTL0);
+	}
 	Gw(G8_GMU_MRC_GBIF_QOS_CTRL, 0x33);
 	Gw(G8_GMU_SYS_BUS_CONFIG, 1);
 	Gw(G8_GMU_ICACHE_CONFIG, 1);
@@ -4067,7 +4080,7 @@ hakios_gen8_init(void)
 		phase_core_start, phase_core_commands };
 	static const char *const names[] = { "power", "GMU firmware", "GMU start", "3D core power", "3D core start",
 		"3D core commands" };
-	uint32_t last = 0, keep;
+	uint32_t last = 0, keep, slices = 0;
 
 	{
 		/* (12377) gpu=1, as upstream's boards: every phase, and the GPU kept for the window server */
@@ -4080,6 +4093,12 @@ hakios_gen8_init(void)
 			last = 6;
 			gen8_by_gpu = true;
 		}
+	}
+	if (PE_parse_boot_argn("llcc8", &slices, sizeof(slices)) && slices != 0) {
+		/* (here and not later: before the audio DSP is started, and before the GPU is) */
+		llcc8_any = ml_io_map(LLCC8_ANY_PHYS, LLCC8_SIZE);
+		llcc8_every = ml_io_map(LLCC8_EVERY_PHYS, LLCC8_SIZE);
+		llcc8_gpu = llcc8_any != 0 && llcc8_every != 0 && llcc8_setup(slices);
 	}
 	gcc = ml_io_map(GCC_PHYS, GCC_SIZE);
 	gpucc = ml_io_map(GPUCC_PHYS, GPUCC_SIZE);
