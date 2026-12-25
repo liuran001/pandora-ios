@@ -10,7 +10,7 @@ Run them in this order (after the kernel's build, which makes the cross compiler
 | Step | Makes | From |
 |---|---|---|
 | `external/turnip/build.sh` | `$OBJ/libvulkan_freedreno.dylib`: Turnip, the Vulkan driver for the Adreno 840 | Mesa 85fda3b (MIT) + `mesa-85fda3b-popsicle.patch`; UniXNU Adreno740 6fa7bae (MIT, its ABI header) |
-| `external/metal2vulkan/build.sh` | `$EXT/m2v/out/`: Metal on Vulkan (frontend + Rust library) | UniXNU AdrenoMetal bfb49d4 (MIT) + patch; steelbrain metal2vulkan 13d88d6e (GPL-2.0+/LGPL-3.0+) + patch; crates of `Cargo.lock`; Rust 1.99.1 |
+| `external/metal2vulkan/build.sh` | `$EXT/m2v/out/`: Metal on Vulkan (frontend + Rust library) | UniXNU AdrenoMetal bfb49d4 (MIT) + patch; steelbrain metal2vulkan 2d78d33a (GPL-2.0+/LGPL-3.0+) + patch; crates of `Cargo.lock`; Rust 1.99.1 |
 | `darwin/userland/metal27.sh` | `$OBJ/HakiosMetal`: the CoreAnimation Metal plug-in | ours (components/metal/plugin) + Mesa 25.0.7's compiler (its tools/mk-mesa.sh) + the two above |
 | `external/osmesa/build.sh` | `$EXT/osmesa/out/`: OSMesa with zink, OpenGL on Vulkan | Mesa 25.0.7 (MIT) + `mesa/*.patch`; MoltenVK 1.2.11's API headers (Apache-2.0) |
 | `darwin/userland/opengl27.sh` | `$OBJ/arm64-apps/`: `libOSMesa.8`, `libhakios-opengl`, `libhakios-openglcore` | ours (components/opengl) + the OSMesa above |
