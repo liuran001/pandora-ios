@@ -29,7 +29,7 @@ static const uint32_t bl_gamma_table[17] = {
 
 /*
  * (bl_smooth=1) The same with the level in 1024ths, so that a panel of 12 to 14 bits can move by its own single steps between two
- * levels. After HackiOS-byron (DannerTomas; patches/hakios/0019).
+ * levels. After patch 0019 of DannerTomas's "byron".
  */
 static inline uint32_t
 bl_light_q16_fine(uint32_t level_q10)

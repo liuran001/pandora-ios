@@ -125,11 +125,11 @@ and patched there; none of their code is kept here, except our patch files, whic
 | [onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos) (yzddmr6: userland/metal/mesa/0010, 0007, 0008) and [iDroid](https://github.com/tiann/iDroid) (tiann, 9e0267c) | MIT (Mesa's code) | `external/turnip/mesa-submit-failures.patch`, `mesa-compositor-passes.patch` |
 | UniXNU-wuji (K1ym, 20c579f) | none found | The idea of `gpu_tlbva` (no code): `drivers/board/adreno_gen8.c` |
 | hakios-thyme (printlndarling, 9534cf1) | none found | The idea of `clock_still` (no code): `components/homescreen/sb_homescreen.m` |
-| [HackiOS-byron](https://github.com/DannerTomas/HackiOS-byron) (DannerTomas; patches/hakios/0019) | as HakiOS | `bl_smooth`: `drivers/board/backlight_core.h`, `backlight.c` |
+| DannerTomas's port to the Xiaomi 17 Pro Max, "byron" (its patch 0019) | as HakiOS | `bl_smooth`: `drivers/board/backlight_core.h`, `backlight.c` |
 | [onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos) (yzddmr6, 32a9fa3) | as that project | Damaged pictures are dropped: `components/video/src/vtparavirt.c` |
 | [ios-hyper](https://github.com/lakemonth/ios-hyper) (lakemonth, 0e76e66, 9d8bb90), a port to the Xiaomi 17 | as ios-hyper | `drivers/board/PeachHtt.c` (block-ack notices), `charge_policy.h` (quick chargers, pads), `components/camera/src` (handlers, lens change, `cam_cached`) |
 | [ios-hyper](https://github.com/melvincarroz/ios-hyper/pull/28) pull request 28 | as ios-hyper | `lockdown_nofp` (`components/name/inject_name.c`), the USB controller left to the kernel (`arch/arm64/boot/src/commands.c`) |
-| Linux, `drivers/soc/qcom/llcc-qcom.c` and `msm/adreno/a8xx_gpu.c`, and onepluspad-2pro-macos (yzddmr6, 13545f4, e85bb83, 293672d) | GPL-2.0 (numbers and order only); BSD-2-Clause-Patent | `llcc8` (`drivers/board/llcc8.h`) |
+| Linux, its llcc-qcom.c and a8xx_gpu.c, and onepluspad-2pro-macos (yzddmr6, 13545f4, e85bb83, 293672d) | GPL-2.0 (numbers and order only); BSD-2-Clause-Patent | `llcc8` (`drivers/board/llcc8.h`) |
 | hackios-xnu-kernel (iola1999, 12a0a6f) | APSL-2.0 | Empty values of a surface (`drivers/iokit/MiniIOSurface.cpp`) |
 | y700-gen5-macos (juniorWee, 3aedc8a: patch 0122) and [onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos) (yzddmr6, f28ed30; k27/0065 by UniXNU-piano) | BSD-2-Clause-Patent | `wi_tg_release`, `vm_ungobble` (`kernel/patches`); the warning about the cluster's retention |
 | hakios-oneplus-ace6 (iidamie, 0829bd7: docs/analysis/microphone-01.md) | facts, no code | `mic_prm_awake` (`drivers/board/sm8850_dsp.c`) |
