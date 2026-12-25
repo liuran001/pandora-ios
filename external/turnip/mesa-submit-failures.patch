@@ -1,0 +1,165 @@
+A submission that failed (memory was short) in Turnip, applied after mesa-gen8-pvtmem.patch. Always on: nothing changes while they succeed.
+- tu_queue.cc: the ways out before the submission left the device's submit lock taken, so that the process's next one waited for ever; and
+  one without a submit object said that all was well. Found in yzddmr6/onepluspad-2pro-macos, userland/metal/mesa/0010, written anew here.
+- tu_autotune: the batches of a one-time command buffer were taken from it before the submission; metal2vulkan tries again with the same
+  command buffers and then found none. tiann/iDroid 9e0267c, gpu/patches/mesa/tu-commit-autotune-batches-only-after-successful-sub.patch.
+Mesa's own code: MIT.
+
+diff --git a/src/freedreno/vulkan/tu_autotune.cc b/src/freedreno/vulkan/tu_autotune.cc
+index d748039..27edb51 100644
+--- a/src/freedreno/vulkan/tu_autotune.cc
++++ b/src/freedreno/vulkan/tu_autotune.cc
+@@ -1595,7 +1595,7 @@ tu_autotune::on_submit(struct tu_cmd_buffer **cmd_buffers, uint32_t cmd_buffer_c
+    bool has_results = false;
+    for (uint32_t i = 0; i < cmd_buffer_count; i++) {
+       auto &batch = cmd_buffers[i]->autotune_ctx.batch;
+-      if (batch->requires_processing()) {
++      if (batch && batch->requires_processing()) {
+          has_results = true;
+          break;
+       }
+@@ -1603,14 +1603,28 @@ tu_autotune::on_submit(struct tu_cmd_buffer **cmd_buffers, uint32_t cmd_buffer_c
+    if (!has_results)
+       return nullptr; /* No results to process, return early. */
+ 
+-   /* Generate a new fence and the CS for it. */
++   /* Reserve the fence CS, but leave the batches on the command buffers.
++    * A failed queue submission can be retried with the very same buffers.
++    */
++   return get_cs_for_fence(next_fence);
++}
++
++void
++tu_autotune::finish_submit(struct tu_cmd_buffer **cmd_buffers, uint32_t cmd_buffer_count, VkResult result)
++{
++   if (result != VK_SUCCESS) {
++      /* No GPU write will retire a rejected submission's fence. */
++      for (auto &entry : submission_entries)
++         entry.cancel(next_fence);
++      return;
++   }
++
+    const uint32_t new_fence = next_fence++;
+-   auto fence_cs = get_cs_for_fence(new_fence);
+    for (uint32_t i = 0; i < cmd_buffer_count; i++) {
+       /* Transfer the entries from the command buffers to the active queue. */
+       struct tu_cmd_buffer *cmdbuf = cmd_buffers[i];
+       auto &batch = cmdbuf->autotune_ctx.batch;
+-      if (!batch->requires_processing())
++      if (!batch || !batch->requires_processing())
+          continue;
+ 
+       batch->assign_fence(new_fence);
+@@ -1623,8 +1637,6 @@ tu_autotune::on_submit(struct tu_cmd_buffer **cmd_buffers, uint32_t cmd_buffer_c
+          active_batches.push_back(batch);
+       }
+    }
+-
+-   return fence_cs;
+ }
+ 
+ tu_autotune::tu_autotune(struct tu_device *device, VkResult &result)
+diff --git a/src/freedreno/vulkan/tu_autotune.h b/src/freedreno/vulkan/tu_autotune.h
+index 8bf231e..6968ec1 100644
+--- a/src/freedreno/vulkan/tu_autotune.h
++++ b/src/freedreno/vulkan/tu_autotune.h
+@@ -62,7 +62,7 @@ struct tu_autotune {
+    struct tu_suballocator suballoc;
+    std::mutex suballoc_mutex;
+ 
+-   /* The next value to assign to tu6_global::autotune_fence, this is incremented during on_submit. */
++   /* The next value to assign to tu6_global::autotune_fence, incremented only after a successful submit. */
+    uint32_t next_fence = 1;
+ 
+    /* A wrapper around a CS which sets the global autotune fence to a certain fence value, this allows for ergonomically
+@@ -91,6 +91,12 @@ struct tu_autotune {
+ 
+       /* If the CS is free, returns the CS which will write out the specified fence value. Otherwise, returns nullptr. */
+       struct tu_cs *try_get_cs(uint32_t new_fence);
++
++      void cancel(uint32_t rejected_fence)
++      {
++         if (fence == rejected_fence)
++            fence = 0;
++      }
+    };
+ 
+    /* Unified pool for submission CSes.
+@@ -341,6 +347,9 @@ struct tu_autotune {
+     */
+    struct tu_cs *on_submit(struct tu_cmd_buffer **cmd_buffers, uint32_t cmd_buffer_count);
+ 
++   /* Pair a non-null on_submit result with this call under the same submit mutex. */
++   void finish_submit(struct tu_cmd_buffer **cmd_buffers, uint32_t cmd_buffer_count, VkResult result);
++
+    /** Preemption Latency Tracking API **/
+ 
+    uint32_t get_switch_away_amble_size() const;
+diff --git a/src/freedreno/vulkan/tu_queue.cc b/src/freedreno/vulkan/tu_queue.cc
+index e06cd57..7d6a977 100644
+--- a/src/freedreno/vulkan/tu_queue.cc
++++ b/src/freedreno/vulkan/tu_queue.cc
+@@ -345,8 +345,10 @@ queue_submit_sparse(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
+    pthread_mutex_lock(&device->submit_mutex);
+ 
+    void *submit = tu_submit_create(device);
+-   if (!submit)
++   if (!submit) {
++      pthread_mutex_unlock(&device->submit_mutex);
+       return VK_ERROR_OUT_OF_HOST_MEMORY;
++   }
+ 
+    for (uint32_t i = 0; i < vk_submit->buffer_bind_count; i++) {
+       const VkSparseBufferMemoryBindInfo *bind = &vk_submit->buffer_binds[i];
+@@ -441,8 +443,10 @@ queue_submit(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
+ 
+    VkResult result =
+       tu_insert_dynamic_cmdbufs(device, &cmd_buffers, &cmdbuf_count);
+-   if (result != VK_SUCCESS)
++   if (result != VK_SUCCESS) {
++      pthread_mutex_unlock(&device->submit_mutex);
+       return result;
++   }
+ 
+    bool has_trace_points = false;
+    static_assert(offsetof(struct tu_cmd_buffer, vk) == 0,
+@@ -455,19 +459,26 @@ queue_submit(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
+    struct tu_u_trace_submission_data *u_trace_submission_data = NULL;
+ 
+    void *submit = tu_submit_create(device);
+-   if (!submit)
++   if (!submit) {
++      result = VK_ERROR_OUT_OF_HOST_MEMORY;
++      pthread_mutex_unlock(&device->submit_mutex);
+       goto fail_create_submit;
++   }
+ 
+    result = resolve_vis_stream_patchpoints(queue, submit, &dump_cmds,
+                                            cmd_buffers, cmdbuf_count);
+-   if (result != VK_SUCCESS)
++   if (result != VK_SUCCESS) {
++      pthread_mutex_unlock(&device->submit_mutex);
+       goto out;
++   }
+ 
+    result = resolve_cb_control_patchpoints(queue, submit, &dump_cmds,
+                                            cmd_buffers, cmdbuf_count);
+ 
+-   if (result != VK_SUCCESS)
++   if (result != VK_SUCCESS) {
++      pthread_mutex_unlock(&device->submit_mutex);
+       goto out;
++   }
+ 
+    if (has_trace_points) {
+       tu_u_trace_submission_data_create(
+@@ -558,6 +569,9 @@ queue_submit(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
+                       vk_submit->signals, vk_submit->signal_count,
+                       u_trace_submission_data);
+ 
++   if (autotune_cs)
++      device->autotune->finish_submit(cmd_buffers, cmdbuf_count, result);
++
+    if (result != VK_SUCCESS) {
+       pthread_mutex_unlock(&device->submit_mutex);
+       goto out;

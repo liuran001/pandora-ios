@@ -122,6 +122,10 @@ and patched there; none of their code is kept here, except our patch files, whic
 | ath12k (wmi.h, wmi.c, reg.c) as wuxianlin/hakios_devices_dodge (a13be6f) has it | as Linux's ath12k | Layout of the active scan and stop commands: `drivers/board/PeachWmi.c` |
 | [hackios-xnu-kernel](https://github.com/iola1999/hackios-xnu-kernel) (iola1999, 8df78e8) | APSL-2.0 | `delay_spin_us`; `fs/apfs/apfs_device.h`; `drivers/board/frame_core.h`, `swap_core.h` |
 | [hackios-xnu-userland](https://github.com/iola1999/hackios-xnu-userland) (iola1999, 6467195: tools/mesa/rebase-26/0038) | MIT (Mesa's code) | `external/turnip/mesa-gen8-pvtmem.patch` |
+| [onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos) (yzddmr6: userland/metal/mesa/0010) and [iDroid](https://github.com/tiann/iDroid) (tiann, 9e0267c) | MIT (Mesa's code) | `external/turnip/mesa-submit-failures.patch` |
+| [ios-hyper](https://github.com/lakemonth/ios-hyper) (lakemonth, 0e76e66, 9d8bb90), a port to the Xiaomi 17 | as ios-hyper | `drivers/board/PeachHtt.c` (block-ack notices), `charge_policy.h` (quick chargers, pads), `components/camera/src` (handlers, lens change, `cam_cached`) |
+| [ios-hyper](https://github.com/melvincarroz/ios-hyper/pull/28) pull request 28 | as ios-hyper | `lockdown_nofp` (`components/name/inject_name.c`), the USB controller left to the kernel (`arch/arm64/boot/src/commands.c`) |
+| hackios-xnu-kernel (iola1999, 12a0a6f) | APSL-2.0 | Empty values of a surface (`drivers/iokit/MiniIOSurface.cpp`) |
 | y700-gen5-macos (juniorWee, 3aedc8a: patch 0122) and [onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos) (yzddmr6, f28ed30; k27/0065 by UniXNU-piano) | BSD-2-Clause-Patent | `wi_tg_release`, `vm_ungobble` (`kernel/patches`); the warning about the cluster's retention |
 | hakios-oneplus-ace6 (iidamie, 0829bd7: docs/analysis/microphone-01.md) | facts, no code | `mic_prm_awake` (`drivers/board/sm8850_dsp.c`) |
 | UniXNU NativeIOA2Audio (3f9f46f) and nx789j-hakios-ios26 (GIT-LINCC, 2399474: userland/audio_plugin.c) | MIT; MPL-2.0 | `audio_receiver` (`components/audio/audio_plugin.c`) |
