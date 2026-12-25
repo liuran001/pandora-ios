@@ -179,6 +179,42 @@ charge_fixed(const struct charge_pdo *p, uint32_t mv)
 	return 0;
 }
 
+static inline bool
+charge_offers_any(const struct charge_pdo *p)
+{
+	for (int i = 0; i < CHARGE_PDOS; i++) {
+		if (charge_pdo_good(&p[i])) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/*
+ * The type the limits go by. A quick charger of Qualcomm's with a USB-A socket is reported as PD (10) although it offers nothing
+ * (lakemonth/ios-hyper, a Xiaomi 17 with an MDY-10-EX), and a PD charger whose offers are not known is given 500 mA only. One that has
+ * offered nothing for CHARGE_SILENT_ROUNDS rounds is taken for what it is: an old quick charger at 5 V.
+ */
+#define CHARGE_SILENT_ROUNDS    2
+
+static inline uint32_t
+charge_type_for(uint32_t type, bool offers, unsigned silent_rounds)
+{
+	return charger_is_pd(type) && !offers && silent_rounds >= CHARGE_SILENT_ROUNDS ? CHARGER_HVDCP2 : type;
+}
+
+/*
+ * Power that no cable brings: a wireless pad's receiver holds the bus at some 11 V, and the charge manager knows no charger's type
+ * (as lakemonth/ios-hyper found it). Its limits are the manager's own business. `nine': the 9 V are ours.
+ */
+#define CHARGE_PAD_MV           7000
+
+static inline bool
+charge_from_a_pad(uint32_t type, uint32_t bus_mv, bool nine)
+{
+	return type == CHARGER_UNKNOWN && !nine && bus_mv >= CHARGE_PAD_MV;
+}
+
 /* ---- the pump (2:1) ------------------------------------------------------------------------------------------------------ */
 
 #define PUMP_RATIO              2

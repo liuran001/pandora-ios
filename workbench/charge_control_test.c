@@ -306,6 +306,42 @@ the_limits(void)
 	in_order_always();
 }
 
+/* a quick charger with a USB-A socket: said to be a PD one, and nothing is offered */
+static void
+an_old_quick_charger(void)
+{
+	plug(CHARGER_PD, 0);
+	begin("soccp=2 gauge=1 charge=3");
+	UNTIL(world.icl == 500, 30);
+	CHECK(world.icl == 500, "its offers may still come: %u", world.icl);
+	UNTIL(world.icl == 1200, 60);
+	PASS(1);
+	CHECK(world.icl == 1200 && world.ichg == 2000 && world.enable == 1, "%u %u: %s", world.icl, world.ichg, log_text);
+	PASS(60);
+	CHECK(world.fixed_asked == 0 && world.pps_asked == 0 && world.starts == 0 && world.icl == 1200, "never asked for a voltage it has not offered");
+	plug(CHARGER_PD, 1);
+	UNTIL(world.icl == 1600, 40);
+	CHECK(world.icl == 1600, "offers that come late count: %u", world.icl);
+	in_order_always();
+}
+
+/* a wireless pad: power without a charger's type */
+static void
+a_pad(void)
+{
+	plug(CHARGER_UNKNOWN, 0);
+	world.contract_mv = 10980;
+	begin("soccp=2 gauge=1 charge=3");
+	PASS(60);
+	CHECK(world.writes == 0 && world.starts == 0 && logged("a wireless pad"), "%u writes: %s", world.writes, log_text);
+	world.plugged = false;
+	UNTIL(logged("the cable is out"), 15);
+	plug(CHARGER_DCP, 0);
+	UNTIL(world.icl == 1600 && world.ichg == 2000, 40);
+	CHECK(world.icl == 1600 && world.ichg == 2000, "a cable after it: %u %u", world.icl, world.ichg);
+	in_order_always();
+}
+
 static void
 nine_volts(void)
 {
@@ -695,7 +731,8 @@ int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
-		{ "not_asked_for", not_asked_for }, { "the_limits", the_limits }, { "nine_volts", nine_volts },
+		{ "not_asked_for", not_asked_for }, { "the_limits", the_limits },
+		{ "an_old_quick_charger", an_old_quick_charger }, { "a_pad", a_pad }, { "nine_volts", nine_volts },
 		{ "nine_volts_that_do_not_come", nine_volts_that_do_not_come }, { "the_pump", the_pump },
 		{ "no_more_than_allowed", no_more_than_allowed }, { "to_the_end", to_the_end }, { "too_warm", too_warm }, { "faults", faults },
 		{ "no_voltage", no_voltage }, { "not_what_it_seems", not_what_it_seems }, { "no_pump", no_pump },

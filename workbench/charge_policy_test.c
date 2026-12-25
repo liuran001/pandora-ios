@@ -116,6 +116,12 @@ offers(void)
 
 	CHECK(charge_fixed(p, 9000) == 2220 && charge_fixed(p, 5000) == 3000 && charge_fixed(p, 12000) == 0, "the fixed ones");
 	CHECK(charge_pps(p, 3900) == &p[3], "the one that goes to 11 V, not the one that cannot be true");
+	CHECK(charge_offers_any(p) && charge_offers_any(small) && !charge_offers_any(&(const struct charge_pdo[2 * CHARGE_PDOS]){ [0] = { 3300, 11000, 60000, 0 } }[0]),
+	    "offers, and none to be believed");
+	CHECK(charge_type_for(CHARGER_PD, false, 0) == CHARGER_PD && charge_type_for(CHARGER_PD, false, CHARGE_SILENT_ROUNDS) == CHARGER_HVDCP2 &&
+	    charge_type_for(CHARGER_PD, true, 9) == CHARGER_PD && charge_type_for(CHARGER_SDP, false, 9) == CHARGER_SDP, "PD without offers");
+	CHECK(charge_from_a_pad(CHARGER_UNKNOWN, 10980, false) && !charge_from_a_pad(CHARGER_UNKNOWN, 5000, false) &&
+	    !charge_from_a_pad(CHARGER_UNKNOWN, 9000, true) && !charge_from_a_pad(CHARGER_PD, 9000, false), "a pad");
 	CHECK(charge_pps(small, 3900) == NULL, "5.9 V are too little, and so are 1.5 A");
 }
 

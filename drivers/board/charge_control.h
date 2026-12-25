@@ -64,6 +64,8 @@ static struct {
 	unsigned rounds;                        /* since they were last said */
 	unsigned out_s;                         /* how long there has been no cable */
 	unsigned blind;                         /* rounds without the gauge */
+	unsigned silent;                        /* rounds a PD charger has offered nothing */
+	bool pad;                               /* the power is a wireless pad's */
 
 	bool nine, nine_cooled;                 /* 9 V are the contract; ... given up for the heat, until it is cooler */
 	unsigned nine_failed;
@@ -557,13 +559,27 @@ charge_round(const struct gauge_reading *g, bool manager, uint32_t bus_uv)
 		if (charge.type != CHARGER_UNKNOWN) {
 			charge_note("the cable is out\n");
 		}
-		charge.nine = false;
+		charge.nine = charge.pad = false;
+		charge.silent = 0;
 		charge.type = CHARGER_UNKNOWN;
 		memset(charge.pdo, 0, sizeof(charge.pdo));
 		charge.told_all = false;
 		return;
 	}
 	charge_look_at_the_charger();
+	if (charge_from_a_pad(charge.type, bus_uv / 1000, charge.nine)) {
+		if (!charge.pad) {
+			charge_log("charge: %u mV and no charger's type: a wireless pad, left to the charge manager\n", bus_uv / 1000);
+		}
+		charge.pad = true;
+		charge.told_all = false;
+		return;
+	}
+	charge.pad = false;
+	charge.silent = charger_is_pd(charge.type) && !charge_offers_any(charge.pdo) ? charge.silent + 1 : 0;
+	if (charge.silent == CHARGE_SILENT_ROUNDS) {
+		charge_log("charge: a PD charger that offers nothing: taken for a quick charger at 5 V\n");
+	}
 	charge.blind = g == NULL ? charge.blind + 1 : 0;
 	if (g == NULL) {
 		if (charge.blind >= 3) {        /* a battery nobody looks at: hardly anything goes into it */
@@ -580,7 +596,8 @@ charge_round(const struct gauge_reading *g, bool manager, uint32_t bus_uv)
 	if (charger_is_pd(charge.type)) {
 		source = charge_fixed(charge.pdo, charge.nine ? 9000 : 5000);
 	}
-	charge_limits_for(g->temperature_hundredths, g->mv, charge.type, source, charge.usb_ma, &charge.latch, &l);
+	charge_limits_for(g->temperature_hundredths, g->mv, charge_type_for(charge.type, charge_offers_any(charge.pdo), charge.silent), source,
+	    charge.usb_ma, &charge.latch, &l);
 	charge_tell(&l);
 	if (charge.type != CHARGER_SDP) {
 		uint32_t now_uv = 0, now_ua = 0;
