@@ -8,12 +8,20 @@
  * FIX), before SpringBoard reads its layout: when Camera (com.apple.camera) is nowhere in it -- dock, pages, folders --
  * it is put right after Photos (com.apple.mobileslideshow), or before Mail when Photos is not there, or at the end of the
  * first page. After that the layout is the user's: Camera moved or removed stays so.
+ *
+ * (2026-12-25) clock_still=N: the Clock icon. Its second hand sweeps on a display link, so that a Home Screen nobody touches is drawn
+ * anew for as long as it is lit. iOS stops that itself in Low Power Mode (-sweepsSecondHand is the opposite of isLowPowerModeEnabled):
+ * 1 answers NO there, and the hand moves once a second; 2 hides the hand (-effectivelyHidesSecondsHand), and the icon is drawn once a
+ * minute. Not given, or 0: as iOS has it. (The idea to stop it: printlndarling/hakios-thyme 9534cf1.)
  * Lines on /dev/console: "hakios-homescreen: ...".
  */
 #import <Foundation/Foundation.h>
 #include <fcntl.h>
+#include <objc/runtime.h>
 #include <stdarg.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 
 #define ICON_STATE @"/var/mobile/Library/SpringBoard/IconState.plist"
@@ -120,6 +128,45 @@ put_camera_back_once(void)
 	}
 }
 
+/* one BOOL method of the Clock icon's view answered with `answer' */
+static BOOL
+clock_answers(const char *selector, BOOL answer)
+{
+	Class view = objc_getClass("SBHClockApplicationIconImageView");
+	Method method = view != Nil ? class_getInstanceMethod(view, sel_registerName(selector)) : NULL;
+
+	if (method == NULL) {
+		say("-[SBHClockApplicationIconImageView %s] is not there: the Clock icon is left as it is", selector);
+		return NO;
+	}
+	method_setImplementation(method, imp_implementationWithBlock(^BOOL (__unused id icon) { return answer; }));
+	return YES;
+}
+
+static void
+clock_still(void)
+{
+	char args[2048] = "";
+	size_t size = sizeof(args) - 1;
+	const char *at = args;
+	int how = 0;
+
+	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
+		return;
+	}
+	while ((at = strstr(at, "clock_still=")) != NULL) {
+		if (at == args || at[-1] == ' ') {
+			how = atoi(at + strlen("clock_still="));
+		}
+		at++;
+	}
+	if (how == 1 && clock_answers("sweepsSecondHand", NO)) {
+		say("the Clock icon's second hand moves once a second (clock_still=1)");
+	} else if (how == 2 && clock_answers("effectivelyHidesSecondsHand", YES)) {
+		say("the Clock icon has no second hand (clock_still=2)");
+	}
+}
+
 __attribute__((constructor)) static void
 hakios_homescreen_init(void)
 {
@@ -128,5 +175,6 @@ hakios_homescreen_init(void)
 	}
 	@autoreleasepool {
 		put_camera_back_once();
+		clock_still();
 	}
 }
