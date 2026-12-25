@@ -96,6 +96,17 @@ void peach_htt_receive(PeachHtt *h, const void *packet, size_t n)
         }
         return;
     }
+    /* RX_ADDBA (5) and RX_DELBA (6): the firmware tells that an access point opened or closed a block-ack session. The radio puts the
+     * frames in order by itself, so nothing is to be done -- but taken for a fault, the first one ended the link in the middle of a join.
+     * (5 as in lakemonth/ios-hyper 0e76e66, seen on a Xiaomi 17 with the same radio; 6 is its counterpart in htt.h) */
+    if (((word & 255) == 5 || (word & 255) == 6) && h->confirmed && n == 4) {
+        if (h->block_ack_reports < 8) {
+            h->block_ack_reports++;
+            if (h->htc->ops.log) h->htc->ops.log(h->htc->ops.context,
+                "HTT block-ack session word/bytes", word, (uint32_t)n);
+        }
+        return;
+    }
     if ((word & 255) == 0xb) { /* htt_sec_ind: 7 words, not a key ACK */
         unsigned type = (word >> 8) & 127, unicast = (word >> 15) & 1;
         if (!h->confirmed || n != 28 || (type && type != 6)) {

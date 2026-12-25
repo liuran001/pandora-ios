@@ -23,7 +23,7 @@ typedef struct {
     unsigned requested, confirmed, major, minor, address_bits, metadata_version;
     unsigned setup_pending, setup_sent, setup_done, setup_pdev, setup_id, setup_status;
     uint32_t configured[4];
-    unsigned rx_config_sent, rx_pdev, backpressure_reports, rx_buffer_bytes;
+    unsigned rx_config_sent, rx_pdev, backpressure_reports, block_ack_reports, rx_buffer_bytes;
     uint32_t peer_generation;
     PeachHttPeer peers[PEACH_HTT_PEERS];
     uint32_t last_message;
