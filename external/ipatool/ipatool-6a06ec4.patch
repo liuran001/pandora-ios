@@ -1,5 +1,5 @@
 diff --git a/cmd/auth.go b/cmd/auth.go
-index 7099ab0..1914595 100644
+index 075cbed..68bcc96 100644
 --- a/cmd/auth.go
 +++ b/cmd/auth.go
 @@ -1,8 +1,11 @@
@@ -11,18 +11,18 @@ index 7099ab0..1914595 100644
  	"fmt"
 +	"os"
 +	"strings"
- 	"time"
  
- 	"github.com/avast/retry-go"
-@@ -25,6 +28,7 @@ func authCmd() *cobra.Command {
- 
+ 	"github.com/majd/ipatool/v2/pkg/appstore"
+ 	"github.com/spf13/cobra"
+@@ -26,6 +29,7 @@ func authCmd() *cobra.Command {
+ // nolint:wrapcheck
  func loginCmd() *cobra.Command {
  	var email, password, authCode string
 +	var passwordStdin bool
  
  	cmd := &cobra.Command{
  		Use:   "login",
-@@ -44,6 +48,14 @@ func loginCmd() *cobra.Command {
+@@ -45,6 +49,14 @@ func loginCmd() *cobra.Command {
  				email = value
  			}
  
@@ -37,7 +37,7 @@ index 7099ab0..1914595 100644
  			if password == "" && !interactive {
  				return errors.New("password is required when not running in interactive mode; use the \"--password\" flag")
  			}
-@@ -114,6 +126,7 @@ func loginCmd() *cobra.Command {
+@@ -115,6 +127,7 @@ func loginCmd() *cobra.Command {
  	cmd.Flags().StringVarP(&email, "email", "e", "", "Apple ID email address or phone number (required)")
  	cmd.Flags().StringVarP(&password, "password", "p", "", "password for the Apple ID (required)")
  	cmd.Flags().StringVar(&authCode, "auth-code", "", "2FA code for the Apple ID")
@@ -45,7 +45,7 @@ index 7099ab0..1914595 100644
  
  	return cmd
  }
-@@ -132,6 +145,7 @@ func infoCmd() *cobra.Command {
+@@ -153,6 +166,7 @@ func infoCmd() *cobra.Command {
  			dependencies.Logger.Log().
  				Str("name", output.Account.Name).
  				Str("email", output.Account.Email).
@@ -54,10 +54,10 @@ index 7099ab0..1914595 100644
  				Send()
  
 diff --git a/internal/store/backend.go b/internal/store/backend.go
-index 646ebe3..9ea9bfb 100644
+index 03c9846..8f23147 100644
 --- a/internal/store/backend.go
 +++ b/internal/store/backend.go
-@@ -38,8 +38,14 @@ type executor struct {
+@@ -42,8 +42,14 @@ type executor struct {
  
  func New(jar http.CookieJar, macAddress func() (string, error)) *Backend {
  	transport := http.DefaultTransport.(*http.Transport).Clone()
@@ -74,12 +74,64 @@ index 646ebe3..9ea9bfb 100644
  	authTransport := transport.Clone()
  	authTransport.DisableKeepAlives = true
  
+diff --git a/pkg/appstore/appstore.go b/pkg/appstore/appstore.go
+index d058fcc..1553f54 100644
+--- a/pkg/appstore/appstore.go
++++ b/pkg/appstore/appstore.go
+@@ -105,26 +105,27 @@ func NewAppStore(args Args) AppStore {
+ 	}
+ 
+ 	return &appstore{
+-		keychain:            args.Keychain,
+-		loginClient:         http.NewClient[loginResult](http.Args{CookieJar: args.CookieJar, Authentication: true, Executor: backend.Client("authenticate")}),
+-		searchClient:        http.NewClient[searchResult](clientArgs),
+-		purchaseClient:      http.NewClient[purchaseResult](http.Args{CookieJar: args.CookieJar, Executor: backend.Client("purchase")}),
+-		termsClient:         http.NewClient[termsResult](http.Args{CookieJar: args.CookieJar, Timeout: http.DefaultAuthenticationTimeout, Executor: backend.Client("request")}),
+-		downloadClient:      http.NewClient[downloadResult](clientArgs),
+-		kbsyncGenerator:     defaultKBSyncGenerator,
+-		platformClient:      http.NewClient[platformVersionLookupResult](clientArgs),
+-		storefrontClient:    http.NewClient[[]byte](clientArgs),
+-		storefrontBagClient: http.NewClient[storefrontBagResult](http.Args{CookieJar: args.CookieJar, Timeout: http.DefaultAuthenticationTimeout, Executor: backend.Client("bag-direct")}),
+-		bagClient:           http.NewClient[bagResult](http.Args{CookieJar: args.CookieJar, Timeout: http.DefaultAuthenticationTimeout, Executor: backend.Client("bag-direct")}),
+-		ownedAppsClient:     http.NewClient[[]byte](clientArgs),
+-		httpClient:          http.NewClient[interface{}](http.Args{CookieJar: args.CookieJar, Executor: backend.Client("transfer")}),
+-		macDecrypterFactory: defaultMacPackageDecrypterFactory,
+-		actionSignerFactory: actionSignerFactory,
+-		authRetrySleep:      time.Sleep,
+-		machine:             args.Machine,
+-		os:                  args.OperatingSystem,
+-		authBackend:         backend,
+-		authHTTP:            authHTTP,
++		keychain:               args.Keychain,
++		loginClient:            http.NewClient[loginResult](http.Args{CookieJar: args.CookieJar, Authentication: true, Executor: backend.Client("authenticate")}),
++		searchClient:           http.NewClient[searchResult](clientArgs),
++		purchaseClient:         http.NewClient[purchaseResult](http.Args{CookieJar: args.CookieJar, Executor: backend.Client("purchase")}),
++		termsClient:            http.NewClient[termsResult](http.Args{CookieJar: args.CookieJar, Timeout: http.DefaultAuthenticationTimeout, Executor: backend.Client("request")}),
++		downloadClient:         http.NewClient[downloadResult](clientArgs),
++		kbsyncGenerator:        defaultKBSyncGenerator,
++		platformClient:         http.NewClient[platformVersionLookupResult](clientArgs),
++		storefrontClient:       http.NewClient[[]byte](clientArgs),
++		storefrontBagClient:    http.NewClient[storefrontBagResult](http.Args{CookieJar: args.CookieJar, Timeout: http.DefaultAuthenticationTimeout, Executor: backend.Client("bag-direct")}),
++		storefrontCountryCodes: cloneStaticStorefrontCountryCodes(),
++		bagClient:              http.NewClient[bagResult](http.Args{CookieJar: args.CookieJar, Timeout: http.DefaultAuthenticationTimeout, Executor: backend.Client("bag-direct")}),
++		ownedAppsClient:        http.NewClient[[]byte](clientArgs),
++		httpClient:             http.NewClient[interface{}](http.Args{CookieJar: args.CookieJar, Executor: backend.Client("transfer")}),
++		macDecrypterFactory:    defaultMacPackageDecrypterFactory,
++		actionSignerFactory:    actionSignerFactory,
++		authRetrySleep:         time.Sleep,
++		machine:                args.Machine,
++		os:                     args.OperatingSystem,
++		authBackend:            backend,
++		authHTTP:               authHTTP,
+ 	}
+ }
+ 
 diff --git a/pkg/appstore/appstore_append_package.go b/pkg/appstore/appstore_append_package.go
 new file mode 100644
-index 0000000..67d1f60
+index 0000000..35dd563
 --- /dev/null
 +++ b/pkg/appstore/appstore_append_package.go
-@@ -0,0 +1,186 @@
+@@ -0,0 +1,198 @@
 +package appstore
 +
 +import (
@@ -122,9 +174,13 @@ index 0000000..67d1f60
 +		return fmt.Errorf("failed to inspect package: %w", err)
 +	}
 +
-+	count, directorySize, directoryOffset, err := zipEnd(file, info.Size())
++	count, directorySize, directoryOffset, origEnd, err := zipEnd(file, info.Size())
 +	if err != nil {
 +		return err
++	}
++
++	if directoryOffset < 0 || directorySize < 0 || directoryOffset+directorySize != info.Size()-zipEndSize {
++		return errAppendUnsupported
 +	}
 +
 +	directory := make([]byte, directorySize)
@@ -152,13 +208,13 @@ index 0000000..67d1f60
 +
 +	tail := added.Bytes()
 +
-+	newCount, newSize, newOffset, err := zipEnd(bytes.NewReader(tail), int64(len(tail)))
++	newCount, newSize, newOffset, _, err := zipEnd(bytes.NewReader(tail), int64(len(tail)))
 +	if err != nil {
 +		return err
 +	}
 +
 +	newStart := newOffset - directoryOffset
-+	if newStart < 0 || newStart+newSize > int64(len(tail)) {
++	if newStart < 0 || newStart+newSize != int64(len(tail))-zipEndSize {
 +		return errAppendUnsupported
 +	}
 +
@@ -181,26 +237,34 @@ index 0000000..67d1f60
 +	binary.LittleEndian.PutUint32(end[16:], uint32(newOffset))
 +
 +	written := bytes.Join([][]byte{tail[:newStart], directory, tail[newStart : newStart+newSize], end}, nil)
++	rollback := func() {
++		_, _ = file.WriteAt(directory, directoryOffset)
++		_, _ = file.WriteAt(origEnd, info.Size()-zipEndSize)
++		_ = file.Truncate(info.Size())
++	}
++
 +	if _, err := file.WriteAt(written, directoryOffset); err != nil {
++		rollback()
 +		return fmt.Errorf("failed to extend package: %w", err)
 +	}
 +
 +	if err := file.Truncate(directoryOffset + int64(len(written))); err != nil {
++		rollback()
 +		return fmt.Errorf("failed to trim package: %w", err)
 +	}
 +
 +	return nil
 +}
 +
-+// zipEnd reads the end record of a ZIP that has no comment and is no ZIP64: entries, directory size and offset.
-+func zipEnd(file io.ReaderAt, size int64) (int64, int64, int64, error) {
++// zipEnd reads the end record of a ZIP that has no comment and is no ZIP64: entries, directory size, offset, and raw EOCD.
++func zipEnd(file io.ReaderAt, size int64) (int64, int64, int64, []byte, error) {
 +	if size < zipEndSize {
-+		return 0, 0, 0, errAppendUnsupported
++		return 0, 0, 0, nil, errAppendUnsupported
 +	}
 +
 +	end := make([]byte, zipEndSize)
 +	if _, err := file.ReadAt(end, size-zipEndSize); err != nil {
-+		return 0, 0, 0, fmt.Errorf("failed to read zip end: %w", err)
++		return 0, 0, 0, nil, fmt.Errorf("failed to read zip end: %w", err)
 +	}
 +
 +	count := int64(binary.LittleEndian.Uint16(end[10:]))
@@ -210,10 +274,10 @@ index 0000000..67d1f60
 +	if binary.LittleEndian.Uint32(end) != zipEndSignature || binary.LittleEndian.Uint32(end[4:]) != 0 ||
 +		int64(binary.LittleEndian.Uint16(end[8:])) != count || binary.LittleEndian.Uint16(end[20:]) != 0 ||
 +		count == zip16Limit || directorySize == zip32Limit || offset == zip32Limit {
-+		return 0, 0, 0, errAppendUnsupported
++		return 0, 0, 0, nil, errAppendUnsupported
 +	}
 +
-+	return count, directorySize, offset, nil
++	return count, directorySize, offset, end, nil
 +}
 +
 +// noDuplicates refuses new entries whose names the package has: a ZIP with a name twice is ambiguous.
@@ -268,16 +332,17 @@ index 0000000..67d1f60
 +}
 diff --git a/pkg/appstore/appstore_append_package_test.go b/pkg/appstore/appstore_append_package_test.go
 new file mode 100644
-index 0000000..f6c0ad7
+index 0000000..2872161
 --- /dev/null
 +++ b/pkg/appstore/appstore_append_package_test.go
-@@ -0,0 +1,94 @@
+@@ -0,0 +1,152 @@
 +package appstore
 +
 +import (
 +	"archive/zip"
 +	"bytes"
 +	"crypto/rand"
++	"encoding/binary"
 +	"errors"
 +	"io"
 +	"os"
@@ -347,6 +412,7 @@ index 0000000..f6c0ad7
 +			t.Fatal(err)
 +		}
 +		got, err := io.ReadAll(rc)
++		_ = rc.Close()
 +		if err != nil || !bytes.Equal(got, want[f.Name]) {
 +			t.Fatalf("%s differs: %v", f.Name, err)
 +		}
@@ -365,42 +431,190 @@ index 0000000..f6c0ad7
 +			t.Fatalf("%s: a refused package was changed", name)
 +		}
 +	}
++
++	t.Run("zip64", func(t *testing.T) {
++		path := filepath.Join(t.TempDir(), "zip64.ipa")
++		raw := writeZip(t, "", map[string][]byte{"a": []byte("1")})
++		data, err := os.ReadFile(raw)
++		if err != nil {
++			t.Fatal(err)
++		}
++		end := len(data) - zipEndSize
++		start := int(binary.LittleEndian.Uint32(data[end+16:]))
++		end64 := make([]byte, 56)
++		binary.LittleEndian.PutUint32(end64, 0x06064b50)
++		binary.LittleEndian.PutUint64(end64[4:], 44)
++		binary.LittleEndian.PutUint64(end64[24:], 1)
++		binary.LittleEndian.PutUint64(end64[32:], 1)
++		binary.LittleEndian.PutUint64(end64[40:], uint64(end-start))
++		binary.LittleEndian.PutUint64(end64[48:], uint64(start))
++		locator := make([]byte, 20)
++		binary.LittleEndian.PutUint32(locator, 0x07064b50)
++		binary.LittleEndian.PutUint64(locator[8:], uint64(end))
++		binary.LittleEndian.PutUint32(locator[16:], 1)
++		zip64Data := append([]byte{}, data[:end]...)
++		zip64Data = append(zip64Data, end64...)
++		zip64Data = append(zip64Data, locator...)
++		zip64Data = append(zip64Data, data[end:]...)
++		if err := os.WriteFile(path, zip64Data, 0600); err != nil {
++			t.Fatal(err)
++		}
++		if err := appendToPackage(path, add("new", []byte("2"))); !errors.Is(err, errAppendUnsupported) {
++			t.Fatalf("zip64: got %v, want errAppendUnsupported", err)
++		}
++		after, _ := os.ReadFile(path)
++		if !bytes.Equal(zip64Data, after) {
++			t.Fatal("zip64: a refused package was changed")
++		}
++	})
++
++	t.Run("callback_error_preserves_package", func(t *testing.T) {
++		path := writeZip(t, "", map[string][]byte{"a": []byte("1")})
++		before, _ := os.ReadFile(path)
++		wantErr := errors.New("boom")
++		if err := appendToPackage(path, func(w *zip.Writer) error {
++			e, err := w.Create("partial")
++			if err != nil {
++				return err
++			}
++			_, _ = e.Write([]byte("partial"))
++			return wantErr
++		}); !errors.Is(err, wantErr) {
++			t.Fatalf("got %v, want %v", err, wantErr)
++		}
++		after, _ := os.ReadFile(path)
++		if !bytes.Equal(before, after) {
++			t.Fatal("callback error modified the package")
++		}
++	})
 +}
 diff --git a/pkg/appstore/appstore_download.go b/pkg/appstore/appstore_download.go
-index 9b6b090..e39babc 100644
+index b44aa1c..c312ddd 100644
 --- a/pkg/appstore/appstore_download.go
 +++ b/pkg/appstore/appstore_download.go
-@@ -128,9 +128,19 @@ func (t *appstore) Download(input DownloadInput) (DownloadOutput, error) {
+@@ -123,54 +123,11 @@ func (t *appstore) Download(input DownloadInput) (DownloadOutput, error) {
+ 
+ 	tmpPath := fmt.Sprintf("%s.tmp", destination)
+ 
+-	var (
+-		artwork    []byte
+-		artworkErr error
+-		artworkCh  chan struct {
+-			data []byte
+-			err  error
+-		}
+-		cancelArtwork context.CancelFunc
+-	)
+-
+-	if t.authBackend != nil && item.ArtworkURL != "" {
+-		baseCtx := input.Context
+-		if baseCtx == nil {
+-			baseCtx = context.Background()
+-		}
+-
+-		var artCtx context.Context
+-		artCtx, cancelArtwork = context.WithCancel(baseCtx)
+-		artworkCh = make(chan struct {
+-			data []byte
+-			err  error
+-		}, 1)
+-
+-		go func() {
+-			data, fetchErr := t.downloadArtwork(artCtx, item.ArtworkURL)
+-			artworkCh <- struct {
+-				data []byte
+-				err  error
+-			}{data: data, err: fetchErr}
+-		}()
+-	}
+-
+-	abortArtwork := func() {
+-		if cancelArtwork != nil {
+-			cancelArtwork()
+-			<-artworkCh
+-		}
+-	}
+-
+ 	if err := t.downloadFile(input.Context, item.URL, tmpPath, input.Progress); err != nil {
+-		abortArtwork()
+-
+ 		return DownloadOutput{}, fmt.Errorf("failed to download file: %w", err)
+ 	}
+ 
+ 	if err := t.validatePackagePlatform(tmpPath, resolvedPlatform); err != nil {
+-		abortArtwork()
+-
+ 		if removeErr := t.os.Remove(tmpPath); removeErr != nil {
+ 			err = errors.Join(err, fmt.Errorf("failed to remove invalid package: %w", removeErr))
+ 		}
+@@ -178,21 +135,27 @@ func (t *appstore) Download(input DownloadInput) (DownloadOutput, error) {
  		return DownloadOutput{}, fmt.Errorf("failed to validate package platform: %w", err)
  	}
  
--	artwork, err := t.downloadArtwork(input.Context, item.ArtworkURL)
--	if err != nil {
--		return DownloadOutput{}, fmt.Errorf("failed to download artwork: %w", err)
+-	if artworkCh != nil {
+-		res := <-artworkCh
+-
+-		cancelArtwork()
 +	var artwork []byte // skipped redundant artwork fetch for faster install
++	applySinfs := input.ApplySinfs || len(item.Sinfs) > 0
 +	// The package is extended where it is, not written a second time (11 s for 1 GB on the phone).
-+	err = t.extendPackage(item, input.Account, tmpPath, artwork)
++	err = t.extendPackageWithSinfs(item, input.Account, tmpPath, artwork, applySinfs)
 +	if err == nil {
 +		if err := t.os.Rename(tmpPath, destination); err != nil {
 +			return DownloadOutput{}, fmt.Errorf("failed to move file: %w", err)
 +		}
-+
-+		return DownloadOutput{DestinationPath: destination, Sinfs: item.Sinfs}, nil
-+	}
-+
+ 
+-		artwork, artworkErr = res.data, res.err
+-	} else {
+-		artwork, artworkErr = t.downloadArtwork(input.Context, item.ArtworkURL)
++		return DownloadOutput{
++			DestinationPath: destination,
++			Sinfs:           item.Sinfs,
++			SinfsApplied:    applySinfs,
++		}, nil
+ 	}
+ 
+-	if artworkErr != nil {
+-		return DownloadOutput{}, fmt.Errorf("failed to download artwork: %w", artworkErr)
 +	if !errors.Is(err, errAppendUnsupported) {
 +		return DownloadOutput{}, fmt.Errorf("failed to extend package: %w", err)
  	}
  
- 	if err := t.applyPatches(item, input.Account, tmpPath, destination, artwork); err != nil {
-@@ -463,6 +473,23 @@ func (t *appstore) applyPatches(item downloadItemResult, acc Account, src, dst s
+-	if err := t.applyPatchesWithSinfs(item, input.Account, tmpPath, destination, artwork, input.ApplySinfs); err != nil {
++	if err := t.applyPatchesWithSinfs(item, input.Account, tmpPath, destination, artwork, applySinfs); err != nil {
+ 		return DownloadOutput{}, fmt.Errorf("failed to apply patches: %w", err)
+ 	}
+ 
+@@ -203,7 +166,7 @@ func (t *appstore) Download(input DownloadInput) (DownloadOutput, error) {
+ 	return DownloadOutput{
+ 		DestinationPath: destination,
+ 		Sinfs:           item.Sinfs,
+-		SinfsApplied:    input.ApplySinfs,
++		SinfsApplied:    applySinfs,
+ 	}, nil
+ }
+ 
+@@ -493,7 +456,7 @@ func (t *appstore) isDirectory(path string) (bool, error) {
+ }
+ 
+ func (t *appstore) applyPatches(item downloadItemResult, acc Account, src, dst string, artwork []byte) error {
+-	return t.applyPatchesWithSinfs(item, acc, src, dst, artwork, false)
++	return t.applyPatchesWithSinfs(item, acc, src, dst, artwork, len(item.Sinfs) > 0)
+ }
+ 
+ //nolint:nonamedreturns // Deferred close errors must propagate to callers.
+@@ -534,6 +497,27 @@ func (t *appstore) applyPatchesWithSinfs(item downloadItemResult, acc Account, s
  		return fmt.Errorf("failed to replicate zip: %w", err)
  	}
  
-+	return t.addPackageFiles(item, acc, srcZip, dstZip, artwork)
++	return t.addPackageFiles(item, acc, srcZip, dstZip, artwork, applySinfs)
 +}
 +
 +func (t *appstore) extendPackage(item downloadItemResult, acc Account, path string, artwork []byte) error {
++	return t.extendPackageWithSinfs(item, acc, path, artwork, len(item.Sinfs) > 0)
++}
++
++func (t *appstore) extendPackageWithSinfs(item downloadItemResult, acc Account, path string, artwork []byte, applySinfs bool) error {
 +	source, err := zip.OpenReader(path)
 +	if err != nil {
 +		return fmt.Errorf("failed to open zip reader: %w", err)
@@ -408,16 +622,16 @@ index 9b6b090..e39babc 100644
 +	defer source.Close()
 +
 +	return appendToPackage(path, func(writer *zip.Writer) error {
-+		return t.addPackageFiles(item, acc, source, writer, artwork)
++		return t.addPackageFiles(item, acc, source, writer, artwork, applySinfs)
 +	})
 +}
 +
 +// addPackageFiles writes what the store sent beside the package: its metadata and the license.
-+func (t *appstore) addPackageFiles(item downloadItemResult, acc Account, srcZip *zip.ReadCloser, dstZip *zip.Writer, artwork []byte) error {
++func (t *appstore) addPackageFiles(item downloadItemResult, acc Account, srcZip *zip.ReadCloser, dstZip *zip.Writer, artwork []byte, applySinfs bool) error {
  	if len(artwork) != 0 {
  		file, err := dstZip.Create("iTunesArtwork")
  		if err != nil {
-@@ -474,11 +501,34 @@ func (t *appstore) applyPatches(item downloadItemResult, acc Account, src, dst s
+@@ -545,7 +529,7 @@ func (t *appstore) applyPatchesWithSinfs(item downloadItemResult, acc Account, s
  		}
  	}
  
@@ -426,33 +640,6 @@ index 9b6b090..e39babc 100644
  	if err != nil {
  		return fmt.Errorf("failed to write metadata: %w", err)
  	}
- 
-+	if len(item.Sinfs) > 0 {
-+		bundleName, err := t.readBundleName(srcZip)
-+		if err != nil {
-+			return fmt.Errorf("failed to read bundle name for inline sinf: %w", err)
-+		}
-+		manifest, err := t.readManifestPlist(srcZip)
-+		if err != nil {
-+			return fmt.Errorf("failed to read manifest plist for inline sinf: %w", err)
-+		}
-+		info, err := t.readInfoPlist(srcZip)
-+		if err != nil {
-+			return fmt.Errorf("failed to read info plist for inline sinf: %w", err)
-+		}
-+		if manifest != nil {
-+			err = t.replicateSinfFromManifest(*manifest, dstZip, item.Sinfs, bundleName)
-+		} else {
-+			err = t.replicateSinfFromInfo(*info, dstZip, item.Sinfs, bundleName)
-+		}
-+		if err != nil {
-+			return fmt.Errorf("failed to inject inline sinf: %w", err)
-+		}
-+	}
-+
- 	return nil
- }
- 
 diff --git a/pkg/appstore/appstore_download_parallel.go b/pkg/appstore/appstore_download_parallel.go
 index 676b190..0d72804 100644
 --- a/pkg/appstore/appstore_download_parallel.go
@@ -497,10 +684,10 @@ index 4851219..c0fdd5b 100644
  				zipFile := zip.NewWriter(tmpFile)
 diff --git a/pkg/appstore/appstore_extend_package_test.go b/pkg/appstore/appstore_extend_package_test.go
 new file mode 100644
-index 0000000..b0a9d31
+index 0000000..9a6b83f
 --- /dev/null
 +++ b/pkg/appstore/appstore_extend_package_test.go
-@@ -0,0 +1,56 @@
+@@ -0,0 +1,96 @@
 +package appstore
 +
 +import (
@@ -510,7 +697,9 @@ index 0000000..b0a9d31
 +	"os"
 +	"testing"
 +
++	"github.com/majd/ipatool/v2/pkg/http"
 +	"github.com/majd/ipatool/v2/pkg/util/operatingsystem"
++	"go.uber.org/mock/gomock"
 +	"howett.net/plist"
 +)
 +
@@ -539,6 +728,7 @@ index 0000000..b0a9d31
 +		for _, f := range r.File {
 +			rc, _ := f.Open()
 +			b, err := io.ReadAll(rc)
++			_ = rc.Close()
 +			if err != nil {
 +				t.Fatal(err)
 +			}
@@ -555,13 +745,50 @@ index 0000000..b0a9d31
 +			t.Fatalf("%s differs", n)
 +		}
 +	}
++
++	// ReplicateSinf is a no-op when SINF is already injected inline.
++	if err := store.ReplicateSinf(ReplicateSinfInput{PackagePath: path, Sinfs: []Sinf{{ID: 1, Data: []byte("license")}}}); err != nil {
++		t.Fatal(err)
++	}
++	c := read(path)
++	if len(c) != len(b) {
++		t.Fatalf("ReplicateSinf altered injected package: %d vs %d files", len(c), len(b))
++	}
 +	_ = os.Remove(path)
 +}
++
++func TestStaticStorefrontSeedPreservesDynamicFallback(t *testing.T) {
++	ctrl := gomock.NewController(t)
++	defer ctrl.Finish()
++
++	bags := http.NewMockClient[storefrontBagResult](ctrl)
++	lists := http.NewMockClient[[]byte](ctrl)
++
++	store := NewAppStore(Args{}).(*appstore)
++	store.storefrontBagClient = bags
++	store.storefrontClient = lists
++
++	// Known storefront resolves locally without network calls.
++	bags.EXPECT().Send(gomock.Any()).Times(0)
++	lists.EXPECT().Send(gomock.Any()).Times(0)
++
++	code, err := store.countryCodeFromStoreFront("143480-1,34")
++	if err != nil || code != "TR" {
++		t.Fatalf("known storefront = (%q, %v), want (\"TR\", nil)", code, err)
++	}
++
++	// Unknown storefront falls back to dynamic bag discovery.
++	bags.EXPECT().Send(gomock.Any()).Return(scopedStorefrontBag("987654", "ZZ"), nil).Times(1)
++	code, err = store.countryCodeFromStoreFront("987654-1,34")
++	if err != nil || code != "ZZ" {
++		t.Fatalf("unknown storefront = (%q, %v), want (\"ZZ\", nil)", code, err)
++	}
++}
 diff --git a/pkg/appstore/appstore_replicate_sinf.go b/pkg/appstore/appstore_replicate_sinf.go
-index de60f06..c1430f1 100644
+index f334ce2..05f8944 100644
 --- a/pkg/appstore/appstore_replicate_sinf.go
 +++ b/pkg/appstore/appstore_replicate_sinf.go
-@@ -25,7 +25,24 @@ type ReplicateSinfInput struct {
+@@ -26,7 +26,27 @@ type ReplicateSinfInput struct {
  	PackagePath string
  }
  
@@ -571,26 +798,37 @@ index de60f06..c1430f1 100644
 +		return false
 +	}
 +	defer r.Close()
++
 +	for _, f := range r.File {
 +		if strings.HasSuffix(strings.ToLower(f.Name), ".sinf") && f.UncompressedSize64 > 0 {
 +			return true
 +		}
 +	}
++
 +	return false
 +}
 +
  func (t *appstore) ReplicateSinf(input ReplicateSinfInput) error {
-+	if len(input.Sinfs) == 0 || hasInjectedSinf(input.PackagePath) {
++	if len(input.Sinfs) > 0 && hasInjectedSinf(input.PackagePath) {
 +		return nil
 +	}
++
  	tmpPath := fmt.Sprintf("%s.tmp", input.PackagePath)
  	if err := t.writeReplicatedZip(input, tmpPath); err != nil {
  		return err
 diff --git a/pkg/appstore/storefront.go b/pkg/appstore/storefront.go
-index 6172a4c..31e1372 100644
+index 6172a4c..b35bf19 100644
 --- a/pkg/appstore/storefront.go
 +++ b/pkg/appstore/storefront.go
-@@ -32,11 +32,49 @@ type storefrontBagResult struct {
+@@ -3,6 +3,7 @@ package appstore
+ import (
+ 	"errors"
+ 	"fmt"
++	"maps"
+ 	gohttp "net/http"
+ 	"net/url"
+ 	"strconv"
+@@ -32,6 +33,42 @@ type storefrontBagResult struct {
  
  type storefrontMapping struct{ id, country string }
  
@@ -626,17 +864,10 @@ index 6172a4c..31e1372 100644
 +	"143620": "MA", "143621": "RW", "143622": "ZM", "143624": "XK",
 +}
 +
++func cloneStaticStorefrontCountryCodes() map[string]string {
++	return maps.Clone(staticStorefrontCountryCodes)
++}
++
  func (t *appstore) countryCodeFromStoreFront(storeFront string) (string, error) {
  	if !validStorefrontIdentifier(storefrontIdentifier(storeFront)) {
  		return "", storefrontMappingError(storeFront)
- 	}
- 
-+	// (hakios) known storefront -> resolved locally, no network: the storefront / bag lookups are flaky on the port's
-+	// cellular path
-+	if countryCode := staticStorefrontCountryCodes[storefrontIdentifier(storeFront)]; countryCode != "" {
-+		return countryCode, nil
-+	}
-+
- 	mapping, err := t.discoverStorefront(storeFront, "")
- 	if err != nil {
- 		return "", err

@@ -4,11 +4,11 @@
 #   -> $OBJ/system-extra/usr/local/bin/ipatool (darwin/tools/mkimage26.py SYSTEM_EXTRA: the system image's /usr/local/bin)
 #
 # Sources (fetched):
-#   ipatool  https://github.com/majd/ipatool at 3b02b4c (MIT), with ipatool-3b02b4c.patch: the password from standard
-#            input (--password-stdin; never on a command line, which ps shows), a fixed storefront map, one connection
-#            per host and longer timeouts for the cellular link
-#   Unicorn  2.1.4 (GPL-2.0), with ipatool's tools/patches/unicorn-ios.patch, built for an ARM64 guest: the official
-#            iOS release builds an x86-only Unicorn, but ipatool 2.8's sign-in (anisette) runs ARM64 code
+#   ipatool  https://github.com/majd/ipatool at 6a06ec4 (v2.8.3, MIT), with ipatool-6a06ec4.patch: the password from standard
+#            input (--password-stdin; never on a command line, which ps shows), a seeded storefront map with dynamic
+#            fallback, in-place SINF/metadata append, and longer timeouts for the cellular link
+#   Unicorn  2.1.4 (GPL-2.0), with ipatool's tools/patches/unicorn-ios.patch, built for an ARM64 guest (matching
+#            upstream tools/build-ios.sh since 7631460): ipatool 2.8's sign-in (anisette) runs ARM64 code
 #   Go modules  at the versions of ipatool's go.sum
 # Signed ad hoc as a platform binary with ipatool's entitlements + dynamic-codesigning (Unicorn's JIT).
 set -euo pipefail
@@ -20,7 +20,7 @@ ext_need llvm sdk ldid git curl go cmake ninja patch python3
 case $(go env GOVERSION) in go1.26.8) ;; *) echo "  (Go $(go env GOVERSION); the phone's build used go1.26.8: same code, maybe not byte for byte)";; esac
 W=${IPATOOL_BUILD:-$EXT/ipatool}      # (IPATOOL_BUILD: another build folder; its path ends up in the binary)
 mkdir -p "$W" "$OBJ/system-extra/usr/local/bin"
-EXT_GIT_HISTORY=1 ext_git https://github.com/majd/ipatool.git 3b02b4c55576562f2a55284cda9db9a4411d3067 "$W/src" "$HERE/ipatool-3b02b4c.patch"
+EXT_GIT_HISTORY=1 ext_git https://github.com/majd/ipatool.git 6a06ec4f3238f63b127b6bea27fc1af35348582e "$W/src" "$HERE/ipatool-6a06ec4.patch"
 ext_file https://github.com/unicorn-engine/unicorn/archive/refs/tags/2.1.4.tar.gz \
 	ea8863f095a0136388694e5a6063afd9bb7650e30243dd6251af59c5ce5601f4 "$EXT/unicorn-2.1.4.tar.gz"
 rm -rf "$W/unicorn-2.1.4" "$W/uc-build"
@@ -44,7 +44,7 @@ cmake --build "$W/uc-build" --parallel "$(nproc)" > "$W/ninja.log" 2>&1 || { gre
 OUT=$OBJ/system-extra/usr/local/bin/ipatool
 (cd "$W/src" && CGO_ENABLED=1 GOOS=ios GOARCH=arm64 CC="$W/clang" \
 	CGO_LDFLAGS="-Wl,-force_load,$W/uc-build/libunicorn.a -Wl,-export_dynamic" \
-	go build -trimpath -ldflags="-X github.com/majd/ipatool/v2/cmd.version=2.8.1-hakios" -o "$OUT" .) || ext_die "go build failed"
+	go build -trimpath -ldflags="-X github.com/majd/ipatool/v2/cmd.version=2.8.3-hakios" -o "$OUT" .) || ext_die "go build failed"
 python3 - "$W/src/resources/ios-entitlements.plist" "$W/ents.plist" <<'PY'
 import plistlib, sys
 d = plistlib.load(open(sys.argv[1], 'rb')); d['dynamic-codesigning'] = True
