@@ -1041,7 +1041,7 @@ static void
 stall_watch(const struct channel *ch)
 {
 	uint64_t now, ns = 0;
-	char line[360];
+	char line[480];
 
 	if (ch->next == ch->done) {
 		if (!stall.said) {
@@ -1267,7 +1267,7 @@ void hakios_ipa55_crash_rings(void);
 void
 hakios_ipa55_crash_rings(void)
 {
-	char line[360];
+	char line[480];
 
 	if (!ready || !IS_V55) {
 		return;
