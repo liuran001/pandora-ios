@@ -29,7 +29,6 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <mach/mach.h>
-#include <servers/bootstrap.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -210,6 +209,9 @@ boot_arg_is_1(const char *name)
 	}
 	return false;
 }
+
+extern kern_return_t bootstrap_look_up(mach_port_t bootstrap, const char *name, mach_port_t *port);       /* (no header in the iOS SDK) */
+#define BOOTSTRAP_UNKNOWN_SERVICE       1102
 
 static kern_return_t
 hakios_look_up(mach_port_t bootstrap, const char *name, mach_port_t *port)
