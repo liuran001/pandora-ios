@@ -27,6 +27,7 @@ struct hakios_nas_state {
 struct hakios_nas_track {
 	uint8_t subscription;   /* 0 the first SIM (the client is not bound), 1 the second */
 	bool info_reads, legacy_reads, nr_up, nr_offered;
+	bool nr_off;            /* 5G switched off (4G only): a cell that offers it is still LTE */
 	unsigned nr_missing, nr_not_offered, shown;
 	uint8_t last_cs, last_ps;
 };

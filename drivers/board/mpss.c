@@ -12164,6 +12164,7 @@ cellular_rat_apply(void)
 {
 	int want = cellular_rat;
 
+	nas.track.nr_off = nas_sim2.track.nr_off = want == RAT_4G_ONLY;
 	if (want < 0) {
 		cellular_rat = cellular_rat_applied = cellular_rat_default();
 		return;
@@ -12204,6 +12205,15 @@ cellular_rat_apply(void)
 	}
 	cellular_rat_applied = want;
 	rat_changed_at = now_us();
+	/*
+	 * (2026-12-24, upstream's #19) The modem keeps the kind of network it is on while the data session is up: a tester's stayed
+	 * until mobile data was switched off and on. So the session is ended here as that switch does, and cellular_mode_apply()
+	 * starts it again after WDS_RETRY_US, which leaves the modem time to change over. IMS has its own connection.
+	 */
+	if (wds_up || cellular_data) {
+		data_session_stop("another 4G/5G mode");
+		data_restart = data_wanted();
+	}
 }
 
 /* the network's word on us, asked every second for a minute after the 4G/5G choice changed, else every ten seconds */

@@ -363,7 +363,8 @@ hakios_nas_apply(struct hakios_nas_state *state, struct hakios_nas_track *track,
 	} else if (message == 0x20 && signal) {
 		track->legacy_reads = true;
 	}
-	if (signal && (track->nr_up || (track->nr_offered && radio == 8))) {
+	/* (2026-12-24, upstream's #19) with 4G only chosen an offer is not 5G; a leg that is really measured still is */
+	if (signal && (track->nr_up || (track->nr_offered && !track->nr_off && radio == 8))) {
 		radio = 12;
 	}
 	if (signal && level >= -150 && level <= -30) {

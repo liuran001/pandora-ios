@@ -263,6 +263,22 @@ no_radio_no_signal(void)
 	    state.dbm, state.radio_interface);
 }
 
+static void
+offered_but_switched_off(void)
+{
+	struct hakios_nas_state state;
+
+	registered_on_lte(&state);
+	for (unsigned i = 0; i < 4; i++) {
+		track.nr_off = i & 1;
+		APPLY(&state, 0x4d, { 0x4e, 1, { 1 } }, { 0x4f, 1, { 0 } });
+		APPLY(&state, 0x4f, LTE_90, NR_NONE);
+		CHECK(state.radio_interface == (i & 1 ? 8 : 12) && state.dbm == -90, "4G only %u: radio %u", i & 1, state.radio_interface);
+	}
+	APPLY(&state, 0x4f, LTE_90, NR_81);
+	CHECK(state.radio_interface == 12, "a leg that is there is shown (radio %u)", state.radio_interface);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -271,6 +287,7 @@ main(int argc, char **argv)
 		{ "long_name", long_name }, { "utf16_chinese", utf16_chinese }, { "utf16_ascii", utf16_ascii },
 		{ "utf16_control", utf16_control }, { "latin1_not_utf16", latin1_not_utf16 }, { "utf16_cut_whole", utf16_cut_whole },
 		{ "plmn_ucs2", plmn_ucs2 }, { "lte_stays_lte", lte_stays_lte }, { "offered_is_5g", offered_is_5g },
+		{ "offered_but_switched_off", offered_but_switched_off },
 		{ "measured_leg", measured_leg }, { "no_radio_no_signal", no_radio_no_signal },
 	};
 
