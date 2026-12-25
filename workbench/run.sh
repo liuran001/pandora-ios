@@ -151,6 +151,15 @@ run test_compat_policy "$HERE/test_compat_policy.c"
 run test_absinthe_nac "$HERE/test_absinthe_nac.c" "$HERE/../external/nac-sapd/absinthe_nac.c"
 run test_fairplay_pager "$HERE/test_fairplay_pager.c"
 run test_fpdec_crypto -DFUXI_FPDEC_LIBRARY_ONLY "$HERE/test_fpdec_crypto.c" "$HERE/../components/apple-id/src/fpdec.c"
+if [ -n "${FAIRPLAY_DECRYPT_REPO:-}" ]; then
+	echo "== fairplay_differential (C vs ${FAIRPLAY_DECRYPT_REPO})"
+	diff_sanitize=()
+	if [ "${#SANITIZE[@]}" -gt 0 ]; then diff_sanitize=(--sanitize); fi
+	python3 "$HERE/fairplay_differential.py" self-test --oracle-repo "$FAIRPLAY_DECRYPT_REPO" "${diff_sanitize[@]}" || failed=1
+elif [ "${FAIRPLAY_DIFF_REQUIRED:-0}" = 1 ]; then
+	echo "FAIRPLAY_DECRYPT_REPO is required for fairplay_differential" >&2
+	failed=1
+fi
 run test_anisetted_http "$HERE/test_anisetted_http.c"
 run services_port_test "$HERE/services_port_test.c"
 run storepriv_test "$HERE/storepriv_test.c"
