@@ -24,7 +24,7 @@
  *                not as done, and the names are those of 27.0 (24A437).
  *
  *   apple_h3=1   cloudd. Its requests are marked "HTTP/3 capable" and try QUIC first, which this phone's path does not
- *                carry (see disable_http3() in inject_store.c). The mark is taken off; TLS over TCP as ever.
+ *                carry (see disable_http3() in inject_store.m). The mark is taken off; TLS over TCP as ever.
  *                From: UniXNU 484b8a6c ios_auth_compat.m 1807-1921 (C2RequestOptions; its other half, an invented
  *                persona, is not needed here).
  *

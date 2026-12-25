@@ -102,7 +102,7 @@ $DYN -dynamiclib -install_name /hakios/lib/libhakios-camapp.dylib -framework Cor
 # (libhakios-statusbar.dylib, in every application, also names an uncaught exception on the console: darwin/userland/uncaught.c,
 # and finds the pictures the firmware has for a P3 display alone: components/compat/p3_pictures.c)
 # the App Store's SAP (Mescal) signature, made by the host's sapd, and the storefront it answers with
-# (components/apple-id/src/inject_mescal.m and inject_store.c; root26-darwin.sh STOREFRONT=1 injects them into the store daemons)
+# (components/apple-id/src/inject_mescal.m and inject_store.m; root26-darwin.sh STOREFRONT=1 injects them into the store daemons)
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-mescal.dylib -framework Foundation -lobjc -fobjc-arc -o "$O/libhakios-mescal.dylib" "$RN/../components/apple-id/src/inject_mescal.m"
 # Apple's account/iCloud/APNs compatibility layer: keychain class, cdpd guard, cloudd HTTP/3 & header alignment,
 # loopback Anisette-v3 / BAA exemption, optional Mac NAC relay, and standalone APNs P12 identity
@@ -116,7 +116,7 @@ $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-applecompat.dyli
 	"$RN/../components/apple-id/src/fairplay_variant_compat.m"
 # (components/apple-id/src/inject_kc.c, 16.5's diagnostic for the same class, is not built any more: it writes what the sign-in
 # sends to a file and to a computer whose address is in its source)
-$DYN -fblocks -dynamiclib -install_name /hakios/lib/libhakios-store.dylib -framework CoreFoundation -lobjc -lc++abi -framework Foundation -o "$O/libhakios-store.dylib" "$RN/../components/apple-id/src/inject_store.c"
+$DYN -fblocks -dynamiclib -install_name /hakios/lib/libhakios-store.dylib -framework CoreFoundation -lobjc -lc++abi -framework Foundation -o "$O/libhakios-store.dylib" "$RN/../components/apple-id/src/inject_store.m"
 # (popsicle 2026-11-30) appleaccountd: silence the Apple Account "verification"/"sign in to iCloud" CFU prompts the
 # baked (unverifiable) iCloud account keeps posting -- the modal (CFUserNotification) and the lock-screen notification.
 # components/apple-id/src/inject_appleaccount.c; etc/inject.conf names it for appleaccountd.

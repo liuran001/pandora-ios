@@ -53,7 +53,7 @@ static void install_retry(void);        /* the 429 retry for the catalog (below,
 void
 hakios_say(NSString *format, ...)
 {
-	/* inject_store.c's line writer (named, to the console log); found by name, both are inserted libraries */
+	/* inject_store.m's line writer (named, to the console log); found by name, both are inserted libraries */
 	static void (*store_say)(const char *);
 	va_list ap;
 
@@ -1174,7 +1174,7 @@ static int auth_diag_lines;
 {
 	_thread = NSThread.currentThread;
 	_modes = @[ NSRunLoop.currentRunLoop.currentMode ?: NSDefaultRunLoopMode ];
-	[self attempt];   /* concurrency is gated at the task-resume hook in inject_store.c (covers all sessions) */
+	[self attempt];   /* concurrency is gated at the task-resume hook in inject_store.m (covers all sessions) */
 }
 
 - (void)attempt

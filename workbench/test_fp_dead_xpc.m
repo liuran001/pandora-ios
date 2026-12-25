@@ -11,9 +11,19 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
-#include <xpc/xpc.h>
 
 #include "../components/apple-id/src/fp_dead_xpc.h"
+
+#ifndef HAKIOS_FP_DEAD_XPC_HAS_SDK_HEADER
+extern xpc_object_t xpc_dictionary_create(const char *const *keys, xpc_object_t *values, size_t count);
+extern xpc_object_t xpc_connection_send_message_with_reply_sync(xpc_connection_t connection, xpc_object_t message);
+extern void xpc_connection_send_message_with_reply(xpc_connection_t connection, xpc_object_t message,
+    dispatch_queue_t targetq, xpc_handler_t handler);
+extern void xpc_connection_activate(xpc_connection_t connection);
+extern void xpc_connection_suspend(xpc_connection_t connection);
+extern const struct _xpc_dictionary_s _xpc_error_connection_invalid;
+#define XPC_ERROR_CONNECTION_INVALID (&_xpc_error_connection_invalid)
+#endif
 
 @protocol RWTestDeadProto
 - (void)ping:(void (^)(NSString *))reply;

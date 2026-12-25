@@ -119,6 +119,7 @@
  *     memory signals says nothing at all about the usual way a replacement of ours kills a daemon.
  */
 #include <CoreFoundation/CoreFoundation.h>
+#import <Foundation/Foundation.h>
 #include <mach/mach.h>
 #include <mach/thread_act.h>
 #include <mach-o/dyld.h>
@@ -1373,7 +1374,6 @@ new_fileentry_pathname(id self, SEL cmd)
  * says the file it maps: that file is the clear text already. If none of them fires, JetEngine is on the
  * C API (JSEvaluateScript) instead.
  */
-extern void *NSTemporaryDirectory(void);
 
 static void
 dump_js(id source, id url, const char *via)
@@ -3748,7 +3748,8 @@ new_result_data(id self, SEL cmd)
 }
 
 static void (*old_sess_create)(id, SEL, id, unsigned long long, id, id, id);
-static void new_sess_create(id self, SEL cmd, id r, unsigned long long sp, id a, id h1, id h2)
+static __thread int t_in_sess_create;
+static void new_sess_create_impl(id self, SEL cmd, id r, unsigned long long sp, id a, id h1, id h2)
 {
 	const char *on = knob("HAKIOS_JS_SWAP");
 	char ub[2048] = "";
@@ -8681,6 +8682,15 @@ static void (*old_accounts_ids_props)(id, SEL, void *, void *, void *);
 static void (*old_cached_accounts_ids)(id, SEL, void *, void *);
 static void (*old_accounts_type_options)(id, SEL, void *, void *, void *);
 static void (*old_visible_accounts_ids)(id, SEL, void *, void *);
+
+/* Blocks follow the stable runtime ABI: invoke is the fourth pointer-sized field. */
+struct block_layout {
+	void *isa;
+	int flags;
+	int reserved;
+	void (*invoke)(struct block_layout *, ...);
+	struct block_descriptor *descriptor;
+};
 
 /* a block is called the way the runtime calls it: through the invoke in its own layout */
 static void

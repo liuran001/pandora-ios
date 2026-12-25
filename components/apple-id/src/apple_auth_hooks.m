@@ -4122,7 +4122,7 @@ hook_ams_sess_resp(id self, SEL _cmd, id session, id task, id response, id compl
 }
 
 /* Guard bootstrap_look_up3 against dead com.apple.fairplayd* in Preferences/accountsd/amsengagementd
- * (processes that do not run inject_store.c's hook_no_fairplayd). */
+ * (processes that do not run inject_store.m's hook_no_fairplayd). */
 typedef void (*hakios_mshook_fn)(void *, void *, void **);
 typedef kern_return_t (*hakios_bs_lookup3_fn)(mach_port_t, const char *, mach_port_t *, pid_t,
     const unsigned char *, uint64_t);
@@ -4628,7 +4628,7 @@ install_ams_store_hooks(void)
 		cnt += hakios_swizzle_method("AMSURLProtocolHandler", "shouldEnableReversePushForTask:",
 		    false, (IMP)hook_ams_should_rp_no, (IMP *)&orig_ams_should_rp) ? 1 : 0;
 	}
-	/* Only replace AMSUserAgent._sharedComponentFairPlayDeviceType in procs inject_store.c doesn't hook */
+	/* Only replace AMSUserAgent._sharedComponentFairPlayDeviceType in procs inject_store.m doesn't hook */
 	if ((g_is_preferences || g_is_accountsd || strcmp(g_proc, "itunesstored") == 0 ||
 	     strcmp(g_proc, "amsengagementd") == 0) && objc_getClass("AMSUserAgent") != Nil) {
 		cnt += hakios_swizzle_method("AMSUserAgent", "_sharedComponentFairPlayDeviceType",

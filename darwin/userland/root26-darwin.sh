@@ -718,7 +718,7 @@ fi
 # wifid: Wallet's Wi-Fi passes answered as none without passd, which never answers here and held auto-join (components/wifi/inject_wifid.c, 12-08)
 echo "/hakios/lib/libhakios-wifid.dylib wifid" >> $T/etc/inject.conf
 # STOREFRONT=1: the App Store's SAP (Mescal) signature from the host's sapd, and a storefront answered, so the
-# storefront-token request is signed and amp-api returns the catalog (components/apple-id/src/inject_store.c, inject_mescal.m).
+# storefront-token request is signed and amp-api returns the catalog (components/apple-id/src/inject_store.m, inject_mescal.m).
 # STORE_FROM_VAR=1 puts the store library in /var instead, with a copy of it in var.skel so it is always
 # there at the first exec. /var is writable and kept across runs, so the library can be replaced over SSH
 # between two launches of the App Store -- a change to it then costs a rebuild of one dylib and a kill, not

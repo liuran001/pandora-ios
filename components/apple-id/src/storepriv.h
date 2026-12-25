@@ -3,7 +3,7 @@
  * them (workbench/storepriv_test.c):
  *
  *   - one session cookie of the store as one line, between installerd (which reads ipatool's jar) and storekitd
- *     (components/apple-id/src/inject_store.c, boot-arg store_session=1);
+ *     (components/apple-id/src/inject_store.m, boot-arg store_session=1);
  *   - a text for the log with the account's name and number taken out.
  *
  * Neither ever prints anything.
