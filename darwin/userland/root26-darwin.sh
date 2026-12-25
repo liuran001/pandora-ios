@@ -322,6 +322,10 @@ python3 "$RN/../components/opengl/fat-arm64.py" "$T/lib/libvulkan_freedreno.dyli
 # this root are more than the 64 MB the loader takes (issue #20)
 if [ "${BUNDLE_IPATOOL:-0}" != 0 ] && [ -f "$OBJ/system-extra/usr/local/bin/ipatool" ]; then
 	install -m 0755 "$OBJ/system-extra/usr/local/bin/ipatool" "$T/bin/ipatool"
+else
+	# (12-26) ... or as a file of its own: installerd looks in /hakios/bin first, so a newer one copied to /var/hakios/bin is taken
+	# before the system image's without writing that image again; while there is none the link leads nowhere and the image's is used
+	ln -sfn /var/hakios/bin/ipatool "$T/bin/ipatool"
 fi
 
 # mkjobs.py looks for the cryptexes beside the root filesystem, as ios165/ has them
