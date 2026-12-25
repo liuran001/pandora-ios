@@ -1256,6 +1256,7 @@ set_property_data(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t
  * give is silence. Said when it starts and stops, with how much came.
  */
 static int mic = -1;
+static pthread_mutex_t mic_lock = PTHREAD_MUTEX_INITIALIZER;    /* the descriptor is not closed under a read of the I/O thread, which never waits for it */
 static UInt64 mic_frames, mic_heard, mic_short;
 static UInt64 mic_first;                /* the frames asked for before the first samples came (said at the stop) */
 static int mic_peak;
@@ -1279,17 +1280,25 @@ codec_close(void)
 		say("hakios: audio: the microphone's first samples were %llu.%02llu s after the input started\n",
 		    mic_first / HAKIOS_AUDIO_RATE, mic_first % HAKIOS_AUDIO_RATE * 100 / HAKIOS_AUDIO_RATE);
 	}
+	pthread_mutex_lock(&mic_lock);
 	if (mic >= 0) {
 		close(mic);
 	}
 	mic = -1;
+	pthread_mutex_unlock(&mic_lock);
 }
 
 static void
 codec_read_mono(int16_t *samples, UInt32 frames)
 {
-	ssize_t got = mic >= 0 ? read(mic, samples, (size_t)frames * 2) : -1;
-	UInt32 have = got > 0 ? (UInt32)got / 2 : 0;
+	ssize_t got = -1;
+	UInt32 have;
+
+	if (pthread_mutex_trylock(&mic_lock) == 0) {
+		got = mic >= 0 ? read(mic, samples, (size_t)frames * 2) : -1;
+		pthread_mutex_unlock(&mic_lock);
+	}
+	have = got > 0 ? (UInt32)got / 2 : 0;
 
 	/* (said when the input stops: this is the I/O thread, which must not wait on the log) */
 	if (have > 0 && mic_heard == 0) {
