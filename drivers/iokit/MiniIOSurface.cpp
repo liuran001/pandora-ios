@@ -607,14 +607,17 @@ MiniIOSurfaceCost(uint32_t * made, uint64_t * making, uint32_t * freed, uint64_t
 	gSurfaceMaking = gSurfaceFreeing = 0;
 }
 
-/* The values changed: a new seed, and how much room a client needs to fetch them. */
+/*
+ * The values changed: a new seed, and how much room a client needs to fetch them. No values are an empty dictionary, not nothing:
+ * IOSurfaceCopyAllValues gave NULL for one, which backboardd and cameracaptured do not expect (iola1999/hackios-xnu-kernel 12a0a6f).
+ */
 void
 MiniIOSurface::updateValuesState(void)
 {
 	struct minisurf_shared * sh = shared();
 	uint32_t size = 0;
 
-	if (values != NULL && values->getCount() != 0) {
+	if (values != NULL) {
 		OSSerialize * s = OSSerialize::binaryWithCapacity(4096);
 		if (s != NULL) {
 			if (values->serialize(s)) {
@@ -1104,6 +1107,7 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 	sh->pixelSizeCasting = (uint8_t) dictNumber(props, "IOSurfacePixelSizeCastingAllowed", 1);
 	sh->displayable = 1;
 	sh->sysMemOnly = (uint8_t) dictNumber(props, "IOSurfaceSysMemOnly", 0);
+	s->updateValuesState();
 	IOLockUnlock(gSurfaceLock);
 
 	*error = kIOReturnSuccess;
@@ -2258,7 +2262,7 @@ IOSurfaceRootUserClient::methodCopyValue(IOExternalMethodArguments * args, const
 
 		header[1] = ref->surface->shared()->valuesSeed;
 		ret = kIOReturnSuccess;
-		if (value != NULL && (key[0] != 0 || ref->surface->values->getCount() != 0)) {
+		if (value != NULL) {
 			s = OSSerialize::binaryWithCapacity(4096);
 			if (s == NULL || !value->serialize(s)) {
 				ret = kIOReturnNoMemory;
