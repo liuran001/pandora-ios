@@ -1,0 +1,104 @@
+Turnip: the short passes of a compositor, applied after mesa-submit-failures.patch as two more bits of boot-arg tu_gen8=MASK (or
+TU_GEN8_FIXES=MASK in one process). Without them the decisions and the command stream are the old ones.
+  64   the autotuner: a multisampled attachment that is not stored goes to GMEM; passes of fewer than five draws are weighed when GMEM
+       could win; a draw that reads its attachments counts what it reads; a pass is known by the shape of its transient images, which
+       are new objects in every frame. (Its author measured 2.0 ms against 4.5-5.0 ms for a 4-sample pass on an Adreno 840 tablet.)
+       yzddmr6/onepluspad-2pro-macos f28ed30, userland/metal/mesa/0007 (after Droid-VM/UniXNU 527b8b7 and Thxsry/unixnu-elden 07f5582)
+  128  the tiles outside of the render area are left out, as passes with a density map do already. The same, 0008.
+Mesa's own code: MIT.
+
+diff --git a/src/freedreno/vulkan/tu_autotune.cc b/src/freedreno/vulkan/tu_autotune.cc
+index 27edb51..acc9d4e 100644
+--- a/src/freedreno/vulkan/tu_autotune.cc
++++ b/src/freedreno/vulkan/tu_autotune.cc
+@@ -827,8 +827,16 @@ tu_autotune::rp_key::rp_key(const struct tu_render_pass *pass,
+       *ptr++ = framebuffer->layers;
+ 
+       for (unsigned i = 0; i < pass->attachment_count; i++) {
++         /* (hakios) A transient image is made anew each frame: what its pass is known by is its shape. */
++         const struct tu_image *image = cmd->state.attachments[i]->image;
++         const bool transient = (tu_gen8_fixes & TU_GEN8_COMPOSITOR_PASSES) &&
++                                (image->vk.usage & VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT);
++
+          packed_att_properties props = {
+-            .iova = cmd->state.attachments[i]->image->iova + cmd->state.attachments[i]->view.offset,
++            .iova = (transient ? BITFIELD64_BIT(63) | (uint64_t) image->vk.format << 32 |
++                                    (uint64_t) image->vk.extent.width << 16 | image->vk.extent.height
++                               : image->iova) +
++                    cmd->state.attachments[i]->view.offset,
+             .load = pass->attachments[i].load,
+             .store = pass->attachments[i].store,
+             .load_stencil = pass->attachments[i].load_stencil,
+@@ -1789,6 +1797,17 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
+    if (pass->has_fdm)
+       return render_mode::GMEM;
+ 
++   /* (hakios) A multisampled attachment that is resolved but not stored never leaves GMEM, while SYSMEM writes every sample and reads
++    * them back.
++    */
++   if (tu_gen8_fixes & TU_GEN8_COMPOSITOR_PASSES) {
++      for (uint32_t i = 0; i < pass->attachment_count; i++) {
++         const struct tu_render_pass_attachment *att = &pass->attachments[i];
++         if (att->samples > 1 && !att->store && !att->store_stencil)
++            return render_mode::GMEM;
++      }
++   }
++
+    /* SYSMEM is always a safe default mode when we can't fully engage the autotuner. From testing, we know that for an
+     * incorrect decision towards SYSMEM tends to be far less impactful than an incorrect decision towards GMEM, which
+     * can cause significant performance issues.
+@@ -1815,7 +1834,14 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
+     *
+     * Note: If we detect a small RP to be latency sensitive, we enable the autotuner for it anyway.
+     */
+-   bool ignore_small_rp = !config.test(mod_flag::TUNE_SMALL) && rp_state->drawcall_count < 5 &&
++   /* (hakios) A compositor's passes are all this small. Those that could win in GMEM, by bandwidth_algo's own inequality with every
++    * draw covering the pass once, are worth tuning.
++    */
++   const uint64_t draw_bandwidth = rp_state->drawcall_bandwidth_per_sample_sum;
++   const bool may_prefer_gmem = (tu_gen8_fixes & TU_GEN8_COMPOSITOR_PASSES) && rp_state->drawcall_count > 0 &&
++                                (pass->sysmem_bandwidth_per_pixel + draw_bandwidth) * 10 >
++                                   uint64_t(pass->gmem_bandwidth_per_pixel) * 11 + draw_bandwidth;
++   bool ignore_small_rp = !config.test(mod_flag::TUNE_SMALL) && rp_state->drawcall_count < 5 && !may_prefer_gmem &&
+                           (!latency_info || !latency_info->seen_latency_spike);
+ 
+    if (!enabled || simultaneous_use || ignore_small_rp)
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+index 391d71c..3f56292 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -3976,6 +3976,8 @@ tu_cmd_render_tiles(struct tu_cmd_buffer *cmd,
+                      continue;
+                } else {
+                   tu_calc_bin_visibility(cmd, tile, fdm_offsets);
++                  if ((tu_gen8_fixes & TU_GEN8_SKIP_TILES) && !tile->visible_views)
++                     continue;
+                   tu_identity_frag_area(cmd, tile);
+                }
+ 
+@@ -8433,6 +8435,12 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
+    rp->drawcall_bandwidth_per_sample_sum +=
+       cmd->state.bandwidth.color_bandwidth_per_sample;
+ 
++   /* (hakios) A shader that reads the attachments back moves them once more. */
++   if ((tu_gen8_fixes & TU_GEN8_COMPOSITOR_PASSES) && cmd->state.shaders[MESA_SHADER_FRAGMENT] &&
++       cmd->state.shaders[MESA_SHADER_FRAGMENT]->fs.dynamic_input_attachments_used)
++      rp->drawcall_bandwidth_per_sample_sum +=
++         cmd->state.bandwidth.color_bandwidth_per_sample;
++
+    /* add depth memory bandwidth cost */
+    const uint32_t depth_bandwidth = cmd->state.bandwidth.depth_cpp_per_sample;
+    if (cmd->vk.dynamic_graphics_state.ds.depth.write_enable)
+diff --git a/src/freedreno/vulkan/tu_util.h b/src/freedreno/vulkan/tu_util.h
+index 209e0fd..bfae6b2 100644
+--- a/src/freedreno/vulkan/tu_util.h
++++ b/src/freedreno/vulkan/tu_util.h
+@@ -493,6 +493,8 @@ enum tu_gen8_fix {
+    TU_GEN8_LINEAR_GMEM_SWAP = 1 << 3,    /* a linear BGRA target is read from GMEM without its swap */
+    TU_GEN8_WHOLE_SUBMITS = 1 << 4,       /* a kernel submission ends where a command buffer does */
+    TU_GEN8_DYNAMIC_FEEDBACK = 1 << 5,    /* a feedback loop turned on in the middle of a dynamic rendering is acted on */
++   TU_GEN8_COMPOSITOR_PASSES = 1 << 6,   /* the autotuner weighs short passes, and knows those with transient images again */
++   TU_GEN8_SKIP_TILES = 1 << 7,          /* tiles outside of the render area are not loaded, drawn or stored */
+ };
+ 
+ extern uint32_t tu_gen8_fixes;
