@@ -129,11 +129,15 @@ if [ "$DARWIN_LLD" = 0 ]; then
 else
 	LD_FLAGS=("-Wl,-fixup_chains")
 fi
+# fpdec.c is C11 (void * conversions and goto-scoped declarations are not C++). Link its object with the ObjC++ daemon.
+FPDEC_OBJ=$D/fpdec-${ARCH_FLAG}.o
+"$XNU_CC" -std=c11 -x c $IOS_CFLAGS -DFUXI_FPDEC_LIBRARY_ONLY -I"$SRC_DIR" \
+	-c "$SRC_DIR/fpdec.c" -o "$FPDEC_OBJ"
 "$XNU_CXX" -std=c++20 -fobjc-arc $IOS_CFLAGS "${LD_FLAGS[@]}" \
 	-I"$SRC_DIR" -I"$AA_SRC/include" -I"$AA_GEN_INC" -I"$MBED_SRC/include" \
-	-DAPPLE_AUTH_STATIC_DEFINE \
+	-DAPPLE_AUTH_STATIC_DEFINE -DFUXI_FPDEC_LIBRARY_ONLY \
 	-framework Foundation -framework Security -framework SystemConfiguration \
-	"$SRC_DIR/hakios_anisetted.mm" "$AA_LIB" "$MBED_BLD/library/libmbedcrypto.a" \
+	"$SRC_DIR/hakios_anisetted.mm" "$FPDEC_OBJ" "$AA_LIB" "$MBED_BLD/library/libmbedcrypto.a" \
 	-lc++ -o "$OUT_BIN"
 pac_strip "$OUT_BIN"
 "$LDID" -S"$SRC_DIR/hakios-anisetted.entitlements" "$OUT_BIN"

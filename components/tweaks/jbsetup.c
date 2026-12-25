@@ -25,6 +25,7 @@
  *                      components/power/battery_page.m) and, only with the boot-arg awdl=1, wifip2pd, which the
  *                      system image's jobs leave out (userland/userland/mkjobs.py: its DENY word "wifi"), so that
  *                      nothing could ever start it and AirDrop never asked for its interface.
+ *   jbsetup boot-arg WORD  exit 0 when WORD is a complete boot argument, 1 otherwise (used by service launchers).
  *   jbsetup boot       both, then stays: every 20 s it looks whether TweakInject or LaunchDaemons changed
  *                      (a package installed or removed by Sileo) and does again what changed -- the list for
  *                      the next boot, and the daemons now (one whose plist went is removed from launchd).
@@ -968,6 +969,9 @@ submit_one(const char *path)
 	if (strstr(path, "dropbear") != NULL && !boot_arg("ssh=1")) {
 		return 0;
 	}
+	if (strstr(path, "nac-sapd") != NULL && !boot_arg("apple_nac_local=1")) {
+		return 0;
+	}
 	if (strstr(path, "anisetted") != NULL) {
 		struct stat st;
 
@@ -1041,8 +1045,11 @@ main(int argc, char **argv)
 	if (strcmp(what, "job") == 0 && argc == 3) {
 		return submit_one(argv[2]);
 	}
+	if (strcmp(what, "boot-arg") == 0 && argc == 3) {
+		return boot_arg(argv[2]) ? 0 : 1;
+	}
 	if (strcmp(what, "programs") != 0 && strcmp(what, "daemons") != 0 && strcmp(what, "boot") != 0) {
-		fprintf(stderr, "usage: jbsetup programs|daemons|boot|job PLIST\n");
+		fprintf(stderr, "usage: jbsetup programs|daemons|boot|job PLIST|boot-arg WORD\n");
 		return 2;
 	}
 	if (safe_mode()) {

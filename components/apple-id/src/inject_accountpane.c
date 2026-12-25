@@ -7,44 +7,15 @@
  * controllers drop the CFU/repair specifier by name, so the cell disappears. Logs every account-ish cell
  * it sees (Preferences' stderr/console IS captured) so the exact title/identifier is visible to refine.
  */
+#include <CoreFoundation/CoreFoundation.h>
+#include <dispatch/dispatch.h>
 #include <objc/runtime.h>
 #include <objc/message.h>
 #include <stdarg.h>
-#include <stdbool.h>
 #include <stdio.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <sys/sysctl.h>
-
-static bool
-apple_auth_active(void)
-{
-	struct stat st;
-	char args[1024] = { 0 };
-	size_t len = sizeof(args) - 1;
-
-	if (lstat("/private/var/db/hakios-auth/disable_auth_compat", &st) == 0) {
-		return false;
-	}
-	if (lstat("/private/var/db/hakios-auth/enable_auth_compat", &st) == 0) {
-		return true;
-	}
-	if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) == 0) {
-		const char *keys[2] = { "apple_auth", "apple_icloud" };
-		for (int i = 0; i < 2; i++) {
-			size_t klen = strlen(keys[i]);
-			for (const char *p = args; (p = strstr(p, keys[i])) != NULL; p += klen) {
-				if ((p == args || p[-1] == ' ' || p[-1] == '\t') && p[klen] == '=' && p[klen + 1] == '1' &&
-				    (p[klen + 2] == '\0' || p[klen + 2] == ' ' || p[klen + 2] == '\t')) {
-					return true;
-				}
-			}
-		}
-	}
-	return false;
-}
 
 static void
 say(const char *fmt, ...)
@@ -93,6 +64,245 @@ is_cfu_cell(id spec)
 	return 0;
 }
 
+/* Local UI only: no request or server-bound header is changed here. */
+static id
+nsstr(const char *utf8)
+{
+	return ((id (*)(id, SEL, const char *))objc_msgSend)((id)objc_getClass("NSString"),
+	    sel_registerName("stringWithUTF8String:"), utf8);
+}
+
+static const char *
+utf8_of(id s)
+{
+	if (s == NULL) {
+		return NULL;
+	}
+	return ((const char *(*)(id, SEL))objc_msgSend)(s, sel_registerName("UTF8String"));
+}
+
+static id
+rewrite_this_mac_label(id s)
+{
+	const char *u;
+
+	if (s == NULL || CFStringGetLength((CFStringRef)s) > 48) {
+		return NULL;
+	}
+	u = utf8_of(s);
+	if (u == NULL) {
+		return NULL;
+	}
+	if (strstr(u, "\xe6\xad\xa4 MacBook") != NULL || strstr(u, "\xe6\xad\xa4MacBook") != NULL) {
+		return nsstr("\xe6\xad\xa4 iPhone");
+	}
+	if (strstr(u, "This MacBook") != NULL) {
+		return nsstr("This iPhone");
+	}
+	return NULL;
+}
+
+static char kThisIphoneCellKey;
+
+static id
+iphone_symbol_image(void)
+{
+	Class uiImg = objc_getClass("UIImage");
+	Class symCfg = objc_getClass("UIImageSymbolConfiguration");
+	id img = NULL;
+
+	if (uiImg == NULL) {
+		return NULL;
+	}
+	if (symCfg != NULL) {
+		id cfg = ((id (*)(id, SEL, double, long))objc_msgSend)((id)symCfg,
+		    sel_registerName("configurationWithPointSize:weight:"), 24.0, 4L);
+		if (cfg != NULL) {
+			img = ((id (*)(id, SEL, id, id))objc_msgSend)((id)uiImg,
+			    sel_registerName("systemImageNamed:withConfiguration:"), nsstr("iphone"), cfg);
+		}
+	}
+	if (img == NULL) {
+		img = ((id (*)(id, SEL, id))objc_msgSend)((id)uiImg, sel_registerName("systemImageNamed:"), nsstr("iphone"));
+	}
+	if (img != NULL) {
+		img = ((id (*)(id, SEL, long))objc_msgSend)(img, sel_registerName("imageWithRenderingMode:"), 2L);
+	}
+	return img;
+}
+
+static id
+label_tint_color(void)
+{
+	Class uiColor = objc_getClass("UIColor");
+	return uiColor != NULL
+	    ? ((id (*)(id, SEL))objc_msgSend)((id)uiColor, sel_registerName("labelColor")) : NULL;
+}
+
+static id
+find_enclosing_cell(id view)
+{
+	Class tblCell = objc_getClass("UITableViewCell");
+	Class colCell = objc_getClass("UICollectionViewCell");
+	id cur = view;
+
+	for (int depth = 0; cur != NULL && depth < 10; depth++) {
+		if ((tblCell != NULL && ((BOOL (*)(id, SEL, Class))objc_msgSend)(cur, sel_registerName("isKindOfClass:"), tblCell)) ||
+		    (colCell != NULL && ((BOOL (*)(id, SEL, Class))objc_msgSend)(cur, sel_registerName("isKindOfClass:"), colCell))) {
+			return cur;
+		}
+		cur = msg(cur, "superview");
+	}
+	return NULL;
+}
+
+static int
+is_view_inside_content_view(id view, id cell)
+{
+	id cv = msg(cell, "contentView");
+	id cur = view;
+
+	if (cv == NULL) {
+		return 1;
+	}
+	for (int depth = 0; cur != NULL && depth < 10; depth++) {
+		if (cur == cv) {
+			return 1;
+		}
+		if (cur == cell) {
+			return 0;
+		}
+		cur = msg(cur, "superview");
+	}
+	return 0;
+}
+
+static void (*old_imageview_set_image)(id, SEL, id);
+
+static void
+apply_iphone_icon_in_subtree(id root, id cell, int depth)
+{
+	Class imgViewCls;
+	id subs;
+	unsigned long n, i;
+
+	if (root == NULL || depth > 6) {
+		return;
+	}
+	imgViewCls = objc_getClass("UIImageView");
+	if (imgViewCls != NULL && ((BOOL (*)(id, SEL, Class))objc_msgSend)(root, sel_registerName("isKindOfClass:"), imgViewCls)) {
+		if (is_view_inside_content_view(root, cell)) {
+			id icon = iphone_symbol_image();
+			if (icon != NULL) {
+				id tint = label_tint_color();
+				if (tint != NULL) {
+					((void (*)(id, SEL, id))objc_msgSend)(root, sel_registerName("setTintColor:"), tint);
+				}
+				((void (*)(id, SEL, long))objc_msgSend)(root, sel_registerName("setContentMode:"), 1L);
+				if (old_imageview_set_image != NULL) {
+					old_imageview_set_image(root, sel_registerName("setImage:"), icon);
+				} else {
+					((void (*)(id, SEL, id))objc_msgSend)(root, sel_registerName("setImage:"), icon);
+				}
+			}
+		}
+		return;
+	}
+	subs = msg(root, "subviews");
+	if (subs == NULL) {
+		return;
+	}
+	n = ((unsigned long (*)(id, SEL))objc_msgSend)(subs, sel_registerName("count"));
+	for (i = 0; i < n; i++) {
+		id sub = ((id (*)(id, SEL, unsigned long))objc_msgSend)(subs, sel_registerName("objectAtIndex:"), i);
+		apply_iphone_icon_in_subtree(sub, cell, depth + 1);
+	}
+}
+
+static void
+mark_and_patch_cell_from_label(id label)
+{
+	id cell = find_enclosing_cell(label);
+	id cv;
+
+	if (cell == NULL) {
+		return;
+	}
+	objc_setAssociatedObject(cell, &kThisIphoneCellKey, nsstr("1"), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+	cv = msg(cell, "contentView");
+	apply_iphone_icon_in_subtree(cv != NULL ? cv : cell, cell, 0);
+}
+
+static void
+new_imageview_set_image(id self, SEL _cmd, id image)
+{
+	if (image != NULL && self != NULL) {
+		id cell = find_enclosing_cell(self);
+		if (cell != NULL && objc_getAssociatedObject(cell, &kThisIphoneCellKey) != NULL &&
+		    is_view_inside_content_view(self, cell)) {
+			id icon = iphone_symbol_image();
+			if (icon != NULL) {
+				id tint = label_tint_color();
+				if (tint != NULL) {
+					((void (*)(id, SEL, id))objc_msgSend)(self, sel_registerName("setTintColor:"), tint);
+				}
+				((void (*)(id, SEL, long))objc_msgSend)(self, sel_registerName("setContentMode:"), 1L);
+				image = icon;
+			}
+		}
+	}
+	old_imageview_set_image(self, _cmd, image);
+}
+
+static void
+patch_this_device_specifier(id spec)
+{
+	id keys[2] = { nsstr("cellSubtitleText"), nsstr("value") };
+	int matched = 0;
+
+	for (int k = 0; k < 2; k++) {
+		id val = ((id (*)(id, SEL, id))objc_msgSend)(spec, sel_registerName("propertyForKey:"), keys[k]);
+		if (val != NULL && ((BOOL (*)(id, SEL, Class))objc_msgSend)(val, sel_registerName("isKindOfClass:"), objc_getClass("NSString"))) {
+			id rep = rewrite_this_mac_label(val);
+			if (rep != NULL) {
+				((void (*)(id, SEL, id, id))objc_msgSend)(spec, sel_registerName("setProperty:forKey:"), rep, keys[k]);
+				matched = 1;
+			}
+		}
+	}
+	if (matched) {
+		id icon = iphone_symbol_image();
+		if (icon != NULL) {
+			((void (*)(id, SEL, id, id))objc_msgSend)(spec, sel_registerName("setProperty:forKey:"), icon, nsstr("iconImage"));
+			((void (*)(id, SEL, id))objc_msgSend)(spec, sel_registerName("removePropertyForKey:"), nsstr("lazy-iconURL"));
+		}
+	}
+}
+
+static void (*old_label_set_text)(id, SEL, id);
+static void
+new_label_set_text(id self, SEL _cmd, id text)
+{
+	int matched = 0;
+
+	if (text != NULL) {
+		id rep = rewrite_this_mac_label(text);
+		if (rep != NULL) {
+			text = rep;
+			matched = 1;
+		}
+	}
+	old_label_set_text(self, _cmd, text);
+	if (matched && self != NULL) {
+		mark_and_patch_cell_from_label(self);
+		CFRetain((CFTypeRef)self);
+		dispatch_async(dispatch_get_main_queue(), ^{
+			mark_and_patch_cell_from_label(self);
+			CFRelease((CFTypeRef)self);
+		});
+	}
+}
+
 static id (*old_specifiers)(id, SEL);
 static id
 new_specifiers(id self, SEL _cmd)
@@ -120,6 +330,7 @@ new_specifiers(id self, SEL _cmd)
 			removed++;
 			continue;
 		}
+		patch_this_device_specifier(spec);
 		if (nm != NULL && (strstr(nm, "Account") != NULL || strstr(nm, "Apple") != NULL || strstr(nm, "iCloud") != NULL || strstr(nm, "Update") != NULL)) {
 			say("hakios: accountpane: %s: cell \"%s\" (kept)\n", cls, nm);
 		}
@@ -138,22 +349,30 @@ hakios_accountpane_init(void)
 	Class pslc;
 	Method m;
 
-	if (apple_auth_active()) {
-		say("hakios: accountpane: apple_auth/apple_icloud active, leaving Settings account rows untouched\n");
-		return;
-	}
 	pslc = objc_getClass("PSListController");
-
-	if (pslc == NULL) {
-		say("hakios: accountpane: no PSListController\n");
-		return;
+	if (pslc != NULL) {
+		m = class_getInstanceMethod(pslc, sel_registerName("specifiers"));
+		if (m != NULL) {
+			old_specifiers = (id (*)(id, SEL))method_getImplementation(m);
+			method_setImplementation(m, (IMP)new_specifiers);
+			say("hakios: accountpane: hooked -[PSListController specifiers]\n");
+		}
 	}
-	m = class_getInstanceMethod(pslc, sel_registerName("specifiers"));
-	if (m != NULL) {
-		old_specifiers = (id (*)(id, SEL))method_getImplementation(m);
-		method_setImplementation(m, (IMP)new_specifiers);
-		say("hakios: accountpane: hooked -[PSListController specifiers]\n");
-	} else {
-		say("hakios: accountpane: no -specifiers method\n");
+
+	Class uilabel = objc_getClass("UILabel");
+	if (uilabel != NULL) {
+		m = class_getInstanceMethod(uilabel, sel_registerName("setText:"));
+		if (m != NULL) {
+			old_label_set_text = (void (*)(id, SEL, id))method_getImplementation(m);
+			method_setImplementation(m, (IMP)new_label_set_text);
+		}
+	}
+	Class uiimgview = objc_getClass("UIImageView");
+	if (uiimgview != NULL) {
+		m = class_getInstanceMethod(uiimgview, sel_registerName("setImage:"));
+		if (m != NULL) {
+			old_imageview_set_image = (void (*)(id, SEL, id))method_getImplementation(m);
+			method_setImplementation(m, (IMP)new_imageview_set_image);
+		}
 	}
 }

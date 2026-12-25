@@ -37,6 +37,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <mach/mach.h>
+#include <mach/bootstrap.h>
 #include <mach-o/dyld.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -54,7 +55,27 @@
 #include <time.h>
 #include <unistd.h>
 
+/* The iPhoneOS16.5 SDK used by the isolated Linux build has no xpc/xpc.h. These are the only
+ * public libSystem XPC ABI declarations used by the FairPlay IPC guard below. */
+typedef void *xpc_object_t;
+typedef void *xpc_connection_t;
+typedef void *xpc_endpoint_t;
+typedef void (^xpc_handler_t)(xpc_object_t event);
+extern xpc_connection_t xpc_connection_create(const char *name, dispatch_queue_t targetq);
+extern xpc_endpoint_t xpc_endpoint_create(xpc_connection_t connection);
+extern xpc_connection_t xpc_connection_create_from_endpoint(xpc_endpoint_t endpoint);
+extern void xpc_connection_set_target_queue(xpc_connection_t connection, dispatch_queue_t targetq);
+extern void xpc_connection_set_event_handler(xpc_connection_t connection, xpc_handler_t handler);
+extern void xpc_connection_cancel(xpc_connection_t connection);
+extern void xpc_connection_resume(xpc_connection_t connection);
+extern xpc_connection_t xpc_connection_create_mach_service(const char *name,
+    dispatch_queue_t targetq, uint64_t flags);
+extern kern_return_t bootstrap_look_up(mach_port_t bp, const char *name, mach_port_t *sp);
+extern kern_return_t bootstrap_look_up2(mach_port_t bp, const char *name, mach_port_t *sp,
+    pid_t pid, uint64_t flags);
+
 #include "hakios_anisette_util.h"
+#include "compat_policy.h"
 
 #define HAKIOS_AUTH_RETRY_TTL_MS    5000LL
 #define HAKIOS_AUTH_ANISETTE_TTL_MS 2000LL
@@ -71,15 +92,29 @@
 static char g_proc[64] = "";
 static bool g_disabled = false;
 static bool g_icloud_on = false;
+static bool g_auth_master_on = false;
+static bool g_nac_local_on = false;
 static bool g_apns_on = false;
 static bool g_is_akd = false;
 static bool g_is_apsd = false;
 static bool g_is_cloudd = false;
+static bool g_cloudd_persona_on = false;
+static bool g_is_passwords = false;
 static bool g_is_preferences = false;
 static bool g_is_accountsd = false;
 static bool g_is_store_proc = false;
+static bool g_is_fp_guard_only = false;
+static bool g_fp_guard_on = false;
+static bool g_fp_active = false;
+static bool g_passd_active = false;
+static bool g_ne_vpn_on = false;
 static bool g_is_icloud_auth_client = false;
 static bool g_needs_kc_interpose = false;
+static bool g_store_variant_b_on = false;
+static bool g_installd_fp_on = false;
+
+void hakios_install_store_variant_b(void);
+void hakios_install_installd_fp(void);
 
 static int64_t
 hakios_monotonic_ms(void)
@@ -138,6 +173,23 @@ hakios_boot_arg_one(const char *key)
 	}
 	for (const char *p = args; (p = strstr(p, key)) != NULL; p += klen) {
 		if ((p == args || p[-1] == ' ' || p[-1] == '\t') && p[klen] == '=' && p[klen + 1] == '1' &&
+		    (p[klen + 2] == '\0' || p[klen + 2] == ' ' || p[klen + 2] == '\t')) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool
+hakios_boot_arg_zero(const char *key)
+{
+	char args[1024] = { 0 };
+	size_t len = sizeof(args) - 1u, klen = strlen(key);
+	if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) != 0) {
+		return false;
+	}
+	for (const char *p = args; (p = strstr(p, key)) != NULL; p += klen) {
+		if ((p == args || p[-1] == ' ' || p[-1] == '\t') && p[klen] == '=' && p[klen + 1] == '0' &&
 		    (p[klen + 2] == '\0' || p[klen + 2] == ' ' || p[klen + 2] == '\t')) {
 			return true;
 		}
@@ -1684,6 +1736,12 @@ static pthread_mutex_t g_nac_cb_mu = PTHREAD_MUTEX_INITIALIZER;
 static int64_t g_nac_cb_open_until_ms = 0LL;
 static uint32_t g_nac_cb_fails = 0u;
 static uint64_t g_nac_req_seq = 0ULL;
+static pthread_mutex_t g_nac_local_health_mu = PTHREAD_MUTEX_INITIALIZER;
+static int64_t g_nac_local_health_cached_ms = 0LL;
+static bool g_nac_local_health_ready = false;
+
+static bool hakios_nac_local_allowed(bool relay_configured);
+static NSData *hakios_nac_sign_authkit(NSData *body);
 
 static void
 hakios_read_cached_nac_conf(hakios_nac_signer_conf_t *out)
@@ -1782,6 +1840,111 @@ hakios_nac_write_all(int fd, const void *buf, size_t len)
 		off += (size_t)nw;
 	}
 	return true;
+}
+
+/* Minimal HTTP/1.1 client for the optional unified daemon on 127.0.0.1:8099.
+ * The daemon closes every response; no chunked decoding, redirects, DNS, proxies, or NSURLSession recursion. */
+static NSData *
+hakios_nac_local_http(const char *method, const char *path, NSData *body, int timeout_ms, long *status_out)
+{
+	if (status_out != NULL) *status_out = 0L;
+	if (method == NULL || path == NULL || timeout_ms <= 0 ||
+	    body.length > HAKIOS_NAC_MAX_BODY_BYTES) return nil;
+	int fd = socket(AF_INET, SOCK_STREAM, 0);
+	if (fd < 0) return nil;
+	int one = 1;
+	(void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+	int flags = fcntl(fd, F_GETFL, 0);
+	if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) {
+		close(fd);
+		return nil;
+	}
+	struct sockaddr_in addr;
+	memset(&addr, 0, sizeof(addr));
+	addr.sin_len = sizeof(addr);
+	addr.sin_family = AF_INET;
+	addr.sin_port = htons(8099);
+	addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	int rc = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
+	if (rc != 0) {
+		if (errno != EINPROGRESS) { close(fd); return nil; }
+		struct pollfd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
+		int pr;
+		int connect_ms = timeout_ms < 2000 ? timeout_ms : 2000;
+		do { pr = poll(&pfd, 1, connect_ms); } while (pr < 0 && errno == EINTR);
+		int so_err = 0;
+		socklen_t so_len = sizeof(so_err);
+		if (pr <= 0 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &so_len) != 0 || so_err != 0) {
+			close(fd);
+			return nil;
+		}
+	}
+	if (fcntl(fd, F_SETFL, flags) != 0) { close(fd); return nil; }
+	struct timeval tv = { .tv_sec = timeout_ms / 1000, .tv_usec = (timeout_ms % 1000) * 1000 };
+	(void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+	(void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+	NSString *head = [NSString stringWithFormat:
+	    @"%s %s HTTP/1.1\r\nHost: 127.0.0.1:8099\r\nAccept: application/json\r\n"
+	    @"Connection: close\r\nContent-Type: application/octet-stream\r\nContent-Length: %lu\r\n\r\n",
+	    method, path, (unsigned long)body.length];
+	NSMutableData *request = [[head dataUsingEncoding:NSUTF8StringEncoding] mutableCopy];
+	if (request == nil) { close(fd); return nil; }
+	if (body.length > 0u) [request appendData:body];
+	if (!hakios_nac_write_all(fd, request.bytes, request.length)) { close(fd); return nil; }
+
+	NSMutableData *response = [NSMutableData dataWithCapacity:1024u];
+	uint8_t chunk[8192];
+	const size_t max_response = 128u * 1024u;
+	for (;;) {
+		ssize_t nr = read(fd, chunk, sizeof(chunk));
+		if (nr < 0 && errno == EINTR) continue;
+		if (nr < 0) { close(fd); return nil; }
+		if (nr == 0) break;
+		if (response.length + (NSUInteger)nr > max_response) { close(fd); return nil; }
+		[response appendBytes:chunk length:(NSUInteger)nr];
+	}
+	close(fd);
+	NSUInteger raw_len = response.length;
+	const uint8_t zero = 0;
+	[response appendBytes:&zero length:1u];
+	const char *wire = (const char *)response.bytes;
+	long status = 0L;
+	if (raw_len < 12u || sscanf(wire, "HTTP/%*s %ld", &status) != 1) return nil;
+	if (status_out != NULL) *status_out = status;
+	const uint8_t *bytes = (const uint8_t *)response.bytes;
+	for (NSUInteger i = 0u; i + 3u < raw_len; ++i) {
+		if (bytes[i] == '\r' && bytes[i + 1u] == '\n' && bytes[i + 2u] == '\r' && bytes[i + 3u] == '\n') {
+			NSUInteger start = i + 4u;
+			return [NSData dataWithBytes:bytes + start length:raw_len - start];
+		}
+	}
+	return nil;
+}
+
+static bool
+hakios_nac_local_allowed(bool relay_configured)
+{
+	if (relay_configured || (!g_nac_local_on && !g_auth_master_on)) return false;
+	bool health_ready = false;
+	if (g_nac_local_on) return rw_nac_local_route_allowed(relay_configured, true, g_auth_master_on, false);
+	int64_t now = hakios_monotonic_ms();
+	pthread_mutex_lock(&g_nac_local_health_mu);
+	if (g_nac_local_health_cached_ms != 0LL && now >= g_nac_local_health_cached_ms &&
+	    now - g_nac_local_health_cached_ms < 5000LL) {
+		health_ready = g_nac_local_health_ready;
+		pthread_mutex_unlock(&g_nac_local_health_mu);
+		return rw_nac_local_route_allowed(relay_configured, false, g_auth_master_on, health_ready);
+	}
+	pthread_mutex_unlock(&g_nac_local_health_mu);
+	long status = 0L;
+	(void)hakios_nac_local_http("GET", "/absinthe-healthz", nil, 250, &status);
+	health_ready = (status == 200L);
+	pthread_mutex_lock(&g_nac_local_health_mu);
+	g_nac_local_health_cached_ms = now;
+	g_nac_local_health_ready = health_ready;
+	pthread_mutex_unlock(&g_nac_local_health_mu);
+	return rw_nac_local_route_allowed(relay_configured, false, g_auth_master_on, health_ready);
 }
 
 static NSData *
@@ -1884,33 +2047,27 @@ hook_aa_absinthe_signer_sig(id self, SEL _cmd, NSData *data, void (^completion)(
 	hakios_nac_signer_conf_t conf;
 	hakios_read_cached_nac_conf(&conf);
 	size_t in_len = [data isKindOfClass:[NSData class]] ? (size_t)data.length : 0u;
+	bool local = hakios_nac_local_allowed(conf.bridge_enabled);
 	static int s_nac_seen = 0;
 	if (__atomic_add_fetch(&s_nac_seen, 1, __ATOMIC_RELAXED) <= 5) {
-		hakios_say("AAAbsintheSigner requested (%zu B, bridge=%d)", in_len, conf.bridge_enabled ? 1 : 0);
+		hakios_say("AAAbsintheSigner requested (%zu B, relay=%d local=%d)",
+		    in_len, conf.bridge_enabled ? 1 : 0, local ? 1 : 0);
 	}
 
-	if (conf.bridge_enabled && completion != nil &&
+	if ((conf.bridge_enabled || local) && completion != nil &&
 	    [data isKindOfClass:[NSData class]] && in_len > 0u && in_len <= HAKIOS_NAC_MAX_BODY_BYTES &&
 	    !hakios_nac_cb_is_open()) {
 		void (^cb)(NSData *, NSError *) = [completion copy];
 		NSData *bodyCopy = [data copy];
-		hakios_nac_signer_conf_t confCopy = conf;
+		bool diag = conf.diag_enabled;
 		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
 			@autoreleasepool {
-				NSData *outSig = hakios_nac_bridge_sign(&confCopy, bodyCopy);
-				if (outSig != nil) {
-					hakios_nac_cb_ok();
-					if (confCopy.diag_enabled) {
-						hakios_say("NAC relay sign OK (in=%zuB sig=%luB)", in_len, (unsigned long)outSig.length);
-					}
-					cb(outSig, nil);
-					return;
+				NSData *outSig = hakios_nac_sign_authkit(bodyCopy);
+				if (diag) {
+					hakios_say("NAC sign %s (in=%zuB sig=%luB)", outSig != nil ? "OK" : "unavailable",
+					    in_len, (unsigned long)outSig.length);
 				}
-				hakios_nac_cb_fail();
-				if (confCopy.diag_enabled) {
-					hakios_say("NAC relay unavailable -> skipping local Absinthe");
-				}
-				cb(nil, nil);
+				cb(outSig, nil);
 			}
 		});
 		return;
@@ -2068,7 +2225,7 @@ hakios_nac_bridge_is_configured(void)
 	if (!hakios_proc_wants_nac_hooks(g_proc)) return false;
 	hakios_nac_signer_conf_t conf;
 	hakios_read_cached_nac_conf(&conf);
-	return conf.bridge_enabled;
+	return conf.bridge_enabled || hakios_nac_local_allowed(conf.bridge_enabled);
 }
 
 static void (*orig_aa_absinthe_flow)(id, SEL, id, id, void (^)(NSDictionary *, NSError *));
@@ -2218,6 +2375,185 @@ hook_aa_ctx_appleid_hdrs(id self, SEL _cmd, id session, id task, id response,
 	});
 }
 
+/* iOS 27 AuthKit / RemoteUI compatibility. NAC relay remains explicit; the local signer is added
+ * by the nac-sapd module. No signature bytes or account data are logged. */
+static NSData *
+hakios_nac_sign_authkit(NSData *body)
+{
+	if (body == nil || body.length > HAKIOS_NAC_MAX_BODY_BYTES || hakios_nac_cb_is_open()) return nil;
+	hakios_nac_signer_conf_t conf;
+	hakios_read_cached_nac_conf(&conf);
+	NSData *sig = nil;
+	if (conf.bridge_enabled) {
+		/* An explicit Mac relay owns the decision: never silently fall through to another identity source. */
+		if (body.length > 0u) sig = hakios_nac_bridge_sign(&conf, body);
+	} else if (hakios_nac_local_allowed(conf.bridge_enabled)) {
+		long status = 0L;
+		sig = hakios_nac_local_http("POST", "/absinthe-sign", body, 20000, &status);
+		if (status != 200L || sig.length == 0u || sig.length > 16384u) sig = nil;
+	} else {
+		return nil;
+	}
+	if (sig != nil) hakios_nac_cb_ok();
+	else hakios_nac_cb_fail();
+	return sig;
+}
+
+static NSString *(*orig_ak_absinthe_req)(id, SEL, NSURLRequest *);
+static void (*orig_ak_absinthe_req_comp)(id, SEL, NSURLRequest *, void (^)(NSString *, NSError *));
+
+static NSString *
+hook_ak_absinthe_req(id self, SEL _cmd, NSURLRequest *req)
+{
+	(void)self;
+	(void)_cmd;
+	(void)orig_ak_absinthe_req;
+	NSData *body = req.HTTPBody.length > 0u ? [req.HTTPBody copy] : [NSData data];
+	NSData *sig = hakios_nac_sign_authkit(body);
+	return sig.length > 0u ? [sig base64EncodedStringWithOptions:0] : nil;
+}
+
+static void
+hook_ak_absinthe_req_comp(id self, SEL _cmd, NSURLRequest *req, void (^completion)(NSString *, NSError *))
+{
+	(void)self;
+	(void)_cmd;
+	(void)orig_ak_absinthe_req_comp;
+	if (completion == nil) return;
+	NSData *body = req.HTTPBody.length > 0u ? [req.HTTPBody copy] : [NSData data];
+	void (^cb)(NSString *, NSError *) = [completion copy];
+	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+		@autoreleasepool {
+			NSData *sig = hakios_nac_sign_authkit(body);
+			cb(sig.length > 0u ? [sig base64EncodedStringWithOptions:0] : nil, nil);
+		}
+	});
+}
+
+static void
+hakios_align_webview_request(NSMutableURLRequest *req)
+{
+	if (![req isKindOfClass:[NSMutableURLRequest class]] ||
+	    !hakios_is_icloud_https_url(req.URL)) {
+		return;
+	}
+	hakios_apply_gsa_identity_to_request(req, true);
+}
+
+static void (*orig_ak_srl_sign_comp)(id, SEL, NSMutableURLRequest *, void (^)(void));
+static void (*orig_ak_srl_sign_common)(id, SEL, NSMutableURLRequest *);
+
+static void
+hook_ak_srl_sign_comp(id self, SEL _cmd, NSMutableURLRequest *req, void (^completion)(void))
+{
+	void (*fn)(id, SEL, NSMutableURLRequest *, void (^)(void)) =
+	    __atomic_load_n(&orig_ak_srl_sign_comp, __ATOMIC_ACQUIRE);
+	if (fn != NULL) {
+		void (^cb)(void) = completion != nil ? [completion copy] : nil;
+		fn(self, _cmd, req, ^{
+			hakios_align_webview_request(req);
+			if (cb != nil) cb();
+		});
+		return;
+	}
+	hakios_align_webview_request(req);
+	if (completion != nil) completion();
+}
+
+static void
+hook_ak_srl_sign_common(id self, SEL _cmd, NSMutableURLRequest *req)
+{
+	void (*fn)(id, SEL, NSMutableURLRequest *) = __atomic_load_n(&orig_ak_srl_sign_common, __ATOMIC_ACQUIRE);
+	if (fn != NULL) fn(self, _cmd, req);
+	hakios_align_webview_request(req);
+}
+
+static void (*orig_ak_add_common_hdrs)(id, SEL);
+
+static void
+hook_ak_add_common_hdrs(id self, SEL _cmd)
+{
+	void (*fn)(id, SEL) = __atomic_load_n(&orig_ak_add_common_hdrs, __ATOMIC_ACQUIRE);
+	if (fn != NULL) fn(self, _cmd);
+	if ([self isKindOfClass:[NSMutableURLRequest class]]) {
+		hakios_align_webview_request((NSMutableURLRequest *)self);
+	}
+}
+
+static void (*orig_rui_load)(id, SEL, NSMutableURLRequest *);
+static void (*orig_rui_load_main)(id, SEL, NSMutableURLRequest *);
+static void (*orig_rui_load_main_public)(id, SEL, NSMutableURLRequest *);
+
+static void
+hook_rui_load(id self, SEL _cmd, NSMutableURLRequest *req)
+{
+	hakios_align_webview_request(req);
+	void (*fn)(id, SEL, NSMutableURLRequest *) = __atomic_load_n(&orig_rui_load, __ATOMIC_ACQUIRE);
+	if (fn != NULL) fn(self, _cmd, req);
+}
+
+static void
+hook_rui_load_main(id self, SEL _cmd, NSMutableURLRequest *req)
+{
+	hakios_align_webview_request(req);
+	void (*fn)(id, SEL, NSMutableURLRequest *) = __atomic_load_n(&orig_rui_load_main, __ATOMIC_ACQUIRE);
+	if (fn != NULL) fn(self, _cmd, req);
+}
+
+static void
+hook_rui_load_main_public(id self, SEL _cmd, NSMutableURLRequest *req)
+{
+	hakios_align_webview_request(req);
+	void (*fn)(id, SEL, NSMutableURLRequest *) =
+	    __atomic_load_n(&orig_rui_load_main_public, __ATOMIC_ACQUIRE);
+	if (fn != NULL) fn(self, _cmd, req);
+}
+
+static void (*orig_ak_session_headers)(id, SEL, id, id, id, void (^)(BOOL, NSDictionary *));
+
+static void
+hook_ak_session_headers(id self, SEL _cmd, id session, id task, id response,
+    void (^completion)(BOOL, NSDictionary *))
+{
+	void (*fn)(id, SEL, id, id, id, void (^)(BOOL, NSDictionary *)) =
+	    __atomic_load_n(&orig_ak_session_headers, __ATOMIC_ACQUIRE);
+	if (fn == NULL) {
+		if (completion != nil) completion(NO, nil);
+		return;
+	}
+	NSURL *url = nil;
+	if ([task respondsToSelector:@selector(currentRequest)]) {
+		url = ((NSURLRequest *)((id (*)(id, SEL))objc_msgSend)(task, @selector(currentRequest))).URL;
+	}
+	if (url == nil && [task respondsToSelector:@selector(originalRequest)]) {
+		url = ((NSURLRequest *)((id (*)(id, SEL))objc_msgSend)(task, @selector(originalRequest))).URL;
+	}
+	if (completion == nil || (!hakios_is_icloud_https_url(url) && !hakios_is_gsa_url(url))) {
+		fn(self, _cmd, session, task, response, completion);
+		return;
+	}
+	void (^cb)(BOOL, NSDictionary *) = [completion copy];
+	fn(self, _cmd, session, task, response, ^(BOOL retry, NSDictionary *headers) {
+		if (retry) {
+			NSDictionary *ani = hakios_fetch_anisette_headers();
+			NSString *ci = hakios_gsa_client_info(ani);
+			NSString *dev = hakios_gsa_device_id(ani);
+			if (ci.length > 0 && dev.length > 0) {
+				NSMutableDictionary *m = [headers isKindOfClass:[NSDictionary class]]
+				    ? [headers mutableCopy] : [NSMutableDictionary dictionaryWithCapacity:8];
+				hakios_dict_set_ci(m, @"X-MMe-Client-Info", ci);
+				hakios_dict_set_ci(m, @"X-Mme-Device-Id", dev);
+				hakios_dict_set_ci(m, @"Device-UDID", dev);
+				hakios_dict_set_ci(m, @"X-Apple-I-Provisioning-Device-Id", dev);
+				hakios_dict_set_ci(m, @"X-Apple-Device-Id", dev);
+				cb(retry, [m copy]);
+				return;
+			}
+		}
+		cb(retry, headers);
+	});
+}
+
 static void
 install_auth_hooks(void)
 {
@@ -2360,8 +2696,27 @@ install_auth_hooks(void)
 
 	(void)hakios_swizzle_method("AKAppleIDServerResourceLoadDelegate", "signRequest:",
 	    false, (IMP)hook_ak_sign_request, (IMP *)&orig_ak_sign_request);
+	(void)hakios_swizzle_method("AKAppleIDServerResourceLoadDelegate", "signRequest:withCompletionHandler:",
+	    false, (IMP)hook_ak_srl_sign_comp, (IMP *)&orig_ak_srl_sign_comp);
+	(void)hakios_swizzle_method("AKAppleIDServerResourceLoadDelegate", "signRequestWithCommonHeaders:",
+	    false, (IMP)hook_ak_srl_sign_common, (IMP *)&orig_ak_srl_sign_common);
+	(void)hakios_swizzle_method("AKAbsintheSigner", "signatureForURLRequest:",
+	    false, (IMP)hook_ak_absinthe_req, (IMP *)&orig_ak_absinthe_req);
+	(void)hakios_swizzle_method("AKAbsintheSigner", "signatureForURLRequest:completionHandler:",
+	    false, (IMP)hook_ak_absinthe_req_comp, (IMP *)&orig_ak_absinthe_req_comp);
+	(void)hakios_swizzle_method("RUIHTTPRequest", "loadRequest:",
+	    false, (IMP)hook_rui_load, (IMP *)&orig_rui_load);
+	(void)hakios_swizzle_method("RUIHTTPRequest", "_loadRequestMain:",
+	    false, (IMP)hook_rui_load_main, (IMP *)&orig_rui_load_main);
+	(void)hakios_swizzle_method("RUIHTTPRequest", "loadRequestOnMainThread:",
+	    false, (IMP)hook_rui_load_main_public, (IMP *)&orig_rui_load_main_public);
+	(void)hakios_swizzle_method("AKAppleIDSession",
+	    "URLSession:task:getAppleIDHeadersForResponse:completionHandler:", false,
+	    (IMP)hook_ak_session_headers, (IMP *)&orig_ak_session_headers);
 	(void)hakios_swizzle_method("NSMutableURLRequest", "ak_addAnisetteHeaders",
 	    false, (IMP)hook_ak_add_ani_hdrs, (IMP *)&orig_ak_add_ani_hdrs);
+	(void)hakios_swizzle_method("NSMutableURLRequest", "ak_addCommonHeaders",
+	    false, (IMP)hook_ak_add_common_hdrs, (IMP *)&orig_ak_add_common_hdrs);
 	(void)hakios_swizzle_method("NSMutableURLRequest", "ak_addAttestationDataHeaders",
 	    false, (IMP)hook_ak_add_att_hdrs, (IMP *)&orig_ak_add_att_hdrs);
 	(void)hakios_swizzle_method("NSMutableURLRequest", "ak_addClientInfoHeader",
@@ -2396,6 +2751,191 @@ install_auth_hooks(void)
 		(void)hakios_swizzle_method("AALoginAccountResponse", "_parseResponse:responseBody:",
 		    false, (IMP)hook_aa_login_acct_parse, (IMP *)&orig_aa_login_acct_parse);
 	}
+}
+
+/* Explicit local-NAC-only mode: no account, keychain, store, or WebView behavior is enabled as a side effect. */
+static void
+install_nac_only_hooks(void)
+{
+	if (!hakios_proc_wants_nac_hooks(g_proc)) return;
+	(void)hakios_swizzle_method("AAAbsintheSigner", "signatureForData:completion:",
+	    false, (IMP)hook_aa_absinthe_signer_sig, (IMP *)&orig_aa_absinthe_signer_sig);
+	(void)hakios_swizzle_method("AKAbsintheSigner", "signatureForURLRequest:",
+	    false, (IMP)hook_ak_absinthe_req, (IMP *)&orig_ak_absinthe_req);
+	(void)hakios_swizzle_method("AKAbsintheSigner", "signatureForURLRequest:completionHandler:",
+	    false, (IMP)hook_ak_absinthe_req_comp, (IMP *)&orig_ak_absinthe_req_comp);
+	(void)hakios_swizzle_method("AAURLSessionContext",
+	    "_additionalAbsintheHeadersForData:withFlowID:completion:", false,
+	    (IMP)hook_aa_absinthe_flow, (IMP *)&orig_aa_absinthe_flow);
+	(void)hakios_swizzle_method("AAURLSessionContext",
+	    "_additionalAbsintheHeadersForData:completion:", false,
+	    (IMP)hook_aa_absinthe_noflow, (IMP *)&orig_aa_absinthe_noflow);
+}
+
+/* cloudd dual-persona normalization (AppleAuthStoreCompat, 5f35c8e). Only the legacy
+ * synthetic group persona is changed; the real Personal persona is resolved once and cached. */
+#define HAKIOS_LEGACY_PERSONA "11111111-1111-4111-8111-000000000501"
+#define HAKIOS_PERSONAL_PERSONA_FALLBACK "FEEDEEEE-DDDD-CCCC-BBBB-0000000001F5"
+
+static pthread_mutex_t g_persona_mu = PTHREAD_MUTEX_INITIALIZER;
+static char g_persona_id[64] = "";
+static NSUInteger g_persona_type = 0u;
+static bool g_persona_resolved = false;
+static _Thread_local int t_in_persona_resolve = 0;
+
+static bool
+hakios_is_legacy_persona(const char *s)
+{
+	return s != NULL && strlen(s) == sizeof(HAKIOS_LEGACY_PERSONA) - 1u &&
+	       strcasecmp(s, HAKIOS_LEGACY_PERSONA) == 0;
+}
+
+static NSString *
+hakios_real_personal_persona(NSUInteger *type_out)
+{
+	pthread_mutex_lock(&g_persona_mu);
+	bool ready = g_persona_resolved;
+	char cached[64];
+	strlcpy(cached, g_persona_id, sizeof(cached));
+	NSUInteger cached_type = g_persona_type;
+	pthread_mutex_unlock(&g_persona_mu);
+	if (ready && cached[0] != '\0') {
+		if (type_out != NULL) *type_out = cached_type;
+		return [NSString stringWithUTF8String:cached];
+	}
+	if (t_in_persona_resolve > 0) {
+		if (type_out != NULL) *type_out = 1u;
+		return @HAKIOS_PERSONAL_PERSONA_FALLBACK;
+	}
+
+	t_in_persona_resolve++;
+	NSString *found = nil;
+	NSUInteger found_type = 0u;
+	Class ckp = objc_getClass("CKPersona");
+	if (ckp != Nil) {
+		SEL sels[2] = { sel_registerName("launchPersona"), sel_registerName("currentPersona") };
+		for (size_t i = 0; i < 2 && found == nil; i++) {
+			if (![ckp respondsToSelector:sels[i]]) continue;
+			id p = ((id (*)(id, SEL))objc_msgSend)(ckp, sels[i]);
+			SEL idSel = sel_registerName("identifier");
+			if (p == nil || ![p respondsToSelector:idSel]) continue;
+			SEL dsSel = sel_registerName("isDataSeparated");
+			if ([p respondsToSelector:dsSel] &&
+			    ((NSInteger (*)(id, SEL))objc_msgSend)(p, dsSel) == 1) continue;
+			id pid = ((id (*)(id, SEL))objc_msgSend)(p, idSel);
+			if ([pid isKindOfClass:[NSString class]] && !hakios_is_legacy_persona([pid UTF8String]) &&
+			    [pid length] > 0) {
+				found = (NSString *)pid;
+				SEL typeSel = sel_registerName("type");
+				if ([p respondsToSelector:typeSel]) {
+					found_type = ((NSUInteger (*)(id, SEL))objc_msgSend)(p, typeSel);
+				}
+			}
+		}
+	}
+	if (found == nil) {
+		Class um = objc_getClass("UMUserPersonaAttributes");
+		SEL attrSel = sel_registerName("personaAttributesForPersonaType:");
+		if (um != Nil && [um respondsToSelector:attrSel]) {
+			id attrs = ((id (*)(id, SEL, NSUInteger))objc_msgSend)(um, attrSel, 0u);
+			SEL uniqSel = sel_registerName("userPersonaUniqueString");
+			id pid = [attrs respondsToSelector:uniqSel]
+			    ? ((id (*)(id, SEL))objc_msgSend)(attrs, uniqSel) : nil;
+			if ([pid isKindOfClass:[NSString class]] && [pid length] > 0 &&
+			    !hakios_is_legacy_persona([pid UTF8String])) {
+				found = (NSString *)pid;
+			}
+		}
+	}
+	t_in_persona_resolve--;
+
+	const char *final_id = (found != nil && found.UTF8String != NULL && found.UTF8String[0] != '\0')
+	    ? found.UTF8String : HAKIOS_PERSONAL_PERSONA_FALLBACK;
+	if (found_type == 0u) found_type = 1u;
+	pthread_mutex_lock(&g_persona_mu);
+	if (!g_persona_resolved) {
+		strlcpy(g_persona_id, final_id, sizeof(g_persona_id));
+		g_persona_type = found_type;
+		g_persona_resolved = true;
+	}
+	strlcpy(cached, g_persona_id, sizeof(cached));
+	cached_type = g_persona_type;
+	pthread_mutex_unlock(&g_persona_mu);
+	if (type_out != NULL) *type_out = cached_type;
+	return [NSString stringWithUTF8String:cached];
+}
+
+static NSString *
+hakios_normalize_persona(id value, NSUInteger *type_out)
+{
+	if (!g_cloudd_persona_on || ![value isKindOfClass:[NSString class]] ||
+	    !hakios_is_legacy_persona([(NSString *)value UTF8String])) {
+		return value;
+	}
+	return hakios_real_personal_persona(type_out);
+}
+
+static id (*orig_ckp_with_id)(id, SEL, NSString *, NSError *__autoreleasing *);
+static id
+hook_ckp_with_id(id self, SEL _cmd, NSString *identifier, NSError *__autoreleasing *error)
+{
+	id (*fn)(id, SEL, NSString *, NSError *__autoreleasing *) =
+	    __atomic_load_n(&orig_ckp_with_id, __ATOMIC_ACQUIRE);
+	return fn != NULL ? fn(self, _cmd, hakios_normalize_persona(identifier, NULL), error) : nil;
+}
+
+typedef id (*hakios_ckp_init_fn_t)(__attribute__((ns_consumed)) id, SEL, NSString *, NSUInteger)
+    __attribute__((ns_returns_retained));
+static hakios_ckp_init_fn_t orig_ckp_init;
+__attribute__((ns_returns_retained)) static id
+hook_ckp_init(__attribute__((ns_consumed)) id self, SEL _cmd, NSString *identifier, NSUInteger type)
+{
+	NSUInteger resolved = 0u;
+	NSString *eff = hakios_normalize_persona(identifier, &resolved);
+	if (eff != identifier && type == 0u && resolved != 0u) type = resolved;
+	hakios_ckp_init_fn_t fn = __atomic_load_n(&orig_ckp_init, __ATOMIC_ACQUIRE);
+	return fn != NULL ? fn(self, _cmd, eff, type) : nil;
+}
+
+static id (*orig_um_attrs)(id, SEL, NSString *);
+static id
+hook_um_attrs(id self, SEL _cmd, NSString *identifier)
+{
+	id (*fn)(id, SEL, NSString *) = __atomic_load_n(&orig_um_attrs, __ATOMIC_ACQUIRE);
+	return fn != NULL ? fn(self, _cmd, hakios_normalize_persona(identifier, NULL)) : nil;
+}
+
+static id (*orig_um_attrs_err)(id, SEL, NSString *, NSError *__autoreleasing *);
+static id
+hook_um_attrs_err(id self, SEL _cmd, NSString *identifier, NSError *__autoreleasing *error)
+{
+	id (*fn)(id, SEL, NSString *, NSError *__autoreleasing *) =
+	    __atomic_load_n(&orig_um_attrs_err, __ATOMIC_ACQUIRE);
+	return fn != NULL ? fn(self, _cmd, hakios_normalize_persona(identifier, NULL), error) : nil;
+}
+
+static id (*orig_ckd_primary)(id, SEL, NSString *);
+static id
+hook_ckd_primary(id self, SEL _cmd, NSString *identifier)
+{
+	id (*fn)(id, SEL, NSString *) = __atomic_load_n(&orig_ckd_primary, __ATOMIC_ACQUIRE);
+	return fn != NULL ? fn(self, _cmd, hakios_normalize_persona(identifier, NULL)) : nil;
+}
+
+static void
+install_cloudd_persona_hooks(void)
+{
+	if (!g_is_cloudd || !g_cloudd_persona_on) return;
+	(void)hakios_swizzle_method("CKPersona", "personaWithIdentifier:error:", true,
+	    (IMP)hook_ckp_with_id, (IMP *)&orig_ckp_with_id);
+	(void)hakios_swizzle_method("CKPersona", "initWithIdentifier:type:", false,
+	    (IMP)hook_ckp_init, (IMP *)&orig_ckp_init);
+	(void)hakios_swizzle_method("UMUserPersonaAttributes", "personaAttributesForPersonaUniqueString:",
+	    true, (IMP)hook_um_attrs, (IMP *)&orig_um_attrs);
+	(void)hakios_swizzle_method("UMUserPersonaAttributes", "personaAttributesForPersonaUniqueString:withError:",
+	    true, (IMP)hook_um_attrs_err, (IMP *)&orig_um_attrs_err);
+	(void)hakios_swizzle_method("CKDAccountStore", "primaryAccountWithPersonaIdentifier:", false,
+	    (IMP)hook_ckd_primary, (IMP *)&orig_ckd_primary);
 }
 
 /* ============================================================================
@@ -3574,6 +4114,303 @@ hakios_install_fairplayd_guard(void)
 	}
 }
 
+/* Optional media FairPlay guards. Native service plists and launchd's disabled.plist are
+ * evaluated together; the interpositions stay inert unless apple_auth/apple_fp_guard opts in. */
+static int g_fp_disk_cache = 0;
+static bool g_fp_ipc_active = false;
+
+static bool
+hakios_fp_daemons_present(void)
+{
+	int cached = __atomic_load_n(&g_fp_disk_cache, __ATOMIC_ACQUIRE);
+	if (cached != 0) return cached > 0;
+	static const char *const paths[] = {
+		"/System/Library/LaunchDaemons/com.apple.fairplayd.H2.plist",
+		"/System/Library/LaunchDaemons/com.apple.fairplayd.A2.plist",
+		"/System/Library/LaunchDaemons/com.apple.fairplayd.plist",
+		"/System/Library/LaunchDaemons/com.apple.fairplayd.H2.dev.plist",
+	};
+	static const char *const labels[] = {
+		"com.apple.fairplayd.H2", "com.apple.fairplayd.A2",
+		"com.apple.fairplayd", "com.apple.fairplayd.H2.dev",
+	};
+	bool exists[4] = { false, false, false, false };
+	bool any = false;
+	for (size_t i = 0; i < 4; i++) {
+		exists[i] = access(paths[i], F_OK) == 0;
+		any = any || exists[i];
+	}
+	bool found = false;
+	if (any) {
+		uint8_t stack_buf[8192];
+		uint8_t *heap_buf = NULL;
+		const uint8_t *disabled = NULL;
+		size_t disabled_len = 0;
+		int fd = hakios_open_retry(RW_LAUNCHD_DISABLED_PLIST_PATH,
+		    O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+		if (fd >= 0) {
+			struct stat st;
+			if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 &&
+			    (uint64_t)st.st_size <= RW_LAUNCHD_DISABLED_PLIST_MAX_BYTES) {
+				size_t target = (size_t)st.st_size;
+				uint8_t *dst = target <= sizeof(stack_buf) ? stack_buf : (uint8_t *)malloc(target);
+				heap_buf = dst == stack_buf ? NULL : dst;
+				if (dst != NULL) {
+					size_t got = 0;
+					while (got < target) {
+						ssize_t n = read(fd, dst + got, target - got);
+						if (n < 0 && errno == EINTR) continue;
+						if (n <= 0) break;
+						got += (size_t)n;
+					}
+					if (got == target) {
+						disabled = dst;
+						disabled_len = got;
+					}
+				}
+			}
+			close(fd);
+		}
+		found = rw_fp_daemons_effective_present(exists, labels, 4, disabled, disabled_len);
+		free(heap_buf);
+	}
+	__atomic_store_n(&g_fp_disk_cache, found ? 1 : -1, __ATOMIC_RELEASE);
+	return found;
+}
+
+static bool
+hakios_fp_service_name(const char *name)
+{
+	return name != NULL &&
+	       ((strncmp(name, "com.apple.fairplayd", 19) == 0 &&
+	         (name[19] == '\0' || name[19] == '.')) || strcmp(name, "com.apple.unfreed") == 0);
+}
+
+static kern_return_t
+hook_fp_bootstrap_look_up(mach_port_t bp, const char *name, mach_port_t *sp)
+{
+	if (__atomic_load_n(&g_fp_ipc_active, __ATOMIC_ACQUIRE) && hakios_fp_service_name(name)) {
+		if (sp != NULL) *sp = MACH_PORT_NULL;
+		return 1102;
+	}
+	return bootstrap_look_up(bp, name, sp);
+}
+
+static kern_return_t
+hook_fp_bootstrap_look_up2(mach_port_t bp, const char *name, mach_port_t *sp, pid_t pid, uint64_t flags)
+{
+	if (__atomic_load_n(&g_fp_ipc_active, __ATOMIC_ACQUIRE) && hakios_fp_service_name(name)) {
+		if (sp != NULL) *sp = MACH_PORT_NULL;
+		return 1102;
+	}
+	return bootstrap_look_up2(bp, name, sp, pid, flags);
+}
+
+static xpc_connection_t
+hook_fp_xpc_create_mach(const char *name, dispatch_queue_t targetq, uint64_t flags)
+{
+	if (__atomic_load_n(&g_fp_ipc_active, __ATOMIC_ACQUIRE) && hakios_fp_service_name(name)) {
+		xpc_connection_t listener = xpc_connection_create(NULL, NULL);
+		xpc_connection_t client = NULL;
+		if (listener != NULL) {
+			xpc_endpoint_t ep = xpc_endpoint_create(listener);
+			if (ep != NULL) {
+				client = xpc_connection_create_from_endpoint(ep);
+				if (client != NULL && targetq != NULL) {
+					xpc_connection_set_target_queue(client, targetq);
+				}
+			}
+			xpc_connection_set_event_handler(listener, ^(xpc_object_t event) { (void)event; });
+			xpc_connection_cancel(listener);
+			xpc_connection_resume(listener);
+		}
+		if (client != NULL) {
+			xpc_connection_cancel(client);
+			return client;
+		}
+	}
+	return xpc_connection_create_mach_service(name, targetq, flags);
+}
+
+HAKIOS_DYLD_INTERPOSE(hook_fp_bootstrap_look_up, bootstrap_look_up);
+HAKIOS_DYLD_INTERPOSE(hook_fp_bootstrap_look_up2, bootstrap_look_up2);
+HAKIOS_DYLD_INTERPOSE(hook_fp_xpc_create_mach, xpc_connection_create_mach_service);
+
+static void
+install_fp_ipc_hooks(void)
+{
+	if (!g_fp_active || hakios_fp_daemons_present()) return;
+	__atomic_store_n(&g_fp_ipc_active, true, __ATOMIC_RELEASE);
+}
+
+static NSError *
+hakios_fp_unavailable_error(void)
+{
+	return [NSError errorWithDomain:@"SSVFairPlayErrorDomain" code:-1
+	    userInfo:@{ NSLocalizedDescriptionKey: @"FairPlay service unavailable" }];
+}
+
+static BOOL (*orig_fp_kb_import_div)(id, SEL, id, NSError *__autoreleasing *);
+static BOOL
+hook_fp_kb_import_div(id self, SEL _cmd, id data, NSError *__autoreleasing *error)
+{
+	(void)self; (void)_cmd; (void)data;
+	if (error != NULL) *error = hakios_fp_unavailable_error();
+	return NO;
+}
+
+static id (*orig_fp_ss_devtype)(id, SEL);
+static id
+hook_fp_ss_devtype(id self, SEL _cmd)
+{
+	(void)self; (void)_cmd;
+	return nil;
+}
+
+static void (*orig_fp_sub_enum)(id, SEL, id);
+static void
+hook_fp_sub_enum(id self, SEL _cmd, id block)
+{
+	(void)self; (void)_cmd; (void)block;
+}
+
+static id (*orig_fp_sub_status)(id, SEL, unsigned long long);
+static id
+hook_fp_sub_status(id self, SEL _cmd, unsigned long long accountUID)
+{
+	(void)self; (void)_cmd; (void)accountUID;
+	return nil;
+}
+
+static BOOL (*orig_fp_sub_stop)(id, SEL, NSError *__autoreleasing *);
+static BOOL
+hook_fp_sub_stop(id self, SEL _cmd, NSError *__autoreleasing *error)
+{
+	(void)self; (void)_cmd;
+	if (error != NULL) *error = hakios_fp_unavailable_error();
+	return NO;
+}
+
+static BOOL (*orig_fp_sub_import1)(id, SEL, id, NSError *__autoreleasing *);
+static BOOL
+hook_fp_sub_import1(id self, SEL _cmd, id data, NSError *__autoreleasing *error)
+{
+	(void)self; (void)_cmd; (void)data;
+	if (error != NULL) *error = hakios_fp_unavailable_error();
+	return NO;
+}
+
+static BOOL (*orig_fp_sub_import2)(id, SEL, id, id, NSError *__autoreleasing *);
+static BOOL
+hook_fp_sub_import2(id self, SEL _cmd, id data, id lease, NSError *__autoreleasing *error)
+{
+	(void)self; (void)_cmd; (void)data; (void)lease;
+	if (error != NULL) *error = hakios_fp_unavailable_error();
+	return NO;
+}
+
+static BOOL (*orig_fp_sub_genbag)(id, SEL, unsigned long long, unsigned int, id,
+    NSData *__autoreleasing *, NSError *__autoreleasing *);
+static BOOL
+hook_fp_sub_genbag(id self, SEL _cmd, unsigned long long accountUID, unsigned int txType,
+    id machineIDData, NSData *__autoreleasing *outBagData, NSError *__autoreleasing *error)
+{
+	(void)self; (void)_cmd; (void)accountUID; (void)txType; (void)machineIDData;
+	if (outBagData != NULL) *outBagData = nil;
+	if (error != NULL) *error = hakios_fp_unavailable_error();
+	return NO;
+}
+
+typedef id (*hakios_fp_sap_init_fn_t)(__attribute__((ns_consumed)) id, SEL, NSInteger)
+    __attribute__((ns_returns_retained));
+static hakios_fp_sap_init_fn_t orig_fp_sap_ctx_init;
+__attribute__((ns_returns_retained)) static id
+hook_fp_sap_ctx_init(__attribute__((ns_consumed)) id self, SEL _cmd, NSInteger version)
+{
+	(void)self; (void)_cmd; (void)version;
+	return nil;
+}
+
+static id (*orig_fp_ssv_sig)(id, SEL, id, NSError *__autoreleasing *);
+static id (*orig_fp_ssv_isig)(id, SEL, id, NSError *__autoreleasing *);
+static id
+hook_fp_ssv_signature(id self, SEL _cmd, id data, NSError *__autoreleasing *error)
+{
+	(void)self; (void)_cmd; (void)data;
+	if (error != NULL) *error = hakios_fp_unavailable_error();
+	return nil;
+}
+
+static void (*orig_fp_ssv_sign_comp)(id, SEL, id, void (^)(NSData *, NSError *));
+static void
+hook_fp_ssv_sign_comp(id self, SEL _cmd, id data, void (^completion)(NSData *, NSError *))
+{
+	(void)self; (void)_cmd; (void)data;
+	if (completion == nil) return;
+	void (^cb)(NSData *, NSError *) = [completion copy];
+	dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+		cb(nil, hakios_fp_unavailable_error());
+	});
+}
+
+static BOOL (*orig_fp_ssv_primed)(id, SEL);
+static BOOL
+hook_fp_ssv_primed(id self, SEL _cmd)
+{
+	(void)self; (void)_cmd;
+	return NO;
+}
+
+static id (*orig_fp_ua_type)(id, SEL);
+static id
+hook_fp_ua_type(id self, SEL _cmd)
+{
+	(void)self; (void)_cmd;
+	return nil;
+}
+
+static void
+install_fp_guard_hooks(void)
+{
+	if (!g_fp_active || hakios_fp_daemons_present()) return;
+	(void)hakios_swizzle_method("AMSFairPlayContext", "fairplayContextIDWithError:", false,
+	    (IMP)hook_ams_fp_unavailable, (IMP *)&orig_ams_fp_ctx);
+	(void)hakios_swizzle_method("AMSKeybag", "fairplayContextWithError:", false,
+	    (IMP)hook_ams_fp_unavailable, (IMP *)&orig_kb_fp_ctx);
+	(void)hakios_swizzle_method("AMSKeybag", "fairplayContextWithErrorForSwift:", false,
+	    (IMP)hook_ams_fp_unavailable, (IMP *)&orig_kb_fp_ctx_swift);
+	(void)hakios_swizzle_method("AMSKeybag", "importDiversityBagWithData:error:", false,
+	    (IMP)hook_fp_kb_import_div, (IMP *)&orig_fp_kb_import_div);
+	(void)hakios_swizzle_method("SSDevice", "_fairPlayDeviceTypeString", false,
+	    (IMP)hook_fp_ss_devtype, (IMP *)&orig_fp_ss_devtype);
+	(void)hakios_swizzle_method("SSVFairPlaySubscriptionController", "_enumerateSubscriptionInfoUsingBlock:",
+	    false, (IMP)hook_fp_sub_enum, (IMP *)&orig_fp_sub_enum);
+	(void)hakios_swizzle_method("SSVFairPlaySubscriptionController", "subscriptionStatusForAccountUniqueIdentifier:",
+	    false, (IMP)hook_fp_sub_status, (IMP *)&orig_fp_sub_status);
+	(void)hakios_swizzle_method("SSVFairPlaySubscriptionController", "stopSubscriptionLease:",
+	    false, (IMP)hook_fp_sub_stop, (IMP *)&orig_fp_sub_stop);
+	(void)hakios_swizzle_method("SSVFairPlaySubscriptionController", "importSubscriptionKeyBagData:returningError:",
+	    false, (IMP)hook_fp_sub_import1, (IMP *)&orig_fp_sub_import1);
+	(void)hakios_swizzle_method("SSVFairPlaySubscriptionController",
+	    "importSubscriptionKeyBagData:leaseInfoData:returningError:", false,
+	    (IMP)hook_fp_sub_import2, (IMP *)&orig_fp_sub_import2);
+	(void)hakios_swizzle_method("SSVFairPlaySubscriptionController",
+	    "generateSubscriptionBagRequestWithAccountUniqueIdentifier:transactionType:machineIDData:returningSubscriptionBagData:error:",
+	    false, (IMP)hook_fp_sub_genbag, (IMP *)&orig_fp_sub_genbag);
+	(void)hakios_swizzle_method("SSVFairPlaySAPContext", "initWithSAPVersion:", false,
+	    (IMP)hook_fp_sap_ctx_init, (IMP *)&orig_fp_sap_ctx_init);
+	(void)hakios_swizzle_method("SSVFairPlaySAPSession", "signatureWithData:error:", false,
+	    (IMP)hook_fp_ssv_signature, (IMP *)&orig_fp_ssv_sig);
+	(void)hakios_swizzle_method("SSVFairPlaySAPSession", "_signData:error:", false,
+	    (IMP)hook_fp_ssv_signature, (IMP *)&orig_fp_ssv_isig);
+	(void)hakios_swizzle_method("SSVFairPlaySAPSession", "signData:completionBlock:", false,
+	    (IMP)hook_fp_ssv_sign_comp, (IMP *)&orig_fp_ssv_sign_comp);
+	(void)hakios_swizzle_method("SSVFairPlaySAPSession", "primed", false,
+	    (IMP)hook_fp_ssv_primed, (IMP *)&orig_fp_ssv_primed);
+	(void)hakios_swizzle_method("AMSUserAgent", "_sharedComponentFairPlayDeviceType", false,
+	    (IMP)hook_fp_ua_type, (IMP *)&orig_fp_ua_type);
+}
+
 static void
 hakios_ensure_mescal_hooked(void)
 {
@@ -3670,6 +4507,268 @@ install_ams_store_hooks(void)
 	}
 }
 
+/* passd FinanceKit / CloudStore crash guards (strictly apple_auth/apple_passd opt-in). */
+static bool
+hakios_passd_financed_store(id store_type, id options)
+{
+	if (!g_passd_active || ![store_type isKindOfClass:[NSString class]] ||
+	    ![(NSString *)store_type isEqualToString:@"NSXPCStore"] ||
+	    ![options isKindOfClass:[NSDictionary class]]) {
+		return false;
+	}
+	id service = [(NSDictionary *)options objectForKey:@"NSXPCStoreServiceName"];
+	return [service isKindOfClass:[NSString class]] &&
+	       [(NSString *)service hasPrefix:@"com.apple.financed."];
+}
+
+static void (*orig_passd_psc_desc)(id, SEL, id, id);
+static void
+hook_passd_psc_desc(id self, SEL _cmd, id desc, id completion)
+{
+	SEL typeSel = sel_registerName("type");
+	SEL optsSel = sel_registerName("options");
+	id type = [desc respondsToSelector:typeSel] ? ((id (*)(id, SEL))objc_msgSend)(desc, typeSel) : nil;
+	id options = [desc respondsToSelector:optsSel] ? ((id (*)(id, SEL))objc_msgSend)(desc, optsSel) : nil;
+	if (hakios_passd_financed_store(type, options)) {
+		id copy = [desc copy];
+		if (copy != nil) {
+			SEL setType = sel_registerName("setType:");
+			SEL setURL = sel_registerName("setURL:");
+			SEL setOption = sel_registerName("setOption:forKey:");
+			SEL setCloud = sel_registerName("setCloudKitContainerOptions:");
+			if ([copy respondsToSelector:setType]) {
+				((void (*)(id, SEL, id))objc_msgSend)(copy, setType, @"SQLite");
+			}
+			if ([copy respondsToSelector:setURL]) {
+				((void (*)(id, SEL, id))objc_msgSend)(copy, setURL, [NSURL fileURLWithPath:@"/dev/null"]);
+			}
+			if ([copy respondsToSelector:setOption]) {
+				((void (*)(id, SEL, id, id))objc_msgSend)(copy, setOption, nil, @"NSXPCStoreServiceName");
+				((void (*)(id, SEL, id, id))objc_msgSend)(copy, setOption, nil, @"NSXPCStoreDaemonize");
+				((void (*)(id, SEL, id, id))objc_msgSend)(copy, setOption, nil,
+				    @"NSPersistentStoreRemoteChangeNotificationOptionKey");
+			}
+			if ([copy respondsToSelector:setCloud]) {
+				((void (*)(id, SEL, id))objc_msgSend)(copy, setCloud, nil);
+			}
+			void (*fn)(id, SEL, id, id) = __atomic_load_n(&orig_passd_psc_desc, __ATOMIC_ACQUIRE);
+			if (fn != NULL) fn(self, _cmd, copy, completion);
+			return;
+		}
+	}
+	void (*fn)(id, SEL, id, id) = __atomic_load_n(&orig_passd_psc_desc, __ATOMIC_ACQUIRE);
+	if (fn != NULL) fn(self, _cmd, desc, completion);
+}
+
+static id (*orig_passd_psc_type)(id, SEL, id, id, id, id, NSError *__autoreleasing *);
+static id
+hook_passd_psc_type(id self, SEL _cmd, id type, id configuration, id url, id options,
+    NSError *__autoreleasing *error)
+{
+	id (*fn)(id, SEL, id, id, id, id, NSError *__autoreleasing *) =
+	    __atomic_load_n(&orig_passd_psc_type, __ATOMIC_ACQUIRE);
+	if (hakios_passd_financed_store(type, options)) {
+		NSMutableDictionary *clean = [options mutableCopy];
+		[clean removeObjectForKey:@"NSXPCStoreServiceName"];
+		[clean removeObjectForKey:@"NSXPCStoreDaemonize"];
+		[clean removeObjectForKey:@"NSPersistentStoreRemoteChangeNotificationOptionKey"];
+		return fn != NULL ? fn(self, _cmd, @"SQLite", configuration,
+		    [NSURL fileURLWithPath:@"/dev/null"], clean, error) : nil;
+	}
+	return fn != NULL ? fn(self, _cmd, type, configuration, url, options, error) : nil;
+}
+
+static id
+hook_passd_nil0(id self, SEL _cmd)
+{
+	(void)self; (void)_cmd;
+	return nil;
+}
+
+__attribute__((ns_returns_retained)) static id
+hook_passd_nil_init(__attribute__((ns_consumed)) id self, SEL _cmd)
+{
+	(void)self; (void)_cmd;
+	return nil;
+}
+
+static void
+hook_passd_noop0(id self, SEL _cmd)
+{
+	(void)self; (void)_cmd;
+}
+
+static void
+hook_passd_noop1(id self, SEL _cmd, id a)
+{
+	(void)self; (void)_cmd; (void)a;
+}
+
+static void
+hook_passd_noop2(id self, SEL _cmd, id a, id b)
+{
+	(void)self; (void)_cmd; (void)a; (void)b;
+}
+
+static id
+hook_passd_nil2(id self, SEL _cmd, id a, id b)
+{
+	(void)self; (void)_cmd; (void)a; (void)b;
+	return nil;
+}
+
+static BOOL
+hook_passd_yes_err(id self, SEL _cmd, NSError *__autoreleasing *error)
+{
+	(void)self; (void)_cmd;
+	if (error != NULL) *error = nil;
+	return YES;
+}
+
+static BOOL
+hook_passd_yes_arg_err(id self, SEL _cmd, id arg, NSError *__autoreleasing *error)
+{
+	(void)self; (void)_cmd; (void)arg;
+	if (error != NULL) *error = nil;
+	return YES;
+}
+
+static BOOL
+hook_passd_no(id self, SEL _cmd)
+{
+	(void)self; (void)_cmd;
+	return NO;
+}
+
+static void
+hook_passd_process_messages(id self, SEL _cmd, id handler)
+{
+	(void)self; (void)_cmd;
+	if (handler != nil) ((void (^)(void))handler)();
+}
+
+static void
+install_passd_hooks(void)
+{
+	if (!g_passd_active) return;
+	(void)hakios_swizzle_method("NSPersistentStoreCoordinator",
+	    "addPersistentStoreWithDescription:completionHandler:", false,
+	    (IMP)hook_passd_psc_desc, (IMP *)&orig_passd_psc_desc);
+	(void)hakios_swizzle_method("NSPersistentStoreCoordinator",
+	    "addPersistentStoreWithType:configuration:URL:options:error:", false,
+	    (IMP)hook_passd_psc_type, (IMP *)&orig_passd_psc_type);
+	(void)hakios_swizzle_method("FKPaymentTransactionProcessor", "makeTransactionProcessor", true,
+	    (IMP)hook_passd_nil0, NULL);
+	(void)hakios_swizzle_method("FKPaymentTransactionProcessor", "init", false,
+	    (IMP)hook_passd_nil_init, NULL);
+
+	static const char *const cloud_classes[] = {
+		"PDCloudStoreContainer", "PDPassCloudStoreContainer",
+		"PDPassSyncCloudStoreContainer", "PDApplePayCloudStoreContainer",
+	};
+	for (size_t i = 0; i < sizeof(cloud_classes) / sizeof(cloud_classes[0]); i++) {
+		(void)hakios_swizzle_method(cloud_classes[i], "_queue_canInitializeContainer", false,
+		    (IMP)hook_passd_no, NULL);
+	}
+	(void)hakios_swizzle_method("PDMerchantTokenMetadataCache", "startRefreshingMetadata", false,
+	    (IMP)hook_passd_noop0, NULL);
+	(void)hakios_swizzle_method("PDMerchantTokenMetadataCache", "enqueueResetRequestIfNecessary", false,
+	    (IMP)hook_passd_noop0, NULL);
+	(void)hakios_swizzle_method("PDMerchantTokenMetadataCache",
+	    "performScheduledActivityWithIdentifier:activityCriteria:", false, (IMP)hook_passd_noop2, NULL);
+	(void)hakios_swizzle_method("PDMerchantTokenMetadataCache", "updateMetadataInFinanceWithMerchantTokens:error:",
+	    false, (IMP)hook_passd_yes_arg_err, NULL);
+	(void)hakios_swizzle_method("PDMerchantTokenMetadataCache",
+	    "deleteMetadataInFinanceForMerchantTokenWithIdentifier:error:", false, (IMP)hook_passd_yes_arg_err, NULL);
+	(void)hakios_swizzle_method("PDMerchantTokenMetadataCache", "deleteAllMetadataInFinanceWithError:",
+	    false, (IMP)hook_passd_yes_err, NULL);
+	(void)hakios_swizzle_method("PDMerchantTokenMetadataCache", "deleteUsageMetadataInFinanceWithError:",
+	    false, (IMP)hook_passd_yes_err, NULL);
+	(void)hakios_swizzle_method("PDMerchantTokenMetadataCache", "scheduleUpcomingPaymentNotificationsAtDate:error:",
+	    false, (IMP)hook_passd_yes_arg_err, NULL);
+	(void)hakios_swizzle_method("PDPredictedTransactionNotificationCoordinator", "scheduleActivity", false,
+	    (IMP)hook_passd_noop0, NULL);
+	(void)hakios_swizzle_method("PDPredictedTransactionNotificationCoordinator",
+	    "performScheduledActivityWithIdentifier:activityCriteria:", false, (IMP)hook_passd_noop2, NULL);
+	(void)hakios_swizzle_method("FDWalletMessagingProvider", "processMessagesWithCompletionHandler:", false,
+	    (IMP)hook_passd_process_messages, NULL);
+	(void)hakios_swizzle_method("FDWalletMessagingProvider", "connectApplicationMessageSink:", false,
+	    (IMP)hook_passd_noop1, NULL);
+	(void)hakios_swizzle_method("FDWalletMessagingProvider",
+	    "applicationMessageSink:createContentForMessageWithRegistration:", false, (IMP)hook_passd_nil2, NULL);
+	(void)hakios_swizzle_method("FDWalletMessagingProvider",
+	    "applicationMessageSink:removedMessageWithRegistration:", false, (IMP)hook_passd_noop2, NULL);
+	(void)hakios_swizzle_method("FDWalletMessagingProvider",
+	    "applicationMessageSink:tappedMessageWithRegistration:", false, (IMP)hook_passd_noop2, NULL);
+	(void)hakios_swizzle_method("FDAccountNotificationHandler", "primaryAppleAccountWasAdded", false,
+	    (IMP)hook_passd_noop0, NULL);
+	(void)hakios_swizzle_method("FDAccountNotificationHandler", "primaryAppleAccountWasDeleted", false,
+	    (IMP)hook_passd_noop0, NULL);
+	(void)hakios_swizzle_method("PDFinanceSyncManager", "setNeedsSync", false, (IMP)hook_passd_noop0, NULL);
+	(void)hakios_swizzle_method("PDFinanceSyncManager", "syncIfNeeded", false, (IMP)hook_passd_noop0, NULL);
+	(void)hakios_swizzle_method("PDFinanceSyncManager", "sync", false, (IMP)hook_passd_noop0, NULL);
+}
+
+/* nehelper VPN local-authentication guard: independent, strict opt-in only. */
+static BOOL (*orig_ne_should_prompt)(id, SEL);
+static _Thread_local int t_in_ne_prompt = 0;
+
+static BOOL
+hook_ne_should_prompt(id self, SEL _cmd)
+{
+	BOOL (*fn)(id, SEL) = __atomic_load_n(&orig_ne_should_prompt, __ATOMIC_ACQUIRE);
+	if (t_in_ne_prompt > 0) return fn != NULL ? fn(self, _cmd) : YES;
+	t_in_ne_prompt++;
+	BOOL base = fn != NULL ? fn(self, _cmd) : YES;
+	if (!base) {
+		t_in_ne_prompt--;
+		return NO;
+	}
+	typedef int (*mkb_lock_fn_t)(CFDictionaryRef);
+	static mkb_lock_fn_t lock_fn = NULL;
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{
+		void *h = dlopen("/System/Library/PrivateFrameworks/MobileKeyBag.framework/MobileKeyBag",
+		    RTLD_LAZY | RTLD_LOCAL);
+		if (h != NULL) lock_fn = (mkb_lock_fn_t)dlsym(h, "MKBGetDeviceLockState");
+	});
+	int lock_state = lock_fn != NULL ? lock_fn(NULL) : -1;
+	BOOL skip = NO;
+	if (lock_state == 3) {
+		@autoreleasepool {
+			Class la = objc_getClass("LAContext");
+			if (la == Nil) {
+				(void)dlopen("/System/Library/Frameworks/LocalAuthentication.framework/LocalAuthentication",
+				    RTLD_LAZY | RTLD_GLOBAL);
+				la = objc_getClass("LAContext");
+			}
+			if (la != Nil) {
+				id ctx = [[la alloc] init];
+				NSError *la_error = nil;
+				BOOL can = ((BOOL (*)(id, SEL, long, NSError *__autoreleasing *))objc_msgSend)(
+				    ctx, sel_registerName("canEvaluatePolicy:error:"), 2L, &la_error);
+				if (!can && [la_error.domain isEqualToString:@"com.apple.LocalAuthentication"] &&
+				    (la_error.code == -10 || la_error.code == -1000 || la_error.code == -5)) {
+					skip = YES;
+				}
+				if ([ctx respondsToSelector:sel_registerName("invalidate")]) {
+					((void (*)(id, SEL))objc_msgSend)(ctx, sel_registerName("invalidate"));
+				}
+			}
+		}
+	}
+	t_in_ne_prompt--;
+	return skip ? NO : YES;
+}
+
+static void
+install_nehelper_hooks(void)
+{
+	if (!g_ne_vpn_on) return;
+	(void)hakios_swizzle_method("NEUserNotification", "shouldPromptForLocalAuthentication", true,
+	    (IMP)hook_ne_should_prompt, (IMP *)&orig_ne_should_prompt);
+}
+
 /* ============================================================================
  * Entrypoint & Lazy Image Loader Hook
  * ============================================================================ */
@@ -3685,14 +4784,35 @@ hakios_install_active_hooks(void)
 	if (g_is_cloudd && g_icloud_on) {
 		install_cloudd_hooks();
 	}
+	if (g_is_cloudd && g_cloudd_persona_on) {
+		install_cloudd_persona_hooks();
+	}
 	if (g_is_apsd && g_apns_on) {
 		install_apsd_hooks();
 	}
 	if (g_is_icloud_auth_client && g_icloud_on) {
 		install_auth_hooks();
+	} else if (g_is_icloud_auth_client && g_nac_local_on) {
+		install_nac_only_hooks();
 	}
 	if ((g_is_store_proc || g_is_preferences || g_is_accountsd) && g_icloud_on) {
 		install_ams_store_hooks();
+	}
+	if (g_fp_active) {
+		install_fp_guard_hooks();
+		install_fp_ipc_hooks();
+	}
+	if (g_passd_active) {
+		install_passd_hooks();
+	}
+	if (g_ne_vpn_on) {
+		install_nehelper_hooks();
+	}
+	if (g_store_variant_b_on) {
+		hakios_install_store_variant_b();
+	}
+	if (g_installd_fp_on) {
+		hakios_install_installd_fp();
 	}
 	pthread_mutex_unlock(&g_hook_mu);
 }
@@ -3723,7 +4843,13 @@ hakios_apple_auth_hooks_init(void)
 
 	bool master = hakios_boot_arg_one("apple_auth") ||
 	              hakios_file_exists_nofollow(HAKIOS_AUTH_ENABLE_PATH);
+	g_auth_master_on = master;
+	g_nac_local_on = hakios_boot_arg_one("apple_nac_local");
 	g_icloud_on = master || hakios_boot_arg_one("apple_icloud");
+	g_cloudd_persona_on = !hakios_boot_arg_zero("apple_cloudd_persona") &&
+	                      (g_icloud_on || hakios_boot_arg_one("apple_cloudd_persona"));
+	g_fp_guard_on = master || hakios_boot_arg_one("apple_fp_guard");
+	bool passd_on = master || hakios_boot_arg_one("apple_passd");
 	g_apns_on = master || hakios_boot_arg_one("apple_apns") ||
 	            hakios_file_exists_nofollow(HAKIOS_AUTH_APNS_P12_PRIMARY) ||
 	            hakios_file_exists_nofollow(HAKIOS_AUTH_APNS_P12_FALLBACK);
@@ -3731,14 +4857,28 @@ hakios_apple_auth_hooks_init(void)
 	g_is_akd = (strcmp(g_proc, "akd") == 0);
 	g_is_apsd = (strcmp(g_proc, "apsd") == 0);
 	g_is_cloudd = (strcmp(g_proc, "cloudd") == 0);
+	g_is_passwords = (strcmp(g_proc, "Passwords") == 0);
 	g_is_preferences = (strcmp(g_proc, "Preferences") == 0);
 	g_is_accountsd = (strcmp(g_proc, "accountsd") == 0);
+	g_is_fp_guard_only = rw_proc_is_fp_guard_only(g_proc);
 	g_is_store_proc = (strcmp(g_proc, "AppStore") == 0 ||
 	                   strcmp(g_proc, "appstored") == 0 ||
 	                   strcmp(g_proc, "amsaccountsd") == 0 ||
 	                   strcmp(g_proc, "amsengagementd") == 0 ||
 	                   strcmp(g_proc, "itunesstored") == 0 ||
 	                   strcmp(g_proc, "storekitd") == 0);
+	g_fp_active = g_fp_guard_on && (g_is_fp_guard_only || g_is_store_proc || g_is_preferences || g_is_accountsd);
+	g_passd_active = passd_on && strcmp(g_proc, "passd") == 0;
+	if (strcmp(g_proc, "nehelper") == 0) {
+		struct stat ne_st;
+		bool sentinel = lstat("/private/var/db/hakios-auth/ne_vpn_compat", &ne_st) == 0 &&
+		    S_ISREG(ne_st.st_mode) && ne_st.st_uid == 0 && (ne_st.st_mode & 0022) == 0;
+		g_ne_vpn_on = hakios_boot_arg_one("apple_ne_vpn") || sentinel;
+	}
+	bool variant_b = hakios_boot_arg_one("store_variant_b");
+	g_store_variant_b_on = variant_b && strcmp(g_proc, "appstored") == 0;
+	g_installd_fp_on = variant_b &&
+	    (strcmp(g_proc, "installd") == 0 || strcmp(g_proc, "installcoordinationd") == 0);
 	g_is_icloud_auth_client = g_is_akd ||
 	                          g_is_accountsd ||
 	                          strcmp(g_proc, "appleaccountd") == 0 ||
@@ -3746,7 +4886,7 @@ hakios_apple_auth_hooks_init(void)
 	                          strcmp(g_proc, "ind") == 0 ||
 	                          strcmp(g_proc, "familycircled") == 0;
 
-	bool kc_target = g_is_icloud_auth_client || g_is_cloudd || g_is_store_proc ||
+	bool kc_target = g_is_icloud_auth_client || g_is_cloudd || g_is_store_proc || g_is_passwords ||
 	                 strcmp(g_proc, "cdpd") == 0 ||
 	                 strcmp(g_proc, "bird") == 0 ||
 	                 strcmp(g_proc, "cloudphotod") == 0 ||
@@ -3762,17 +4902,22 @@ hakios_apple_auth_hooks_init(void)
 	g_needs_kc_interpose = (g_is_apsd && g_apns_on) ||
 	                       (kc_target && (g_icloud_on || hakios_boot_arg_one("apple_kc")));
 
-	if (!g_icloud_on && !g_apns_on && !g_needs_kc_interpose) {
+	if (!g_icloud_on && !g_apns_on && !g_needs_kc_interpose && !g_cloudd_persona_on &&
+	    !g_fp_active && !g_passd_active && !g_ne_vpn_on &&
+	    !g_store_variant_b_on && !g_installd_fp_on && !(g_is_icloud_auth_client && g_nac_local_on)) {
 		return;
 	}
-	hakios_say("active icloud=%d apns=%d kc=%d", g_icloud_on ? 1 : 0, g_apns_on ? 1 : 0, g_needs_kc_interpose ? 1 : 0);
+	hakios_say("active icloud=%d apns=%d kc=%d persona=%d", g_icloud_on ? 1 : 0,
+	    g_apns_on ? 1 : 0, g_needs_kc_interpose ? 1 : 0, g_cloudd_persona_on ? 1 : 0);
 
 	if (g_icloud_on && (g_is_preferences || g_is_accountsd || strcmp(g_proc, "amsengagementd") == 0)) {
 		hakios_install_fairplayd_guard();
 	}
 	hakios_install_active_hooks();
-	if ((g_is_cloudd && g_icloud_on) || (g_is_apsd && g_apns_on) ||
-	    ((g_is_icloud_auth_client || g_is_store_proc) && g_icloud_on)) {
+	if ((g_is_cloudd && (g_icloud_on || g_cloudd_persona_on)) || (g_is_apsd && g_apns_on) ||
+	    ((g_is_icloud_auth_client || g_is_store_proc) && g_icloud_on) ||
+	    (g_is_icloud_auth_client && g_nac_local_on) || g_fp_active || g_passd_active || g_ne_vpn_on ||
+	    g_store_variant_b_on || g_installd_fp_on) {
 		__atomic_store_n(&g_in_add_image, 1, __ATOMIC_RELEASE);
 		_dyld_register_func_for_add_image(hakios_image_added);
 		__atomic_store_n(&g_in_add_image, 0, __ATOMIC_RELEASE);

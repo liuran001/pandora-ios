@@ -112,7 +112,8 @@ $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-applecompat.dyli
 	-I"$RN/../components/apple-id/src" -framework Foundation -framework Security -lobjc \
 	-o "$O/libhakios-applecompat.dylib" \
 	"$RN/../components/apple-id/src/inject_applecompat.m" \
-	"$RN/../components/apple-id/src/apple_auth_hooks.m"
+	"$RN/../components/apple-id/src/apple_auth_hooks.m" \
+	"$RN/../components/apple-id/src/fairplay_variant_compat.m"
 # (components/apple-id/src/inject_kc.c, 16.5's diagnostic for the same class, is not built any more: it writes what the sign-in
 # sends to a file and to a computer whose address is in its source)
 $DYN -fblocks -dynamiclib -install_name /hakios/lib/libhakios-store.dylib -framework CoreFoundation -lobjc -lc++abi -framework Foundation -o "$O/libhakios-store.dylib" "$RN/../components/apple-id/src/inject_store.c"

@@ -30,6 +30,8 @@
 #include <apple_auth/core.hpp>
 #include <apple_auth/store_core.hpp>
 
+#include "fpdec.h"
+
 #include <arpa/inet.h>
 #include <dirent.h>
 #include <dlfcn.h>
@@ -40,7 +42,6 @@
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
-#include <spawn.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -49,14 +50,11 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
-#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 #ifdef __APPLE__
 #include <sys/event.h>
 #endif
-
-extern char **environ;
 
 #include <memory>
 #include <string>
@@ -449,7 +447,6 @@ rw_ani_backoff_on_success(rw_ani_backoff_t *b)
 /* BEGIN RW_V58_FPDEC_WATCH_LOGIC */
 #define RW_FPDEC_CRED_DIR_DEFAULT    "/private/var/db/hakios-auth/fairplay"
 #define RW_FPDEC_APPS_ROOT_DEFAULT   "/private/var/containers/Bundle/Application"
-#define RW_FPDEC_BIN_DEFAULT         "/hakios/bin/hakios-fpdec"
 #define RW_FPDEC_LDID_DEFAULT        "/usr/libexec/ldid"
 #define RW_FPDEC_LOG_PATH_DEFAULT    "/private/var/log/hakios-fpdec.log"
 #define RW_FPDEC_DEBOUNCE_MS         1500u
@@ -457,11 +454,9 @@ rw_ani_backoff_on_success(rw_ani_backoff_t *b)
 #define RW_FPDEC_COOLDOWN_MS         3000u
 #define RW_FPDEC_LOG_MAX_BYTES       65536u
 #define RW_FPDEC_LOG_TAIL_KEEP_BYTES 32768u
-#define RW_FPDEC_MAX_STDOUT_BYTES    32768u
 #define RW_FPDEC_MODEL_V2_SIZE       4184u
 #define RW_FPDEC_ARMED_MARKER_NAME   ".rw_fpdec_armed"
 #define RW_FPDEC_REQ_PREFIX          ".rw_fpdec_req_"
-#define RW_FPDEC_SYNC_TIMEOUT_MS     45000LL
 
 typedef struct {
 	bool pending;
@@ -630,59 +625,6 @@ static inline bool
 rw_fpdec_should_spawn_scan(size_t cred_count, bool bin_present)
 {
 	return cred_count > 0u && bin_present;
-}
-
-static inline bool
-rw_fpdec_extract_json_u64_field(const char *json, const char *key, uint64_t *out)
-{
-	if (out != NULL) *out = 0ULL;
-	if (json == NULL || key == NULL || out == NULL) return false;
-	char pat[64];
-	int pn = snprintf(pat, sizeof(pat), "\"%s\":", key);
-	if (pn <= 0 || (size_t)pn >= sizeof(pat)) return false;
-	const char *p = strstr(json, pat);
-	if (p == NULL) return false;
-	p += (size_t)pn;
-	while (*p == ' ' || *p == '\t') p++;
-	if (*p < '0' || *p > '9') return false;
-	uint64_t val = 0ULL;
-	while (*p >= '0' && *p <= '9') {
-		uint64_t d = (uint64_t)(*p - '0');
-		if (val > (UINT64_MAX - d) / 10ULL) return false;
-		val = val * 10ULL + d;
-		p++;
-	}
-	*out = val;
-	return true;
-}
-
-static inline bool
-rw_fpdec_sanitize_scan_summary(const char *raw, size_t raw_len, char *out, size_t cap)
-{
-	if (out == NULL || cap < 32u) return false;
-	if (raw == NULL || raw_len < 2u) {
-		snprintf(out, cap, "{\"status\":\"unavailable\"}");
-		return false;
-	}
-	size_t s = 0u;
-	size_t e = raw_len;
-	while (s < e && (raw[s] == ' ' || raw[s] == '\t' || raw[s] == '\r' || raw[s] == '\n')) s++;
-	while (e > s && (raw[e - 1u] == ' ' || raw[e - 1u] == '\t' || raw[e - 1u] == '\r' || raw[e - 1u] == '\n')) e--;
-	size_t n = e - s;
-	if (n < 2u || n + 1u > cap || raw[s] != '{' || raw[e - 1u] != '}') {
-		snprintf(out, cap, "{\"status\":\"unavailable\"}");
-		return false;
-	}
-	for (size_t i = 0u; i < n; i++) {
-		unsigned char c = (unsigned char)raw[s + i];
-		if (c < 0x20u || c == 0x7fu) {
-			snprintf(out, cap, "{\"status\":\"unavailable\"}");
-			return false;
-		}
-		out[i] = (char)c;
-	}
-	out[n] = '\0';
-	return true;
 }
 
 static inline __attribute__((unused)) bool
@@ -2172,7 +2114,6 @@ struct FairPlayAutoDecrypt {
 	pthread_mutex_t log_mu = PTHREAD_MUTEX_INITIALIZER;
 	std::string cred_dir = RW_FPDEC_CRED_DIR_DEFAULT;
 	std::string apps_root = RW_FPDEC_APPS_ROOT_DEFAULT;
-	std::string fpdec_bin = RW_FPDEC_BIN_DEFAULT;
 	std::string ldid_bin = RW_FPDEC_LDID_DEFAULT;
 	std::string log_path = RW_FPDEC_LOG_PATH_DEFAULT;
 
@@ -2330,167 +2271,54 @@ struct FairPlayAutoDecrypt {
 		}
 	}
 
-	std::string run_fpdec_argv_sync(const char *trigger, char *const argv_cmd[], bool single_bundle) {
+	std::string run_library_sync(const char *trigger, const std::string &bundle_path, bool single_bundle) {
 		pthread_mutex_lock(&scan_mu);
 		std::vector<std::string> sels;
 		size_t cred_cnt = list_credentials(sels);
-		bool bin_ok = (access(fpdec_bin.c_str(), X_OK) == 0);
-		sync_armed_marker(cred_cnt, bin_ok);
-
-		if (!rw_fpdec_should_spawn_scan(cred_cnt, bin_ok)) {
+		sync_armed_marker(cred_cnt, true);
+		if (cred_cnt == 0u) {
 			pthread_mutex_unlock(&scan_mu);
-			if (cred_cnt == 0u) {
-				return "{\"status\":\"ok\",\"skipped\":\"no_credentials\",\"cred_count\":0}";
-			}
-			return "{\"status\":\"error\",\"error\":\"fpdec_binary_missing\"}";
+			return "{\"status\":\"ok\",\"skipped\":\"no_credentials\",\"cred_count\":0}";
 		}
 
-		int pfd[2] = { -1, -1 };
-		if (pipe(pfd) != 0) {
-			pthread_mutex_unlock(&scan_mu);
-			return "{\"status\":\"error\",\"error\":\"pipe_failed\"}";
-		}
-		(void)fcntl(pfd[0], F_SETFD, FD_CLOEXEC);
-		(void)fcntl(pfd[1], F_SETFD, FD_CLOEXEC);
-		int fl = fcntl(pfd[0], F_GETFL, 0);
-		if (fl >= 0) (void)fcntl(pfd[0], F_SETFL, fl | O_NONBLOCK);
-
-		posix_spawn_file_actions_t fa;
-		if (posix_spawn_file_actions_init(&fa) != 0) {
-			close(pfd[0]);
-			close(pfd[1]);
-			pthread_mutex_unlock(&scan_mu);
-			return "{\"status\":\"error\",\"error\":\"spawn_init_failed\"}";
-		}
-		int devnull = open("/dev/null", O_RDWR | O_CLOEXEC);
-		if (devnull >= 0) {
-			(void)posix_spawn_file_actions_adddup2(&fa, devnull, STDIN_FILENO);
-			(void)posix_spawn_file_actions_adddup2(&fa, devnull, STDERR_FILENO);
-		}
-		(void)posix_spawn_file_actions_adddup2(&fa, pfd[1], STDOUT_FILENO);
-		(void)posix_spawn_file_actions_addclose(&fa, pfd[0]);
-
-		pid_t pid = -1;
-		int sp = posix_spawn(&pid, fpdec_bin.c_str(), &fa, NULL, argv_cmd, environ);
-		posix_spawn_file_actions_destroy(&fa);
-		if (devnull >= 0) close(devnull);
-		close(pfd[1]);
-
-		if (sp != 0 || pid <= 0) {
-			close(pfd[0]);
-			pthread_mutex_unlock(&scan_mu);
-			return "{\"status\":\"error\",\"error\":\"spawn_failed\"}";
-		}
-
-		std::string cap_out;
-		cap_out.reserve(2048u);
-		int64_t deadline_ms = rw_ani_monotonic_ms() + 120000LL;
-		bool timed_out = false;
-		char buf[1024];
-		for (;;) {
-			if (g_stop) {
-				timed_out = true;
-				break;
-			}
-			int64_t now_ms = rw_ani_monotonic_ms();
-			if (now_ms >= deadline_ms) {
-				timed_out = true;
-				break;
-			}
-			int64_t rem_ms = deadline_ms - now_ms;
-			int poll_ms = (rem_ms < 500LL) ? (int)rem_ms : 500;
-			struct pollfd rpf;
-			rpf.fd = pfd[0];
-			rpf.events = POLLIN;
-			rpf.revents = 0;
-			int pr = poll(&rpf, 1, poll_ms);
-			if (pr > 0) {
-				if ((rpf.revents & (POLLERR | POLLNVAL)) != 0 && (rpf.revents & POLLIN) == 0) {
-					break;
-				}
-				ssize_t nr = read(pfd[0], buf, sizeof(buf));
-				if (nr > 0) {
-					if (cap_out.size() < RW_FPDEC_MAX_STDOUT_BYTES) {
-						size_t take = (size_t)nr;
-						if (cap_out.size() + take > RW_FPDEC_MAX_STDOUT_BYTES) {
-							take = RW_FPDEC_MAX_STDOUT_BYTES - cap_out.size();
-						}
-						cap_out.append(buf, take);
-					}
-				} else if (nr == 0) {
-					break;
-				} else if (errno != EAGAIN && errno != EINTR) {
-					break;
-				}
-			} else if (pr < 0 && errno != EINTR) {
-				break;
-			}
-		}
-		close(pfd[0]);
-		if (timed_out) {
-			(void)kill(pid, SIGKILL);
-		}
-		int status = 0;
-		bool waited = false;
-		for (;;) {
-			pid_t wr = waitpid(pid, &status, 0);
-			if (wr == pid) {
-				waited = true;
-				break;
-			}
-			if (wr < 0 && errno == EINTR) continue;
-			break;
-		}
-		int exit_rc = (waited && !timed_out && WIFEXITED(status)) ? WEXITSTATUS(status) : -1;
-
-		char clean[RW_FPDEC_MAX_STDOUT_BYTES + 64u];
-		(void)rw_fpdec_sanitize_scan_summary(cap_out.data(), cap_out.size(), clean, sizeof(clean));
-
-		uint64_t b_scan = single_bundle ? 1ULL : 0ULL;
-		uint64_t b_dec = 0ULL, bin_dec = 0ULL, pg_dec = 0ULL, errs = 0ULL;
-		if (!single_bundle) {
-			(void)rw_fpdec_extract_json_u64_field(clean, "bundles_scanned", &b_scan);
-			(void)rw_fpdec_extract_json_u64_field(clean, "bundles_decrypted", &b_dec);
-		}
-		(void)rw_fpdec_extract_json_u64_field(clean, "binaries_decrypted", &bin_dec);
-		(void)rw_fpdec_extract_json_u64_field(clean, "pages_decrypted", &pg_dec);
-		(void)rw_fpdec_extract_json_u64_field(clean, "errors", &errs);
-		if (single_bundle && bin_dec > 0ULL) {
-			b_dec = 1ULL;
-		}
+		rw_fpdec_stats_t st;
+		memset(&st, 0, sizeof(st));
+		rw_fpdec_err_t err = single_bundle
+		    ? fuxi_fpdec_decrypt_bundle(bundle_path.c_str(), cred_dir.c_str(), ldid_bin.c_str(), &st)
+		    : fuxi_fpdec_scan_installed(apps_root.c_str(), cred_dir.c_str(), ldid_bin.c_str(), &st);
+		int rc = (err == RW_FPDEC_OK) ? 0 : (int)err;
+		char clean[1024];
+		snprintf(clean, sizeof(clean),
+		    "{\"status\":\"%s\",\"error\":\"%s\",\"bundles_scanned\":%u,"
+		    "\"bundles_decrypted\":%u,\"binaries_decrypted\":%u,"
+		    "\"binaries_already_clear\":%u,\"binaries_unmatched\":%u,"
+		    "\"pages_decrypted\":%llu,\"errors\":%u}",
+		    (err == RW_FPDEC_OK) ? "ok" : "error", rw_fpdec_err_str(err),
+		    st.bundles_scanned, st.bundles_decrypted, st.binaries_decrypted,
+		    st.binaries_already_clear, st.binaries_unmatched,
+		    (unsigned long long)st.pages_decrypted, st.errors);
 
 		pthread_mutex_lock(&mu);
 		scans_total++;
 		last_scan_ts = (int64_t)time(NULL);
-		last_scan_rc = exit_rc;
+		last_scan_rc = rc;
 		last_summary = clean;
 		pthread_mutex_unlock(&mu);
 
 		char logln[256];
 		int ln = snprintf(logln, sizeof(logln),
-		    "redwood_fpdec[auto]: trigger=%s rc=%d bundles=%llu decrypted_bundles=%llu binaries=%llu pages=%llu errors=%llu\n",
-		    trigger ? trigger : "auto", exit_rc,
-		    (unsigned long long)b_scan, (unsigned long long)b_dec,
-		    (unsigned long long)bin_dec, (unsigned long long)pg_dec, (unsigned long long)errs);
+		    "hakios_fpdec[auto]: trigger=%s rc=%d bundles=%u decrypted_bundles=%u binaries=%u pages=%llu errors=%u\n",
+		    trigger ? trigger : "auto", rc, st.bundles_scanned, st.bundles_decrypted,
+		    st.binaries_decrypted, (unsigned long long)st.pages_decrypted, st.errors);
 		if (ln > 0) {
 			append_summary_log(logln, (size_t)ln < sizeof(logln) ? (size_t)ln : sizeof(logln) - 1u);
 		}
-
 		pthread_mutex_unlock(&scan_mu);
 		return std::string(clean);
 	}
 
 	std::string run_scan_sync(const char *trigger) {
-		char *argv_scan[10] = {
-			(char *)fpdec_bin.c_str(),
-			(char *)"--scan-installed",
-			(char *)"--apps-root", (char *)apps_root.c_str(),
-			(char *)"--cred-dir",  (char *)cred_dir.c_str(),
-			(char *)"--resign",    (char *)ldid_bin.c_str(),
-			(char *)"--json",
-			NULL,
-		};
-		return run_fpdec_argv_sync(trigger, argv_scan, false);
+		return run_library_sync(trigger, std::string(), false);
 	}
 
 	std::string run_bundle_sync(const char *trigger, const std::string &raw_bundle_path) {
@@ -2511,15 +2339,7 @@ struct FairPlayAutoDecrypt {
 		if (strncmp(bun_real, root_real, rlen) != 0 || bun_real[rlen] != '/') {
 			return "{\"status\":\"error\",\"error\":\"bundle_outside_root\"}";
 		}
-		char *argv_bun[10] = {
-			(char *)fpdec_bin.c_str(),
-			(char *)"--bundle",   bun_real,
-			(char *)"--cred-dir", (char *)cred_dir.c_str(),
-			(char *)"--resign",   (char *)ldid_bin.c_str(),
-			(char *)"--json",
-			NULL,
-		};
-		return run_fpdec_argv_sync(trigger, argv_bun, true);
+		return run_library_sync(trigger, std::string(bun_real), true);
 	}
 
 	bool process_pending_requests(void) {
@@ -2560,7 +2380,7 @@ struct FairPlayAutoDecrypt {
 	std::string build_status_json(void) {
 		std::vector<std::string> sels;
 		size_t cred_cnt = list_credentials(sels);
-		bool bin_ok = (access(fpdec_bin.c_str(), X_OK) == 0);
+		bool kernel_dev = (access(RW_FPDEC_DEFAULT_KERNEL_DEV, F_OK) == 0);
 
 		pthread_mutex_lock(&mu);
 		bool active = watcher_active;
@@ -2577,8 +2397,8 @@ struct FairPlayAutoDecrypt {
 		out += esc_dir;
 		char head[128];
 		snprintf(head, sizeof(head),
-		    "\",\"fpdec_bin_present\":%s,\"cred_count\":%zu,\"selectors\":[",
-		    bin_ok ? "true" : "false", cred_cnt);
+		    "\",\"fpdec_library\":true,\"kernel_device_present\":%s,\"cred_count\":%zu,\"selectors\":[",
+		    kernel_dev ? "true" : "false", cred_cnt);
 		out += head;
 		for (size_t i = 0u; i < sels.size(); i++) {
 			if (i > 0u) out += ",";
@@ -2653,10 +2473,9 @@ struct FairPlayAutoDecrypt {
 		{
 			std::vector<std::string> sels;
 			size_t ccnt = list_credentials(sels);
-			bool bok = (access(fpdec_bin.c_str(), X_OK) == 0);
-			sync_armed_marker(ccnt, bok);
+			sync_armed_marker(ccnt, true);
 			(void)process_pending_requests();
-			if (rw_fpdec_should_spawn_scan(ccnt, bok)) {
+			if (ccnt > 0u) {
 				(void)run_scan_sync("boot");
 				rw_fpdec_debounce_on_scan_done(&deb, rw_ani_monotonic_ms());
 			}
@@ -2719,7 +2538,7 @@ struct FairPlayAutoDecrypt {
 					}
 					if (evs[i].udata == (void *)1) {
 						std::vector<std::string> sels;
-						sync_armed_marker(list_credentials(sels), access(fpdec_bin.c_str(), X_OK) == 0);
+						sync_armed_marker(list_credentials(sels), true);
 					}
 					if (evs[i].udata == (void *)2) {
 						if (process_pending_requests()) {
@@ -2807,22 +2626,30 @@ send_all(int fd, const void *buf, size_t len)
 }
 
 static void
-send_http_json(int cfd, int status, const char *reason, const std::string &body)
+send_http_content(int cfd, int status, const char *reason, const char *content_type, const std::string &body)
 {
 	char hdr[256];
 	int n = snprintf(hdr, sizeof(hdr),
 	    "HTTP/1.1 %d %s\r\n"
-	    "Content-Type: application/json\r\n"
+	    "Content-Type: %s\r\n"
 	    "Content-Length: %zu\r\n"
 	    "Cache-Control: no-store\r\n"
 	    "Connection: close\r\n\r\n",
-	    status, reason, body.size());
-	if (n > 0) {
-		send_all(cfd, hdr, (size_t)n);
-	}
-	if (!body.empty()) {
-		send_all(cfd, body.data(), body.size());
-	}
+	    status, reason, content_type, body.size());
+	if (n > 0) send_all(cfd, hdr, (size_t)n);
+	if (!body.empty()) send_all(cfd, body.data(), body.size());
+}
+
+static void
+send_http_json(int cfd, int status, const char *reason, const std::string &body)
+{
+	send_http_content(cfd, status, reason, "application/json", body);
+}
+
+static void
+send_http_html(int cfd, int status, const char *reason, const std::string &body)
+{
+	send_http_content(cfd, status, reason, "text/html; charset=utf-8", body);
 }
 
 static const char *
@@ -3015,6 +2842,35 @@ handle_client(int cfd)
 			close(cfd);
 			return;
 		}
+		if (path_is_endpoint(path, "/v1/fairplay/setup")) {
+			if (strcmp(method, "GET") != 0) {
+				send_http_json(cfd, 405, "Method Not Allowed", "{\"error\":\"method_not_allowed\"}");
+				close(cfd);
+				return;
+			}
+			static const char kSetupHtml[] =
+			    "<!doctype html><html><head><meta charset=utf-8>"
+			    "<meta name=viewport content='width=device-width,initial-scale=1'>"
+			    "<title>HakiOS FairPlay Setup</title></head><body>"
+			    "<h2>FairPlay Credential Setup</h2><pre id=st>Loading...</pre>"
+			    "<label>32-char hex or binary credential:</label><input id=hx autocomplete=off>"
+			    "<input id=sel placeholder='Optional selector (uid_kid)' autocomplete=off>"
+			    "<button onclick=impHex()>Import hex</button> "
+			    "<input id=fl type=file><button onclick=impFile()>Import file</button> "
+			    "<button onclick=scanApps()>Scan installed apps</button><pre id=out></pre><script>"
+			    "async function refresh(){const r=await fetch('/v1/fairplay/status');st.textContent=await r.text();}"
+			    "function url(){const s=sel.value.trim();return s?'/v1/fairplay/import?selector='+encodeURIComponent(s):'/v1/fairplay/import';}"
+			    "async function impHex(){out.textContent='Importing...';const r=await fetch(url(),{method:'POST',body:hx.value.trim()});"
+			    "out.textContent=r.status+' '+await r.text();refresh();}"
+			    "async function impFile(){if(!fl.files[0])return;out.textContent='Importing...';"
+			    "const b=await fl.files[0].arrayBuffer();const r=await fetch(url(),{method:'POST',body:b});"
+			    "out.textContent=r.status+' '+await r.text();refresh();}"
+			    "async function scanApps(){out.textContent='Scanning...';const r=await fetch('/v1/fairplay/scan',{method:'POST'});"
+			    "out.textContent=r.status+' '+await r.text();refresh();}refresh();</script></body></html>";
+			send_http_html(cfd, 200, "OK", std::string(kSetupHtml));
+			close(cfd);
+			return;
+		}
 		if (path_is_endpoint(path, "/v1/fairplay/status")) {
 			if (strcmp(method, "GET") != 0) {
 				send_http_json(cfd, 405, "Method Not Allowed", "{\"error\":\"method_not_allowed\"}");
@@ -3035,15 +2891,57 @@ handle_client(int cfd)
 			close(cfd);
 			return;
 		}
+		if (path_is_endpoint(path, "/v1/fairplay/import")) {
+			if (strcmp(method, "POST") != 0 || req_body.empty()) {
+				send_http_json(cfd, 400, "Bad Request", "{\"error\":\"missing_credential_body\"}");
+				close(cfd);
+				return;
+			}
+			const char *sel_q = strstr(path, "selector=");
+			char sel_buf[32] = "";
+			if (sel_q != NULL) {
+				sel_q += 9;
+				size_t si = 0u;
+				while (sel_q[si] != '\0' && sel_q[si] != '&' && si + 1u < sizeof(sel_buf)) {
+					sel_buf[si] = sel_q[si];
+					si++;
+				}
+				sel_buf[si] = '\0';
+			}
+			char saved[PATH_MAX] = "";
+			rw_fpdec_err_t ierr = fuxi_fpdec_import_cred_bytes(req_body.data(), req_body.size(),
+			    g_fpdec.cred_dir.c_str(), sel_buf[0] ? sel_buf : NULL, saved, sizeof(saved));
+			if (ierr == RW_FPDEC_OK) {
+				g_fpdec.sync_armed_marker(1u, true);
+				send_http_json(cfd, 200, "OK", "{\"ok\":true,\"armed\":true}");
+			} else {
+				char ebuf[128];
+				snprintf(ebuf, sizeof(ebuf), "{\"ok\":false,\"error\":\"%s\"}", rw_fpdec_err_str(ierr));
+				send_http_json(cfd, 400, "Bad Request", std::string(ebuf));
+			}
+			close(cfd);
+			return;
+		}
 		if (path_is_endpoint(path, "/v1/fairplay/decrypt")) {
 			if (strcmp(method, "POST") != 0) {
 				send_http_json(cfd, 405, "Method Not Allowed", "{\"error\":\"method_not_allowed\"}");
 				close(cfd);
 				return;
 			}
-			std::string bun_req((const char *)req_body.data(), req_body.size());
+			std::string bun_req;
+			if (!req_body.empty()) {
+				NSData *bd = [NSData dataWithBytes:req_body.data() length:req_body.size()];
+				id parsed = [NSJSONSerialization JSONObjectWithData:bd options:0 error:nil];
+				if ([parsed isKindOfClass:NSDictionary.class]) {
+					id b = ((NSDictionary *)parsed)[@"bundle"];
+					if ([b isKindOfClass:NSString.class]) bun_req = [(NSString *)b UTF8String] ?: "";
+				} else if (req_body[0] == '/') {
+					bun_req.assign((const char *)req_body.data(), req_body.size());
+				}
+			}
 			char norm[1024];
-			if (!rw_fpdec_normalize_bundle_path(g_fpdec.apps_root.c_str(), bun_req.c_str(), norm, sizeof(norm))) {
+			if (bun_req.empty() ||
+			    !rw_fpdec_normalize_bundle_path(g_fpdec.apps_root.c_str(), bun_req.c_str(), norm, sizeof(norm))) {
 				send_http_json(cfd, 400, "Bad Request", "{\"error\":\"invalid_bundle_path\"}");
 				close(cfd);
 				return;

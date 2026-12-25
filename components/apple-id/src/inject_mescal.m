@@ -341,6 +341,7 @@ hook_pat_fetcher(void)
 
 static pthread_mutex_t mescal_lock = PTHREAD_MUTEX_INITIALIZER;
 static bool mescal_hooked;
+static bool mescal_late_pending;
 
 static void
 hook_mescal_classes(void)
@@ -349,7 +350,7 @@ hook_mescal_classes(void)
 	Method method;
 
 	pthread_mutex_lock(&mescal_lock);
-	if (mescal_hooked) {
+	if (__atomic_load_n(&mescal_hooked, __ATOMIC_ACQUIRE)) {
 		pthread_mutex_unlock(&mescal_lock);
 		return;
 	}
@@ -359,7 +360,7 @@ hook_mescal_classes(void)
 		pthread_mutex_unlock(&mescal_lock);
 		return;
 	}
-	mescal_hooked = true;
+	__atomic_store_n(&mescal_hooked, true, __ATOMIC_RELEASE);
 	cls = objc_getClass("AMSMescalSession");
 	method = cls != NULL ? class_getInstanceMethod(cls, sel_registerName("signData:bag:error:")) : NULL;
 	if (method != NULL) {
@@ -453,9 +454,28 @@ hook_mescal_classes(void)
 __attribute__((visibility("default"))) void
 hakios_mescal_ensure_hooked(void)
 {
-	if (!mescal_hooked) {
+	if (!__atomic_load_n(&mescal_hooked, __ATOMIC_ACQUIRE)) {
 		hook_mescal_classes();
 	}
+}
+
+/* AppleMediaServices can be mapped before libobjc has registered its classes. Never wait or call
+ * libobjc under dyld's loader lock: retry on a dispatch queue for a bounded 80 ms instead. */
+static void
+schedule_late_mescal_hook(unsigned remaining)
+{
+	if (remaining == 0 || __atomic_load_n(&mescal_hooked, __ATOMIC_ACQUIRE) ||
+	    __atomic_exchange_n(&mescal_late_pending, true, __ATOMIC_ACQ_REL)) {
+		return;
+	}
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_MSEC),
+	    dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+		__atomic_store_n(&mescal_late_pending, false, __ATOMIC_RELEASE);
+		hook_mescal_classes();
+		if (!__atomic_load_n(&mescal_hooked, __ATOMIC_ACQUIRE)) {
+			schedule_late_mescal_hook(remaining - 1);
+		}
+	});
 }
 
 /*
@@ -471,7 +491,8 @@ pat_image_added(const struct mach_header *header, __unused intptr_t slide)
 	const struct load_command *command;
 	const char *name = NULL, *base;
 
-	if ((pat_hooked && mescal_hooked) || header == NULL || header->magic != MH_MAGIC_64) {
+	if ((pat_hooked && __atomic_load_n(&mescal_hooked, __ATOMIC_ACQUIRE)) ||
+	    header == NULL || header->magic != MH_MAGIC_64) {
 		return;
 	}
 	command = (const struct load_command *)((const struct mach_header_64 *)(const void *)header + 1);
@@ -486,10 +507,9 @@ pat_image_added(const struct mach_header *header, __unused intptr_t slide)
 	if (base != NULL) {
 		if (!pat_hooked && strcmp(base + 1, "NetworkServiceProxy") == 0) {
 			hook_pat_fetcher();
-		} else if (!mescal_hooked && strcmp(base + 1, "AppleMediaServices") == 0) {
-			dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-				hook_mescal_classes();
-			});
+		} else if (!__atomic_load_n(&mescal_hooked, __ATOMIC_ACQUIRE) &&
+		    strcmp(base + 1, "AppleMediaServices") == 0) {
+			schedule_late_mescal_hook(8);
 		}
 	}
 }

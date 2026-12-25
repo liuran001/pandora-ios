@@ -163,6 +163,26 @@ diff --git a/iokit/Kernel/IOService.cpp b/iokit/Kernel/IOService.cpp
  
  	while (root) {
  		if (root->metaCast(ioblockstoragedriverClass)) {
+@@ -6408,6 +6419,8 @@ IOService::getMatchingServices( OSDictionary * matching )
+ 	return iter;
+ }
+ 
++extern "C" void MiniAppleIDNoteIOKitMiss(OSDictionary * matching);
++
+ IOService *
+ IOService::copyMatchingService( OSDictionary * matching )
+ {
+@@ -6421,6 +6434,10 @@ IOService::copyMatchingService( OSDictionary * matching )
+ 
+ 	UNLOCKNOTIFY();
+ 
++	if (service == NULL) {
++		MiniAppleIDNoteIOKitMiss(matching);
++	}
++
+ 	return service;
+ }
+ 
 diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
 --- a/iokit/Kernel/IOUserClient.cpp
 +++ b/iokit/Kernel/IOUserClient.cpp

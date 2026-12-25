@@ -717,6 +717,12 @@ beside the code, so the file named in each heading has the full explanation.
 | --- | --- |
 | `systrace` | Bring-up aid: boot-arg systrace=1 logs every BSD system call that fails, |
 
+### `bsd/dev/board/FairPlayPager.c`
+
+| Argument | What the source says |
+| --- | --- |
+| `hakios_fp_pager` | - Boot-arg kill-switch: hakios_fp_pager=1 opts in and installs text_crypter_create hook (default 0). - Read-only telemetry: sysctl kern.hakios_fp_stats (non-secret counters only). |
+
 ### `bsd/dev/board/bt_host.c`
 
 | Argument | What the source says |
