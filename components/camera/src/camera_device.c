@@ -943,6 +943,10 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 				CFTypeRef h = CFGetTypeID(values[i]) == CFDictionaryGetTypeID() ?
 				    CFDictionaryGetValue(values[i], CFSTR("PixelBufferHandler")) : NULL;
 
+				/* (kCFNull takes the handler away: called as a block it ended the camera's daemon; lakemonth/ios-hyper 9d8bb90) */
+				if (h == (CFTypeRef)kCFNull) {
+					h = NULL;
+				}
 				if (out->handler != NULL) {
 					CFRelease(out->handler);
 				}
@@ -2227,6 +2231,11 @@ worker(void *context)
 			load_tuning(&isp, f);
 			/* (12-03: another sensor -- the ultra wide and back -- its lens where the kernel puts it, the search anew) */
 			memset(&af, 0, sizeof(af));
+			/* ... and its light and exposure: the last sensor's would tune this one's picture wrong for seconds (lakemonth 9d8bb90) */
+			lux = cct = -1;
+			isp.asked = false;
+			isp.asked_wait = 0;
+			isp.digital = 1;
 		}
 		/*
 		 * Slowly, a second or so: the colour temperature is guessed from the white balance, the tuning it
