@@ -49,7 +49,9 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 
 static int torch = -1;                  /* /dev/hakios-torch */
@@ -922,6 +924,25 @@ image_added(__unused const struct mach_header *header, __unused intptr_t slide)
 	}
 }
 
+/* `name'=1 among the kernel's boot arguments */
+static bool
+boot_arg_is_1(const char *name)
+{
+	char args[4096];
+	size_t len = sizeof(args) - 1, nlen = strlen(name);
+
+	if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) != 0) {
+		return false;
+	}
+	args[len] = '\0';
+	for (const char *p = args; (p = strstr(p, name)) != NULL; p += nlen) {
+		if ((p == args || p[-1] == ' ') && p[nlen] == '=' && p[nlen + 1] == '1' && (p[nlen + 2] == '\0' || p[nlen + 2] == ' ')) {
+			return true;
+		}
+	}
+	return false;
+}
+
 __attribute__((constructor)) static void
 capture_init(void)
 {
@@ -934,6 +955,13 @@ capture_init(void)
 	camera = access("/dev/hakios-camera", F_OK) == 0;
 	if (torch < 0 && !camera) {
 		return;                 /* neither a flashlight (torch=3) nor a camera (cam=5) in the kernel: Apple's code */
+	}
+	/*
+	 * cam_cached=1: what the GPU made is read back through the processor's cache instead of past it. On a Xiaomi 17 a frame's copy went
+	 * from 13-18 ms to 0.3 (lakemonth/ios-hyper 9d8bb90); not seen on this phone yet. Before the first Metal device: Turnip asks once.
+	 */
+	if (camera && boot_arg_is_1("cam_cached")) {
+		setenv("TU_CACHED_MAP", "1", 0);
 	}
 	_dyld_register_func_for_add_image(image_added);
 }
