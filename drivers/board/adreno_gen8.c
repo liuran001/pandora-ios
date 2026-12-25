@@ -49,7 +49,7 @@ static vm_offset_t llcc8_any, llcc8_every;      /* the system cache's registers 
 static bool llcc8_gpu;                          /* the GPU's slice is active */
 #define LLCC8_READ(at)          (*(volatile uint32_t *)(llcc8_any + (at)))
 #define LLCC8_READ_ALL(at)      (*(volatile uint32_t *)(llcc8_every + (at)))
-#define LLCC8_WRITE(at, v)      do { *(volatile uint32_t *)(llcc8_any + (at)) = (v); __builtin_arm_dsb(DSB_SY); } while (0)
+#define LLCC8_WRITE(at, v)      do { *(volatile uint32_t *)(llcc8_any + (at)) = (v); __asm__ volatile ("dsb sy"); } while (0)
 #define LLCC8_WAIT()            delay(1)
 #define LLCC8_SAY(...)          printf(__VA_ARGS__)
 #include "llcc8.h"
