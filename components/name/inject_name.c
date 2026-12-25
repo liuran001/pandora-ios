@@ -19,16 +19,24 @@
  *   if that file has no name either, nothing is changed (lockdownd's "iPhone" is then the right answer); if the file is
  *   there and cannot be read, both are asked again for 10 s, and then lockdownd ends (status 75) rather than reset the
  *   name: launchd starts it again (its job is kept alive, root26-darwin.sh), and it asks again then.
+ * And, with the boot argument lockdown_nofp=1 only: lockdownd here starts and then answers nobody. On a Xiaomi 17 it was found waiting
+ * for ever for an answer of com.apple.fairplayd (melvincarroz/ios-hyper pull request 28, inject_lockdown.m): told that there is no such
+ * service, which it can live with, it goes on. Whether it is the same wait on this phone has not been seen yet.
+ *
  * The name itself is never logged, only its length. Lines on /dev/console: "hakios-name: ...".
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <mach/mach.h>
+#include <servers/bootstrap.h>
 #include <stdarg.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 
 /* SystemConfiguration, not in the SDK's headers here */
@@ -184,9 +192,49 @@ hakios_copy_computer_name(SCDynamicStoreRef store, CFStringEncoding *encoding)
 	_exit(75);
 }
 
+/* `name'=1 among the kernel's boot arguments */
+static bool
+boot_arg_is_1(const char *name)
+{
+	char args[4096];
+	size_t len = sizeof(args) - 1, nlen = strlen(name);
+
+	if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) != 0) {
+		return false;
+	}
+	args[len] = '\0';
+	for (const char *p = args; (p = strstr(p, name)) != NULL; p += nlen) {
+		if ((p == args || p[-1] == ' ') && p[nlen] == '=' && p[nlen + 1] == '1' && (p[nlen + 2] == '\0' || p[nlen + 2] == ' ')) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static kern_return_t
+hakios_look_up(mach_port_t bootstrap, const char *name, mach_port_t *port)
+{
+	static int asked = -1;
+
+	if (name != NULL && strncmp(name, "com.apple.fairplayd", 19) == 0) {
+		if (asked < 0) {
+			asked = boot_arg_is_1("lockdown_nofp");
+			say("%s asked for: %s", name, asked ? "there is none (lockdown_nofp=1)" : "looked up as always");
+		}
+		if (asked) {
+			if (port != NULL) {
+				*port = MACH_PORT_NULL;
+			}
+			return BOOTSTRAP_UNKNOWN_SERVICE;
+		}
+	}
+	return bootstrap_look_up(bootstrap, name, port);
+}
+
 __attribute__((used, section("__DATA,__interpose"))) static const struct {
 	const void *replacement, *original;
 } hakios_name_interpose[] = {
 	{ (const void *)hakios_store_create, (const void *)SCDynamicStoreCreate },
+	{ (const void *)hakios_look_up, (const void *)bootstrap_look_up },
 	{ (const void *)hakios_copy_computer_name, (const void *)SCDynamicStoreCopyComputerName },
 };
