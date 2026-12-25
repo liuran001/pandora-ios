@@ -18,6 +18,7 @@
 #                And mesa-submit-failures.patch: a submission that fails for want of memory lets go of its lock and can be tried again
 #                and mesa-compositor-passes.patch: tu_gen8's 64 (short passes are weighed for tile memory) and 128 (tiles outside of
 #                the render area are left out)
+#                and mesa-ir3-fixes.patch: seven faults of the shader compiler, without a switch; test/ir3-fixes.sh shows them on the host
 #   Adreno740    https://github.com/UniXNU/Adreno740 at 6fa7bae (MIT): NativeAdrenoABI.h, the kernel interface's header
 # Built as upstream HakiOS builds Mesa for iOS 27 on Linux: LLVM's clang + ld64.lld with chained fixups, code for arm64
 # with the header then saying arm64e, signed with ldid.
@@ -31,7 +32,7 @@ ABI_PIN=6fa7bae2a5b3b523e790eb3e0348af4d98969e4d
 G=$EXT/turnip
 MESA=$G/mesa; ABI=$G/Adreno740; B=$G/build
 ext_git https://gitlab.freedesktop.org/mesa/mesa.git $MESA_PIN "$MESA" "$HERE/mesa-85fda3b-popsicle.patch" "$HERE/mesa-gen8-fixes.patch" "$HERE/mesa-dynamic-feedback.patch" \
-	"$HERE/mesa-gen8-pvtmem.patch" "$HERE/mesa-submit-failures.patch" "$HERE/mesa-compositor-passes.patch"
+	"$HERE/mesa-gen8-pvtmem.patch" "$HERE/mesa-submit-failures.patch" "$HERE/mesa-compositor-passes.patch" "$HERE/mesa-ir3-fixes.patch"
 ext_git https://github.com/UniXNU/Adreno740.git $ABI_PIN "$ABI"
 ext_venv "$EXT/mesa-venv"
 mkdir -p "$B"
