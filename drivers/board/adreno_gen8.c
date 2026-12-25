@@ -385,6 +385,7 @@ phase_power(void)
 #define SMMU_CB_FAR             0x60
 #define SMMU_CB_FSYNR0          0x68
 #define SMMU_CB_TLBIASID        0x610
+#define SMMU_CB_TLBIVAL         0x620           /* 64 bits: the address's page and, from bit 48, the ASID; last-level entries only */
 #define SMMU_CB_TLBSYNC         0x7f0
 #define SMMU_CB_TLBSTATUS       0x7f4
 #define SMMU_SCTLR_ON           (1u << 0 | 1u << 1 | 1u << 2 | 1u << 5 | 1u << 12)
@@ -2399,6 +2400,28 @@ gen8_gpu_mapped(void)
 	space_commit(&core_space);
 }
 
+/*
+ * (gpu_tlbva=1) A small unmap forgets its own pages only (TLBIVAL, as Linux's arm-smmu does; K1ym/UniXNU-wuji 20c579f for this GPU)
+ * and not all the GPU has: the rest need not be walked for again. 0, or not given: the whole ASID, as before.
+ */
+#define TLBVA_PAGES_MOST        512
+
+static bool
+unmap_by_address(void)
+{
+	static int8_t on = -1;
+	uint32_t asked = 0;
+
+	if (on < 0) {
+		(void)PE_parse_boot_argn("gpu_tlbva", &asked, sizeof(asked));
+		on = asked != 0;
+		if (on) {
+			say("%u: unmaps of up to %u pages leave the rest of the TLB alone (gpu_tlbva=1)\n", phase, TLBVA_PAGES_MOST);
+		}
+	}
+	return on;
+}
+
 void
 gen8_gpu_unmap(uint64_t address, uint64_t size)
 {
@@ -2419,7 +2442,15 @@ gen8_gpu_unmap(uint64_t address, uint64_t size)
 		}
 	}
 	space_commit(&core_space);
-	wr(smmu + context + SMMU_CB_TLBIASID, core_space.context);
+	if (size <= TLBVA_PAGES_MOST * 4096 && unmap_by_address()) {
+		for (uint64_t offset = 0; offset < size; offset += 4096) {
+			const uint64_t page = (address + offset) >> 12 | (uint64_t)core_space.context << 48;
+
+			__asm__ volatile ("str %0, [%1]" : : "r" (page), "r" (smmu + context + SMMU_CB_TLBIVAL) : "memory");
+		}
+	} else {
+		wr(smmu + context + SMMU_CB_TLBIASID, core_space.context);
+	}
 	wr(smmu + context + SMMU_CB_TLBSYNC, 1);
 	for (int i = 0; i < 1000 && (rd(smmu + context + SMMU_CB_TLBSTATUS) & 1); i++) {
 	}
