@@ -380,8 +380,8 @@ usb_poll_command(void)
 	usb_device_event_data data;
 	char cmd[128];
 
-	if (USB == NULL) {
-		return;         /* this run was not started over USB */
+	if (USB == NULL || usb_left_to_kernel) {
+		return;         /* this run was not started over USB, or the controller is the kernel's (usb=1) */
 	}
 	if (!usb_rx_queued && usb_connected && !EFI_ERROR(USB->send(USB_EP_OUT, 511, usb_rx_buf))) {
 		usb_rx_queued = 1;

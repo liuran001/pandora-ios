@@ -351,6 +351,10 @@ static const struct kernel_live *running_live;
 static uint64_t running_slide;
 static void usb_poll_command(void);
 
+/* the kernel has the USB controller (usb= on its command line): this core does not take events from the same ring (the idea is
+ * melvincarroz/ios-hyper pull request 28's usb_xnu_owned) */
+static bool usb_left_to_kernel;
+
 static uint64_t
 seconds_since(uint64_t then)
 {

@@ -164,7 +164,10 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	block_write_part = -1;
 	block_probe_requested = 0;      /* (ufs_probe=, ufs_native=: as asked for this run, not the one before) */
 	hc_requested = 0;
+	usb_left_to_kernel = false;
 	for (const char *c = pi.cmdline; *c; c++) {
+		usb_left_to_kernel |= starts_with(c, "usb=") && (c == pi.cmdline || c[-1] == ' ') && (c[4] == '1' || c[4] == '2') &&
+		    (c[5] == 0 || c[5] == ' ');
 		if (starts_with(c, "bootcpu=") && (c == pi.cmdline || c[-1] == ' ') && c[8] >= '0' && c[8] <= '7') {
 			kernel_mpidr = plat_core_mpidr(PLAT, c[8] - '0');
 		}
