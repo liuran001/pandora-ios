@@ -145,6 +145,11 @@ if [ -f "$OBJ/hakios-nac-sapd" ] && [ -f "$OBJ/nac-sapd/AOSKit_x86_64.zlib" ]; t
 	cp "$OBJ/nac-sapd/AOSKit_x86_64.zlib" "$T/share/nac-sapd/AOSKit_x86_64.zlib"
 	echo "  optional local NAC: daemon + verified AOSKit (apple_nac_local=1 only)"
 fi
+if [ -f "$OBJ/hakios-appleaccount-nacd" ]; then
+	cp "$OBJ/hakios-appleaccount-nacd" "$T/bin/hakios-appleaccount-nacd"
+	cp "$RN/../external/nac-sapd/com.ioshyper.appleaccount-nacd.plist" "$T/LaunchDaemons/com.ioshyper.appleaccount-nacd.plist"
+	echo "  optional ARM64 AppleAccount NAC: daemon; official payload fetched and verified on demand"
+fi
 mkdir -p "$T/lib/RearDisplayModule.bundle"
 cp "$OBJ/RearDisplayModule" "$T/lib/RearDisplayModule.bundle/RearDisplayModule"
 python3 -c "import plistlib,sys; plistlib.dump({'CFBundleIdentifier':'com.ioshyper.controlcenter.rear','CFBundleName':'RearDisplayModule','CFBundleDisplayName':'Rear Display','CFBundleExecutable':'RearDisplayModule','CFBundlePackageType':'BNDL','CFBundleInfoDictionaryVersion':'6.0','CFBundleShortVersionString':'1.0','CFBundleVersion':'1','CFBundleSupportedPlatforms':['iPhoneOS'],'MinimumOSVersion':'16.0','NSPrincipalClass':'HKRearModule','UIDeviceFamily':[1]}, open(sys.argv[1],'wb'), fmt=plistlib.FMT_BINARY)" "$T/lib/RearDisplayModule.bundle/Info.plist"

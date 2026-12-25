@@ -1845,7 +1845,8 @@ hakios_nac_write_all(int fd, const void *buf, size_t len)
 /* Minimal HTTP/1.1 client for the optional unified daemon on 127.0.0.1:8099.
  * The daemon closes every response; no chunked decoding, redirects, DNS, proxies, or NSURLSession recursion. */
 static NSData *
-hakios_nac_local_http(const char *method, const char *path, NSData *body, int timeout_ms, long *status_out)
+hakios_nac_local_http(const char *method, const char *path, NSData *body, int timeout_ms,
+    long *status_out, uint16_t port)
 {
 	if (status_out != NULL) *status_out = 0L;
 	if (method == NULL || path == NULL || timeout_ms <= 0 ||
@@ -1863,7 +1864,7 @@ hakios_nac_local_http(const char *method, const char *path, NSData *body, int ti
 	memset(&addr, 0, sizeof(addr));
 	addr.sin_len = sizeof(addr);
 	addr.sin_family = AF_INET;
-	addr.sin_port = htons(8099);
+	addr.sin_port = htons(port);
 	addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 	int rc = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
 	if (rc != 0) {
@@ -1885,9 +1886,9 @@ hakios_nac_local_http(const char *method, const char *path, NSData *body, int ti
 	(void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
 	NSString *head = [NSString stringWithFormat:
-	    @"%s %s HTTP/1.1\r\nHost: 127.0.0.1:8099\r\nAccept: application/json\r\n"
+	    @"%s %s HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAccept: application/json\r\n"
 	    @"Connection: close\r\nContent-Type: application/octet-stream\r\nContent-Length: %lu\r\n\r\n",
-	    method, path, (unsigned long)body.length];
+	    method, path, (unsigned)port, (unsigned long)body.length];
 	NSMutableData *request = [[head dataUsingEncoding:NSUTF8StringEncoding] mutableCopy];
 	if (request == nil) { close(fd); return nil; }
 	if (body.length > 0u) [request appendData:body];
@@ -1938,7 +1939,7 @@ hakios_nac_local_allowed(bool relay_configured)
 	}
 	pthread_mutex_unlock(&g_nac_local_health_mu);
 	long status = 0L;
-	(void)hakios_nac_local_http("GET", "/absinthe-healthz", nil, 250, &status);
+	(void)hakios_nac_local_http("GET", "/absinthe-healthz", nil, 250, &status, 8099);
 	health_ready = (status == 200L);
 	pthread_mutex_lock(&g_nac_local_health_mu);
 	g_nac_local_health_cached_ms = now;
@@ -2389,7 +2390,13 @@ hakios_nac_sign_authkit(NSData *body)
 		if (body.length > 0u) sig = hakios_nac_bridge_sign(&conf, body);
 	} else if (hakios_nac_local_allowed(conf.bridge_enabled)) {
 		long status = 0L;
-		sig = hakios_nac_local_http("POST", "/absinthe-sign", body, 20000, &status);
+		/* Prefer the self-contained ARM64 AppleAccount engine, then preserve the
+		 * existing x86 AOSKit/Go relay fallback on 127.0.0.1:8099. */
+		sig = hakios_nac_local_http("POST", "/absinthe-sign", body, 20000, &status, 19836);
+		if (status != 200L || sig.length == 0u || sig.length > 16384u) {
+			status = 0L;
+			sig = hakios_nac_local_http("POST", "/absinthe-sign", body, 20000, &status, 8099);
+		}
 		if (status != 200L || sig.length == 0u || sig.length > 16384u) sig = nil;
 	} else {
 		return nil;

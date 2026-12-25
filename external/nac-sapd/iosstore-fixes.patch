@@ -1,0 +1,26 @@
+diff --git a/app/src/main/cpp/assets/lzfse.cpp b/app/src/main/cpp/assets/lzfse.cpp
+index 0f4f7fb..f00bd87 100644
+--- a/app/src/main/cpp/assets/lzfse.cpp
++++ b/app/src/main/cpp/assets/lzfse.cpp
+@@ -7,6 +7,7 @@
+ #include <array>
+ #include <bit>
+ #include <cstring>
++#include <memory>
+ #include <string>
+ #include <vector>
+ 
+diff --git a/app/src/main/cpp/tests/test_main.cpp b/app/src/main/cpp/tests/test_main.cpp
+index 5d70ad2..ce27923 100644
+--- a/app/src/main/cpp/tests/test_main.cpp
++++ b/app/src/main/cpp/tests/test_main.cpp
+@@ -40,6 +40,9 @@ void cleanup() {
+ std::string temp_dir() {
+     static bool registered = false;
+     if (!registered) {
++        // Construct the directory table before registering cleanup: atexit and
++        // static destructors run in reverse registration order.
++        (void)temp_dirs();
+         std::atexit(cleanup);
+         registered = true;
+     }
