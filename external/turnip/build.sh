@@ -66,6 +66,11 @@ OPTIONS=(-Dgallium-drivers= -Dvulkan-drivers=freedreno -Dfreedreno-kmds=darwin "
 	-Dtools= -Dbuild-tests=false -Dvideo-codecs= -Dvulkan-layers= -Dlibunwind=disabled -Dlmsensors=disabled
 	-Dvalgrind=disabled -Dexpat=disabled -Dzstd=disabled -Dbuildtype=release -Db_ndebug=true
 	-Dtu-builtin-source-id=hakios -Dtu-builtin-pack-header=)
+# (12-26) a build folder that was copied with its tree goes on compiling the Mesa of the tree it was made in, without a word
+if [ -f "$B/tu/build.ninja" ] && ! grep -qF "\"source\": \"$MESA\"" "$B/tu/meson-info/meson-info.json" 2>/dev/null; then
+	echo "  Turnip: $B/tu was set up for another Mesa than $MESA: made anew"
+	rm -rf "$B/tu"
+fi
 if [ ! -f "$B/tu/build.ninja" ]; then
 	env CFLAGS= CXXFLAGS= CPPFLAGS= LDFLAGS= \
 		meson setup "$B/tu" "$MESA" --cross-file "$B/ios27.cross" --wrap-mode=nodownload "${OPTIONS[@]}" > "$B/meson-setup.log" 2>&1 \
