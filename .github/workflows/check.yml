@@ -20,9 +20,9 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-24.04
-    # (nine minutes or so; one that hangs is over in twenty, not in the runner's six hours. The drivers' tests for aarch64
-    # are the second job: both in one took 17 to 19 minutes, and once more than the twenty)
-    timeout-minutes: 20
+    # (about twenty minutes; one that hangs is over in thirty, not in the runner's six hours. The drivers' tests for aarch64
+    # and the kernel's sources are jobs of their own: together with them this one went past its time)
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
       - name: Tools
@@ -43,10 +43,6 @@ jobs:
         run: make check
         env:
           TESTS: host
-      - name: The kernel sources assemble and export back unchanged
-        run: kernel/verify.sh
-      - name: The kernel files HakiOS adds compile (syntax, types and formats only)
-        run: kernel/syntax-check.sh
 
   drivers-aarch64:
     runs-on: ubuntu-24.04
@@ -71,3 +67,27 @@ jobs:
         run: workbench/run.sh
         env:
           TESTS: arm
+
+  kernel-sources:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - name: Tools
+        # (the runner's package mirror is not always there, and has been seen to hang: each try has four
+        # minutes, and there are three before the job gives up)
+        run: |
+          for attempt in 1 2 3; do
+            if sudo timeout 240 apt-get update -q &&
+               sudo timeout 240 apt-get install -y -q gcc-aarch64-linux-gnu qemu-user shellcheck clang lld zlib1g-dev libssl-dev \
+                   qemu-system-arm qemu-efi-aarch64; then
+              exit 0
+            fi
+            echo "attempt $attempt failed; waiting"
+            sleep $((attempt * 30))
+          done
+          exit 1
+      - name: The kernel sources assemble and export back unchanged
+        run: kernel/verify.sh
+      - name: The kernel files HakiOS adds compile (syntax, types and formats only)
+        run: kernel/syntax-check.sh
