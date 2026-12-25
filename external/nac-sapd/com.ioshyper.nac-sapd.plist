@@ -26,6 +26,8 @@
 		<string>/hakios/bin/hakios-nac-sapd</string>
 		<string>--lib-dir</string>
 		<string>/hakios/share/nac-sapd</string>
+		<string>--fallback-lib-dir</string>
+		<string>/usr/libexec/unixnu-fp-engines</string>
 		<string>--state-dir</string>
 		<string>/private/var/db/hakios-auth/adi</string>
 		<string>--port</string>

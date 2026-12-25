@@ -1,6 +1,6 @@
 #!/bin/bash
 # external/nac-sapd/build.sh: optional standard-arm64 Absinthe/NAC + SAP daemon.
-# AOSKit is deliberately NOT fetched here: run fetch-aoskit.py separately to stage the verified Apple asset.
+# Apple assets are deliberately NOT fetched here: run fetch-aoskit.py and fetch-fp-engines.py separately.
 set -euo pipefail
 # shellcheck source=../lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"

@@ -161,6 +161,17 @@ elif [ "${FAIRPLAY_DIFF_REQUIRED:-0}" = 1 ]; then
 	failed=1
 fi
 run test_anisetted_http "$HERE/test_anisetted_http.c"
+if [ "$(uname -s)" = Darwin ]; then
+	echo "== test_fp_dead_xpc (Darwin XPC, sanitizers)"
+	if clang -fobjc-arc -fblocks -Wall -Wextra -Werror -O1 -g \
+	    -fsanitize=address,undefined -fno-omit-frame-pointer \
+	    "$HERE/test_fp_dead_xpc.m" -framework Foundation -o "$WORK/test_fp_dead_xpc" && \
+	    "$WORK/test_fp_dead_xpc"; then
+		:
+	else
+		failed=1
+	fi
+fi
 run services_port_test "$HERE/services_port_test.c"
 run storepriv_test "$HERE/storepriv_test.c"
 run mms_notice_test "$HERE/mms_notice_test.c"

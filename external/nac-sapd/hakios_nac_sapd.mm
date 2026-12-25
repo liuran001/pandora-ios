@@ -1,5 +1,5 @@
 // hakios_nac_sapd.mm — optional on-device FairPlay SAP + Absinthe/NAC daemon for HakiOS iOS 27.
-// Source: UniXNU/AppleAuthStore sapd/unixnu_sapd.mm (63e655a).
+// Source: UniXNU/AppleAuthStore sapd/unixnu_sapd.mm (63e655a..6721554).
 //
 // Dual-engine Unicorn v2.1.1 (strict W^X) sandbox on 127.0.0.1:8099:
 //   1. Absinthe/NAC (Apple ID / iCloud sign-in):
@@ -139,9 +139,10 @@ static constexpr uint64_t kStackSize   = 0x00200000ULL; // 2 MiB
 static constexpr uint64_t kTlsBase     = 0x42000000ULL;
 static constexpr uint64_t kTlsSize     = 0x00010000ULL;
 static constexpr uint64_t kErrnoAddr   = 0x42001000ULL;
-static constexpr uint64_t kStubBase    = 0x50000000ULL;
-static constexpr uint64_t kStubSize    = 0x00020000ULL;
-static constexpr uint64_t kRetSentinel = 0x5001FFF0ULL;
+static constexpr uint64_t kStubBase        = 0x50000000ULL;
+static constexpr uint64_t kStubSize        = 0x00020000ULL;
+static constexpr uint64_t kOnceRetSentinel = 0x5001FFE0ULL;
+static constexpr uint64_t kRetSentinel     = 0x5001FFF0ULL;
 
 struct HeapBlock {
     uint64_t addr;
@@ -162,6 +163,8 @@ struct GuestEngine {
     uc_hook stub_hook = 0;
     uc_hook unmapped_hook = 0;
     std::string lib_dir;
+    std::string fallback_lib_dir;
+    std::string active_lib_dir;
     std::string serial = "FUXI24A4460001";
 
     uint64_t next_elf_base = 0x10000000ULL;
@@ -173,6 +176,7 @@ struct GuestEngine {
     std::vector<std::string> stub_names;
     std::map<std::string, uint64_t> stub_addrs;
     std::map<uint32_t, uint64_t> tls_keys;
+    std::vector<uint64_t> once_lr_stack;
     uint32_t next_tls_key = 1;
 
     void init_heap() {
@@ -300,7 +304,8 @@ struct GuestEngine {
             if (out) *out = &existing->second;
             return true;
         }
-        std::string full = (filename.find('/') != std::string::npos) ? filename : (lib_dir + "/" + filename);
+        const std::string &dir = active_lib_dir.empty() ? lib_dir : active_lib_dir;
+        std::string full = (filename.find('/') != std::string::npos) ? filename : (dir + "/" + filename);
         FILE *f = fopen(full.c_str(), "rb");
         if (!f) {
             os_log_error(g_log, "unixnu-sapd: failed to open ELF %{public}s errno=%d", full.c_str(), errno);
@@ -417,6 +422,7 @@ struct GuestEngine {
     uint64_t call(uint64_t fn, uint64_t a0 = 0, uint64_t a1 = 0, uint64_t a2 = 0,
                   uint64_t a3 = 0, uint64_t a4 = 0, uint64_t a5 = 0, uint64_t a6 = 0,
                   uint64_t a7 = 0) {
+        once_lr_stack.clear();
         uint64_t sp = kStackBase + kStackSize - 0x4000;
         uint64_t lr = kRetSentinel;
         uc_reg_write(uc, UC_ARM64_REG_SP, &sp);
@@ -486,6 +492,18 @@ static void stub_dispatcher(uc_engine *uc, uint64_t address, uint32_t /*size*/, 
     auto *eng = (GuestEngine *)user_data;
     if (address == kRetSentinel) {
         uc_emu_stop(uc);
+        return;
+    }
+    if (address == kOnceRetSentinel) {
+        uint64_t saved_lr = kRetSentinel;
+        if (!eng->once_lr_stack.empty()) {
+            saved_lr = eng->once_lr_stack.back();
+            eng->once_lr_stack.pop_back();
+        }
+        uint64_t zero = 0;
+        uc_reg_write(uc, UC_ARM64_REG_X0, &zero);
+        uc_reg_write(uc, UC_ARM64_REG_LR, &saved_lr);
+        uc_reg_write(uc, UC_ARM64_REG_PC, &saved_lr);
         return;
     }
     uint64_t idx = (address - kStubBase) / 4;
@@ -720,9 +738,14 @@ static void stub_dispatcher(uc_engine *uc, uint64_t address, uint32_t /*size*/, 
     } else if (sym == "pthread_once") {
         uint32_t ctrl = 0;
         uc_mem_read(uc, x[0], &ctrl, 4);
-        if (ctrl == 0) {
+        if (ctrl == 0 && x[1] != 0) {
             ctrl = 1;
             uc_mem_write(uc, x[0], &ctrl, 4);
+            uint64_t caller_lr = 0;
+            uc_reg_read(uc, UC_ARM64_REG_LR, &caller_lr);
+            eng->once_lr_stack.push_back(caller_lr);
+            uint64_t tramp = kOnceRetSentinel;
+            uc_reg_write(uc, UC_ARM64_REG_LR, &tramp);
             uc_reg_write(uc, UC_ARM64_REG_PC, &x[1]);
             return;
         }
@@ -818,17 +841,28 @@ struct SapService {
         }
     }
 
-    bool libs_available() const {
-        std::string core = eng.lib_dir + "/libCoreFP.so";
-        std::string store = eng.lib_dir + "/libstoreapi.so";
+    static bool dir_has_sap_libs(const std::string &dir) {
+        if (dir.empty()) return false;
+        std::string core = dir + "/libCoreFP.so";
+        std::string store = dir + "/libstoreapi.so";
         return access(core.c_str(), R_OK) == 0 && access(store.c_str(), R_OK) == 0;
+    }
+
+    std::string resolve_lib_dir() const {
+        if (dir_has_sap_libs(eng.lib_dir)) return eng.lib_dir;
+        if (dir_has_sap_libs(eng.fallback_lib_dir)) return eng.fallback_lib_dir;
+        return "";
+    }
+
+    bool libs_available() const {
+        return !resolve_lib_dir().empty();
     }
 
     bool ensure_engine_locked() {
         if (engine_ready) return true;
-        if (!libs_available()) {
-            return false;
-        }
+        std::string resolved_dir = resolve_lib_dir();
+        if (resolved_dir.empty()) return false;
+        eng.active_lib_dir = resolved_dir;
         uc_err err = uc_open(UC_ARCH_ARM64, UC_MODE_ARM, &eng.uc);
         if (err != UC_ERR_OK) {
             os_log_error(g_log, "unixnu-sapd: uc_open failed: %{public}s", uc_strerror(err));
@@ -865,11 +899,12 @@ struct SapService {
             return false;
         }
 
-        uint64_t dir_g = eng.alloc_cstr(eng.lib_dir);
+        uint64_t dir_g = eng.alloc_cstr(eng.active_lib_dir);
         int32_t lrc = (int32_t)eng.call(fn_load, dir_g);
         eng.gfree(dir_g);
         if (lrc != 0) {
-            os_log_error(g_log, "unixnu-sapd: FairPlayLoadLibraryWithPath failed rc=%d", lrc);
+            os_log_error(g_log, "unixnu-sapd: FairPlayLoadLibraryWithPath(%{public}s) failed rc=%d",
+                         eng.active_lib_dir.c_str(), lrc);
             return false;
         }
 
@@ -880,8 +915,8 @@ struct SapService {
         uc_mem_write(eng.uc, hw_g, &hw, sizeof(hw));
 
         engine_ready = true;
-        os_log_error(g_log, "unixnu-sapd: Unicorn ARM64 SAP engine ready (hwid=%02x%02x%02x%02x%02x%02x)",
-                     hw.id[0], hw.id[1], hw.id[2], hw.id[3], hw.id[4], hw.id[5]);
+        os_log_error(g_log, "unixnu-sapd: Unicorn ARM64 SAP engine ready (dir=%{public}s hwid=%02x%02x%02x%02x%02x%02x)",
+                     eng.active_lib_dir.c_str(), hw.id[0], hw.id[1], hw.id[2], hw.id[3], hw.id[4], hw.id[5]);
         return true;
     }
 
@@ -1179,6 +1214,7 @@ static NSString *const kNacUserAgent  = @"com.apple.iCloudHelper/1.0 (Macintosh;
 struct NacService {
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     std::string lib_dir = "/private/var/db/unixnu-auth/fp-engines";
+    std::string fallback_lib_dir = "/usr/libexec/unixnu-fp-engines";
     std::string state_dir = "/private/var/db/unixnu-auth/adi";
     fuxi_nac_engine_t *engine = nullptr;
     uint64_t nac_ctx = 0;
@@ -1189,11 +1225,26 @@ struct NacService {
     uint64_t signed_count = 0;
     uint64_t handshake_count = 0;
 
+    std::string resolve_aoskit_path(bool *is_zlib_out) const {
+        const std::string dirs[2] = { lib_dir, fallback_lib_dir };
+        for (const auto &d : dirs) {
+            if (d.empty()) continue;
+            std::string pz = d + "/AOSKit_x86_64.zlib";
+            if (access(pz.c_str(), R_OK) == 0) {
+                if (is_zlib_out) *is_zlib_out = true;
+                return pz;
+            }
+            std::string p = d + "/AOSKit_x86_64";
+            if (access(p.c_str(), R_OK) == 0) {
+                if (is_zlib_out) *is_zlib_out = false;
+                return p;
+            }
+        }
+        return "";
+    }
+
     bool aoskit_available() const {
-        std::string pz = lib_dir + "/AOSKit_x86_64.zlib";
-        if (access(pz.c_str(), R_OK) == 0) return true;
-        std::string p = lib_dir + "/AOSKit_x86_64";
-        return access(p.c_str(), R_OK) == 0;
+        return !resolve_aoskit_path(nullptr).empty();
     }
 
     static bool read_file_bytes(const std::string &path, size_t max_bytes, std::vector<uint8_t> &out) {
@@ -1414,19 +1465,27 @@ struct NacService {
 
     bool ensure_engine_locked() {
         if (engine != nullptr) return true;
+        bool is_zlib = false;
+        std::string aoskit_path = resolve_aoskit_path(&is_zlib);
+        if (aoskit_path.empty()) {
+            os_log_error(g_log, "fuxi-sapd[nac]: failed to find AOSKit_x86_64(.zlib) in %{public}s or %{public}s",
+                         lib_dir.c_str(), fallback_lib_dir.c_str());
+            return false;
+        }
         std::vector<uint8_t> buf;
-        std::string zpath = lib_dir + "/AOSKit_x86_64.zlib";
-        std::vector<uint8_t> zraw;
-        if (read_file_bytes(zpath, 16u * 1024u * 1024u, zraw)) {
+        if (is_zlib) {
+            std::vector<uint8_t> zraw;
+            if (!read_file_bytes(aoskit_path, 16u * 1024u * 1024u, zraw)) {
+                os_log_error(g_log, "fuxi-sapd[nac]: failed to read %{public}s errno=%d", aoskit_path.c_str(), errno);
+                return false;
+            }
             if (!inflate_zlib_bytes(zraw, 16u * 1024u * 1024u, buf)) {
-                os_log_error(g_log, "fuxi-sapd[nac]: failed to inflate %{public}s (%zu B)", zpath.c_str(), zraw.size());
+                os_log_error(g_log, "fuxi-sapd[nac]: failed to inflate %{public}s (%zu B)", aoskit_path.c_str(), zraw.size());
                 return false;
             }
         } else {
-            std::string path = lib_dir + "/AOSKit_x86_64";
-            if (!read_file_bytes(path, 16u * 1024u * 1024u, buf)) {
-                os_log_error(g_log, "fuxi-sapd[nac]: failed to open AOSKit_x86_64(.zlib) in %{public}s errno=%d",
-                             lib_dir.c_str(), errno);
+            if (!read_file_bytes(aoskit_path, 16u * 1024u * 1024u, buf)) {
+                os_log_error(g_log, "fuxi-sapd[nac]: failed to read %{public}s errno=%d", aoskit_path.c_str(), errno);
                 return false;
             }
         }
@@ -1902,7 +1961,9 @@ int main(int argc, char **argv) {
 
     g_log = os_log_create("org.unixnu.fuxi.sapd", "daemon");
     g_sap.eng.lib_dir = "/private/var/db/unixnu-auth/fp-engines";
+    g_sap.eng.fallback_lib_dir = "/usr/libexec/unixnu-fp-engines";
     g_nac.lib_dir = "/private/var/db/unixnu-auth/fp-engines";
+    g_nac.fallback_lib_dir = "/usr/libexec/unixnu-fp-engines";
     uint16_t port = 8099;
 
     for (int i = 1; i < argc; ++i) {
@@ -1912,6 +1973,9 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--lib-dir") == 0 && i + 1 < argc) {
             g_sap.eng.lib_dir = argv[++i];
             g_nac.lib_dir = g_sap.eng.lib_dir;
+        } else if (strcmp(argv[i], "--fallback-lib-dir") == 0 && i + 1 < argc) {
+            g_sap.eng.fallback_lib_dir = argv[++i];
+            g_nac.fallback_lib_dir = g_sap.eng.fallback_lib_dir;
         } else if (strcmp(argv[i], "--state-dir") == 0 && i + 1 < argc) {
             g_sap.state_dir = argv[++i];
             g_nac.state_dir = g_sap.state_dir;
@@ -1943,8 +2007,8 @@ int main(int argc, char **argv) {
         return 3;
     }
 
-    os_log_error(g_log, "unixnu-sapd: listening on 127.0.0.1:%u lib_dir=%{public}s nac=%d sap=%d",
-                 (unsigned)port, g_sap.eng.lib_dir.c_str(),
+    os_log_error(g_log, "unixnu-sapd: listening on 127.0.0.1:%u lib_dir=%{public}s fallback=%{public}s nac=%d sap=%d",
+                 (unsigned)port, g_sap.eng.lib_dir.c_str(), g_sap.eng.fallback_lib_dir.c_str(),
                  g_nac.aoskit_available() ? 1 : 0, g_sap.libs_available() ? 1 : 0);
 
     while (!g_stop) {

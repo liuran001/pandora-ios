@@ -22,13 +22,25 @@
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <dispatch/dispatch.h>
+#include <arpa/inet.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <pthread.h>
 #include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
+
+#include "compat_policy.h"
 
 #define SAPD_URL "http://127.0.0.1:8099/sign"   /* sapd runs on the phone itself now (ios/userland/sapd, rc.jobs); no host */
 
@@ -55,28 +67,156 @@ say(const char *format, ...)
 	write(2, line, (size_t)n);
 }
 
-/* POST the bytes to sapd and wait for the signature; a straight line, so it blocks on the reply */
+static pthread_mutex_t g_sapd_mu = PTHREAD_MUTEX_INITIALIZER;
+static int64_t g_sapd_retry_after_ms = 0LL;
+static int64_t g_sapd_backoff_ms = 0LL;
+
+static int64_t
+mescal_monotonic_ms(void)
+{
+	struct timespec ts;
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0LL;
+	return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000LL);
+}
+
+static void
+mescal_sapd_note_failure(int connect_err)
+{
+	int64_t base_ms = 3000LL, max_ms = 30000LL;
+	rw_sapd_backoff_bounds_ms(connect_err, &base_ms, &max_ms);
+	pthread_mutex_lock(&g_sapd_mu);
+	if (g_sapd_backoff_ms < base_ms || g_sapd_backoff_ms >= max_ms) {
+		g_sapd_backoff_ms = base_ms;
+	} else {
+		g_sapd_backoff_ms *= 2LL;
+		if (g_sapd_backoff_ms > max_ms) g_sapd_backoff_ms = max_ms;
+	}
+	g_sapd_retry_after_ms = mescal_monotonic_ms() + g_sapd_backoff_ms;
+	pthread_mutex_unlock(&g_sapd_mu);
+}
+
+static void
+mescal_sapd_note_success(void)
+{
+	pthread_mutex_lock(&g_sapd_mu);
+	g_sapd_backoff_ms = 0LL;
+	g_sapd_retry_after_ms = 0LL;
+	pthread_mutex_unlock(&g_sapd_mu);
+}
+
+static void
+mescal_set_sock_timeout_ms(int fd, int optname, int64_t ms)
+{
+	struct timeval tv;
+	long sec = 0;
+	int usec = 0;
+	rw_sock_timeval_from_ms(ms, &sec, &usec);
+	tv.tv_sec = sec;
+	tv.tv_usec = usec;
+	(void)setsockopt(fd, SOL_SOCKET, optname, &tv, sizeof(tv));
+}
+
+static bool
+mescal_write_all(int fd, const uint8_t *bytes, size_t len)
+{
+	size_t off = 0u;
+	while (off < len) {
+		ssize_t nw = send(fd, bytes + off, len - off, 0);
+		if (nw < 0 && errno == EINTR) continue;
+		if (nw <= 0) return false;
+		off += (size_t)nw;
+	}
+	return true;
+}
+
+/* Direct loopback HTTP: no NSURLSession, nsurlsessiond self-IPC, semaphore, or poll(). */
 static NSData *
 sapd_sign(NSData *data)
 {
-	NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:@SAPD_URL]];
-	__block NSData *signature = nil;
-	dispatch_semaphore_t done = dispatch_semaphore_create(0);
+	if (data == nil || data.length == 0u || data.length > 4u * 1024u * 1024u ||
+	    pthread_main_np() != 0 || [NSThread isMainThread]) return nil;
+	int64_t now = mescal_monotonic_ms();
+	pthread_mutex_lock(&g_sapd_mu);
+	bool backed_off = now < g_sapd_retry_after_ms;
+	pthread_mutex_unlock(&g_sapd_mu);
+	if (backed_off) return nil;
 
-	request.HTTPMethod = @"POST";
-	request.HTTPBody = data;
-	[request setValue:@"application/octet-stream" forHTTPHeaderField:@"Content-Type"];
-	[[[NSURLSession sharedSession] dataTaskWithRequest:request
-	    completionHandler:^(NSData *body, NSURLResponse *response, NSError *error) {
-		    long status = [response isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)response).statusCode : 0;
+	int fd = socket(AF_INET, SOCK_STREAM, 0);
+	if (fd < 0) {
+		mescal_sapd_note_failure(errno);
+		return nil;
+	}
+	(void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+	int one = 1;
+	(void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#ifdef TCP_CONNECTIONTIMEOUT
+	int conn_sec = 1;
+	(void)setsockopt(fd, IPPROTO_TCP, TCP_CONNECTIONTIMEOUT, &conn_sec, sizeof(conn_sec));
+#endif
+	mescal_set_sock_timeout_ms(fd, SO_SNDTIMEO, 250);
+	mescal_set_sock_timeout_ms(fd, SO_RCVTIMEO, 8000);
+	struct sockaddr_in sa;
+	memset(&sa, 0, sizeof(sa));
+	sa.sin_len = sizeof(sa);
+	sa.sin_family = AF_INET;
+	sa.sin_port = htons(8099);
+	sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	int rc;
+	do { rc = connect(fd, (struct sockaddr *)&sa, sizeof(sa)); } while (rc < 0 && errno == EINTR);
+	if (rc != 0) {
+		int err = errno;
+		close(fd);
+		mescal_sapd_note_failure(err);
+		return nil;
+	}
 
-		    if (status == 200 && body.length > 0) {
-			    signature = body;
-		    }
-		    dispatch_semaphore_signal(done);
-	    }] resume];
-	dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC));
-	return signature;
+	NSString *head = [NSString stringWithFormat:
+	    @"POST /sign HTTP/1.1\r\nHost: 127.0.0.1:8099\r\nContent-Type: application/octet-stream\r\n"
+	    @"Content-Length: %lu\r\nConnection: close\r\n\r\n", (unsigned long)data.length];
+	NSData *hdr = [head dataUsingEncoding:NSUTF8StringEncoding];
+	mescal_set_sock_timeout_ms(fd, SO_SNDTIMEO, 8000);
+	if (hdr == nil || !mescal_write_all(fd, hdr.bytes, hdr.length) ||
+	    !mescal_write_all(fd, data.bytes, data.length)) {
+		close(fd);
+		mescal_sapd_note_failure(EIO);
+		return nil;
+	}
+	NSMutableData *raw = [NSMutableData dataWithCapacity:4096u];
+	uint8_t chunk[4096];
+	while (raw.length <= 65536u + 16384u) {
+		ssize_t nr = recv(fd, chunk, sizeof(chunk), 0);
+		if (nr < 0 && errno == EINTR) continue;
+		if (nr < 0) { int err = errno; close(fd); mescal_sapd_note_failure(err); return nil; }
+		if (nr == 0) break;
+		if (raw.length + (NSUInteger)nr > 65536u + 16384u) {
+			close(fd);
+			mescal_sapd_note_failure(EMSGSIZE);
+			return nil;
+		}
+		[raw appendBytes:chunk length:(NSUInteger)nr];
+	}
+	close(fd);
+	NSUInteger raw_len = raw.length;
+	const uint8_t zero = 0;
+	[raw appendBytes:&zero length:1u];
+	long status = 0L;
+	if (raw_len < 12u || sscanf((const char *)raw.bytes, "HTTP/%*s %ld", &status) != 1) {
+		mescal_sapd_note_failure(EIO);
+		return nil;
+	}
+	const uint8_t *bytes = raw.bytes;
+	for (NSUInteger i = 0u; i + 3u < raw_len; ++i) {
+		if (bytes[i] == '\r' && bytes[i + 1u] == '\n' && bytes[i + 2u] == '\r' && bytes[i + 3u] == '\n') {
+			NSUInteger start = i + 4u;
+			if (status == 200L && start < raw_len) {
+				mescal_sapd_note_success();
+				return [NSData dataWithBytes:bytes + start length:raw_len - start];
+			}
+			break;
+		}
+	}
+	mescal_sapd_note_failure(EIO);
+	return nil;
 }
 
 static id (*old_signData)(id, SEL, id, id, NSError **);
@@ -166,11 +306,13 @@ new_sig_sync(id self, SEL _cmd, id data, NSInteger type, id bag, NSError **error
  * signature -- so replacing it outright is what finally bypasses the whole FairPlay SAP session. We hand the
  * bytes to the local sapd and return its signature; the FairPlay path is never taken.
  */
+static const void *kHakiosFpStubKey = &kHakiosFpStubKey;
 static id (*old_fp_signData)(id, SEL, id, NSError **);
 
 static id
 new_fp_signData(id self, SEL _cmd, id data, NSError **error)
 {
+	bool is_stub = objc_getAssociatedObject(self, kHakiosFpStubKey) != nil;
 	NSData *signature = [data isKindOfClass:[NSData class]] ? sapd_sign(data) : nil;
 
 	if (signature.length > 0) {
@@ -181,9 +323,16 @@ new_fp_signData(id self, SEL _cmd, id data, NSError **error)
 		}
 		return signature;
 	}
+	if (is_stub) {
+		if (error != NULL) {
+			*error = [NSError errorWithDomain:@"AMSErrorDomain" code:204
+			    userInfo:@{ NSLocalizedDescriptionKey: @"sapd loopback unavailable" }];
+		}
+		return nil;
+	}
 	say("hakios: mescal: AMSMescalFairPlay signData %lu bytes -> sapd gave nothing, falling back to FairPlay\n",
 	    (unsigned long)[data length]);
-	return old_fp_signData(self, _cmd, data, error);
+	return old_fp_signData != NULL ? old_fp_signData(self, _cmd, data, error) : nil;
 }
 
 /*
@@ -212,7 +361,9 @@ new_fp_initType(id self, SEL _cmd, intptr_t type, id logKey, NSError **error)
 		*error = nil;
 	}
 	say("hakios: mescal: AMSMescalFairPlay initWithMescalType failed (SAPInit); a bare signer stands in for sapd\n");
-	return class_createInstance(objc_getClass("AMSMescalFairPlay"), 0);
+	id stub = class_createInstance(objc_getClass("AMSMescalFairPlay"), 0);
+	if (stub != nil) objc_setAssociatedObject(stub, kHakiosFpStubKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+	return stub;
 }
 
 static char (*old_fp_isComplete)(id, SEL);
@@ -220,8 +371,30 @@ static char (*old_fp_isComplete)(id, SEL);
 static char
 new_fp_isComplete(id self, SEL _cmd)
 {
-	(void)self, (void)_cmd;
-	return 1;       /* the bare signer is "ready"; the real readiness came from FairPlay we do not have */
+	if (objc_getAssociatedObject(self, kHakiosFpStubKey) != nil) return 1;
+	return old_fp_isComplete != NULL ? old_fp_isComplete(self, _cmd) : 0;
+}
+
+static id (*old_fp_primingSig)(id, SEL, id, NSError **);
+static id
+new_fp_primingSig(id self, SEL _cmd, id data, NSError **error)
+{
+	if (objc_getAssociatedObject(self, kHakiosFpStubKey) != nil) {
+		if (error != NULL) {
+			*error = [NSError errorWithDomain:@"AMSErrorDomain" code:204
+			    userInfo:@{ NSLocalizedDescriptionKey: @"sapd loopback unavailable" }];
+		}
+		return nil;
+	}
+	return old_fp_primingSig != NULL ? old_fp_primingSig(self, _cmd, data, error) : nil;
+}
+
+static void (*old_fp_teardown)(id, SEL);
+static void
+new_fp_teardown(id self, SEL _cmd)
+{
+	if (objc_getAssociatedObject(self, kHakiosFpStubKey) != nil) return;
+	if (old_fp_teardown != NULL) old_fp_teardown(self, _cmd);
 }
 
 /*
@@ -342,6 +515,8 @@ hook_pat_fetcher(void)
 static pthread_mutex_t mescal_lock = PTHREAD_MUTEX_INITIALIZER;
 static bool mescal_hooked;
 static bool mescal_late_pending;
+static bool pat_late_pending;
+static dispatch_queue_t mescal_rehook_queue = NULL;
 
 static void
 hook_mescal_classes(void)
@@ -414,6 +589,8 @@ hook_mescal_classes(void)
 		if (fp != Nil) {
 			Method im = class_getInstanceMethod(fp, sel_registerName("initWithMescalType:logKey:error:"));
 			Method cm2 = class_getInstanceMethod(fp, sel_registerName("isComplete"));
+			Method pm = class_getInstanceMethod(fp, sel_registerName("primingSignatureForData:error:"));
+			Method td = class_getInstanceMethod(fp, sel_registerName("_teardownSession"));
 
 			if (im != NULL) {
 				old_fp_initType = (id (*)(id, SEL, intptr_t, id, NSError **))method_getImplementation(im);
@@ -423,7 +600,15 @@ hook_mescal_classes(void)
 			if (cm2 != NULL) {
 				old_fp_isComplete = (char (*)(id, SEL))method_getImplementation(cm2);
 				method_setImplementation(cm2, (IMP)new_fp_isComplete);
-				say("hakios: mescal: -[AMSMescalFairPlay isComplete] now answers YES\n");
+				say("hakios: mescal: -[AMSMescalFairPlay isComplete] preserves native sessions and answers YES for stubs\n");
+			}
+			if (pm != NULL) {
+				old_fp_primingSig = (id (*)(id, SEL, id, NSError **))method_getImplementation(pm);
+				method_setImplementation(pm, (IMP)new_fp_primingSig);
+			}
+			if (td != NULL) {
+				old_fp_teardown = (void (*)(id, SEL))method_getImplementation(td);
+				method_setImplementation(td, (IMP)new_fp_teardown);
 			}
 			{
 				Method em = class_getInstanceMethod(fp, sel_registerName("exchangeData:error:"));
@@ -468,8 +653,7 @@ schedule_late_mescal_hook(unsigned remaining)
 	    __atomic_exchange_n(&mescal_late_pending, true, __ATOMIC_ACQ_REL)) {
 		return;
 	}
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_MSEC),
-	    dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_MSEC), mescal_rehook_queue, ^{
 		__atomic_store_n(&mescal_late_pending, false, __ATOMIC_RELEASE);
 		hook_mescal_classes();
 		if (!__atomic_load_n(&mescal_hooked, __ATOMIC_ACQUIRE)) {
@@ -485,6 +669,16 @@ schedule_late_mescal_hook(unsigned remaining)
  * runs after dyld + libobjc finish registering the framework's classes (and apple_auth_hooks.m also
  * calls hakios_mescal_ensure_hooked() synchronously as soon as AMS classes appear).
  */
+static void
+schedule_late_pat_hook(void)
+{
+	if (pat_hooked || __atomic_exchange_n(&pat_late_pending, true, __ATOMIC_ACQ_REL)) return;
+	dispatch_async(mescal_rehook_queue, ^{
+		__atomic_store_n(&pat_late_pending, false, __ATOMIC_RELEASE);
+		hook_pat_fetcher();
+	});
+}
+
 static void
 pat_image_added(const struct mach_header *header, __unused intptr_t slide)
 {
@@ -506,7 +700,7 @@ pat_image_added(const struct mach_header *header, __unused intptr_t slide)
 	base = name != NULL ? strrchr(name, '/') : NULL;
 	if (base != NULL) {
 		if (!pat_hooked && strcmp(base + 1, "NetworkServiceProxy") == 0) {
-			hook_pat_fetcher();
+			schedule_late_pat_hook();
 		} else if (!__atomic_load_n(&mescal_hooked, __ATOMIC_ACQUIRE) &&
 		    strcmp(base + 1, "AppleMediaServices") == 0) {
 			schedule_late_mescal_hook(8);
@@ -520,6 +714,7 @@ hakios_mescal_init(void)
 {
 	const char *name = getprogname();
 
+	mescal_rehook_queue = dispatch_queue_create("org.unixnu.apple-auth-store.mescal-rehook", DISPATCH_QUEUE_SERIAL);
 	hook_mescal_classes();
 	say("hakios: mescal: ours is in, loaded by \"%s\"%s\n", name != NULL ? name : "(null)",
 	    ours ? "" : " (watching for lazy AppleMediaServices)");

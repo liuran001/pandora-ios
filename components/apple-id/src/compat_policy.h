@@ -5,13 +5,14 @@
  *
  * Covers:
  *   1. Launchd disabled.plist parser (both XML plist and Apple bplist00) +
- *      effective FairPlay daemon presence evaluation on read-only APFS.
+ *      effective FairPlay daemon presence & non-SEP hardware availability evaluation.
  *   2. Process role classifiers (fp_guard_only, icloud_kc_only, store_proc,
  *      needs_kc_compat).
  */
 #ifndef UNIXNU_APPLE_AUTH_STORE_COMPAT_POLICY_H
 #define UNIXNU_APPLE_AUTH_STORE_COMPAT_POLICY_H
 
+#include <errno.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -413,6 +414,46 @@ rw_fp_daemons_effective_present(
 	return false;
 }
 
+/* Tri-state IOKit hardware SEP + FairPlayIOKit probe result. */
+typedef enum {
+	RW_FP_HW_PROBE_INDETERMINATE = -1,
+	RW_FP_HW_PROBE_ABSENT = 0,
+	RW_FP_HW_PROBE_PRESENT = 1,
+} rw_fp_hw_probe_t;
+
+/* A zero match is meaningful only after IOResources proves the registry is reachable. */
+static inline RW_COMPAT_UNUSED rw_fp_hw_probe_t
+rw_fp_classify_hw_iokit(int has_io_resources, int has_sep_manager, int has_fairplay_iokit)
+{
+	if (has_io_resources <= 0 || has_sep_manager < 0) {
+		return RW_FP_HW_PROBE_INDETERMINATE;
+	}
+	if (has_sep_manager == 0) {
+		return RW_FP_HW_PROBE_ABSENT;
+	}
+	if (has_fairplay_iokit < 0) {
+		return RW_FP_HW_PROBE_INDETERMINATE;
+	}
+	return has_fairplay_iokit > 0 ? RW_FP_HW_PROBE_PRESENT : RW_FP_HW_PROBE_ABSENT;
+}
+
+/* Native fairplayd needs genuine SEP + FairPlayIOKit and an enabled LaunchDaemon. */
+static inline RW_COMPAT_UNUSED bool
+rw_fp_native_daemon_available(
+    const char *fp_interpose_env,
+    rw_fp_hw_probe_t hw_probe,
+    bool has_unixnu_fp_dev,
+    bool plist_effective_present)
+{
+	if (fp_interpose_env != NULL && fp_interpose_env[0] == '1') {
+		return false;
+	}
+	if (hw_probe == RW_FP_HW_PROBE_ABSENT || has_unixnu_fp_dev) {
+		return false;
+	}
+	return plist_effective_present;
+}
+
 /* ============================================================================
  * Process Role Classifiers (Single Source of Truth)
  * ============================================================================ */
@@ -433,6 +474,14 @@ rw_proc_is_fp_guard_only(const char *proc)
 		"atc",
 		"videosubscriptionsd",
 		"askpermissiond",
+		"Spotlight",
+		"managedappdistributiond",
+		"CategoriesService",
+		"SeymourMetricsService",
+		"clipserviced",
+		"appstorecomponentsd",
+		"AppStoreWidgetsExtension",
+		"ProductPageExtension",
 	};
 	if (proc == NULL || proc[0] == '\0') {
 		return false;
@@ -536,6 +585,142 @@ rw_proc_needs_kc_compat(const char *proc)
 		}
 	}
 	return false;
+}
+
+/* ============================================================================
+ * App Store / Anisette / Media Token / Main-Thread / SAPD Policy Helpers
+ * ============================================================================ */
+
+static inline RW_COMPAT_UNUSED bool
+rw_anisette_open_err_uses_default(int err)
+{
+	return err == ENOENT || err == EPERM || err == EACCES;
+}
+
+static inline RW_COMPAT_UNUSED bool
+rw_media_token_is_poisoned_fake(const char *tok, size_t len)
+{
+	static const char k_fake_redwood[] = "redwood-media-token";
+	static const char k_fake_hakios[] = "hakios-media-token";
+	if (tok == NULL) {
+		return false;
+	}
+	return (len == (sizeof(k_fake_redwood) - 1u) &&
+	        memcmp(tok, k_fake_redwood, sizeof(k_fake_redwood) - 1u) == 0) ||
+	       (len == (sizeof(k_fake_hakios) - 1u) &&
+	        memcmp(tok, k_fake_hakios, sizeof(k_fake_hakios) - 1u) == 0);
+}
+
+static inline RW_COMPAT_UNUSED bool
+rw_media_token_is_valid_jwt(const char *tok, size_t len)
+{
+	if (tok == NULL || len < 40u || len >= 1536u || rw_media_token_is_poisoned_fake(tok, len) ||
+	    memcmp(tok, "eyJ", 3u) != 0) {
+		return false;
+	}
+	size_t dots = 0u;
+	size_t seg_start = 0u;
+	for (size_t i = 0u; i < len; i++) {
+		unsigned char c = (unsigned char)tok[i];
+		if (c == '.') {
+			if (i - seg_start < 8u || ++dots > 2u) {
+				return false;
+			}
+			seg_start = i + 1u;
+			continue;
+		}
+		bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+		    (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '=';
+		if (!ok) {
+			return false;
+		}
+	}
+	return dots == 2u && (len - seg_start) >= 8u;
+}
+
+/* NSURLSession/self-IPC waits are forbidden on main; direct loopback is strictly bounded. */
+static inline RW_COMPAT_UNUSED bool
+rw_sync_http_allow_nsurlsession(bool is_main_thread)
+{
+	return !is_main_thread;
+}
+
+static inline RW_COMPAT_UNUSED int64_t
+rw_sync_http_loopback_timeout_ms(int64_t requested_sec, bool is_main_thread)
+{
+	if (requested_sec <= 0LL) {
+		return 0LL;
+	}
+	if (is_main_thread) {
+		return 250LL;
+	}
+	if (requested_sec > 15LL) {
+		requested_sec = 15LL;
+	}
+	return requested_sec * 1000LL;
+}
+
+static inline RW_COMPAT_UNUSED void
+rw_sapd_backoff_bounds_ms(int connect_errno, int64_t *base_ms_out, int64_t *max_ms_out)
+{
+	bool hard_absent = (connect_errno == ECONNREFUSED || connect_errno == EPERM ||
+	    connect_errno == EACCES || connect_errno == ENOENT);
+	if (base_ms_out != NULL) {
+		*base_ms_out = hard_absent ? 30000LL : 3000LL;
+	}
+	if (max_ms_out != NULL) {
+		*max_ms_out = hard_absent ? 120000LL : 30000LL;
+	}
+}
+
+static inline RW_COMPAT_UNUSED void
+rw_sock_timeval_from_ms(int64_t ms, long *sec_out, int *usec_out)
+{
+	if (ms < 1LL) {
+		ms = 1LL;
+	} else if (ms > 300000LL) {
+		ms = 300000LL;
+	}
+	if (sec_out != NULL) {
+		*sec_out = (long)(ms / 1000LL);
+	}
+	if (usec_out != NULL) {
+		*usec_out = (int)((ms % 1000LL) * 1000LL);
+	}
+}
+
+static inline RW_COMPAT_UNUSED int
+rw_loopback_connect_timeout_sec(int64_t connect_ms)
+{
+	if (connect_ms <= 1000LL) {
+		return 1;
+	}
+	int64_t sec = (connect_ms + 999LL) / 1000LL;
+	if (sec > 30LL) {
+		sec = 30LL;
+	}
+	return (int)sec;
+}
+
+static inline RW_COMPAT_UNUSED bool
+rw_store_should_register_late_hooks_v23(
+    bool is_passd,
+    bool is_preferences,
+    bool is_akd,
+    bool is_fp_guard_only,
+    bool is_appstore,
+    bool passd_all_done,
+    bool pref_all_done,
+    bool akd_all_done,
+    bool fp_guard_only_all_done,
+    bool appstore_all_done)
+{
+	if (is_passd && passd_all_done) return false;
+	if (is_preferences && pref_all_done) return false;
+	if (is_akd && akd_all_done) return false;
+	if (is_fp_guard_only && fp_guard_only_all_done) return false;
+	if (is_appstore && appstore_all_done) return false;
+	return true;
 }
 
 /* NAC route priority: an explicit Mac relay is exclusive; otherwise explicit local NAC wins,

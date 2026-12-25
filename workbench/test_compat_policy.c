@@ -269,6 +269,33 @@ test_fp_daemon_effective_presence(void)
 }
 
 static void
+test_fp_hw_probe_and_availability(void)
+{
+	assert(rw_fp_classify_hw_iokit(1, 1, 1) == RW_FP_HW_PROBE_PRESENT);
+	assert(rw_fp_classify_hw_iokit(1, 0, 0) == RW_FP_HW_PROBE_ABSENT);
+	assert(rw_fp_classify_hw_iokit(1, 0, 1) == RW_FP_HW_PROBE_ABSENT);
+	assert(rw_fp_classify_hw_iokit(1, 1, 0) == RW_FP_HW_PROBE_ABSENT);
+	assert(rw_fp_classify_hw_iokit(0, 0, 0) == RW_FP_HW_PROBE_INDETERMINATE);
+	assert(rw_fp_classify_hw_iokit(-1, 0, 0) == RW_FP_HW_PROBE_INDETERMINATE);
+	assert(rw_fp_classify_hw_iokit(1, -1, 0) == RW_FP_HW_PROBE_INDETERMINATE);
+	assert(rw_fp_classify_hw_iokit(1, 0, -1) == RW_FP_HW_PROBE_ABSENT);
+	assert(rw_fp_classify_hw_iokit(1, 1, -1) == RW_FP_HW_PROBE_INDETERMINATE);
+
+	assert(!rw_fp_native_daemon_available(NULL, RW_FP_HW_PROBE_ABSENT, false, true));
+	assert(!rw_fp_native_daemon_available("0", RW_FP_HW_PROBE_ABSENT, false, true));
+	assert(!rw_fp_native_daemon_available("", RW_FP_HW_PROBE_ABSENT, false, true));
+	assert(!rw_fp_native_daemon_available("1", RW_FP_HW_PROBE_PRESENT, false, true));
+	assert(!rw_fp_native_daemon_available("1", RW_FP_HW_PROBE_INDETERMINATE, false, true));
+	assert(!rw_fp_native_daemon_available(NULL, RW_FP_HW_PROBE_INDETERMINATE, true, true));
+	assert(!rw_fp_native_daemon_available("0", RW_FP_HW_PROBE_PRESENT, true, true));
+	assert(rw_fp_native_daemon_available(NULL, RW_FP_HW_PROBE_PRESENT, false, true));
+	assert(rw_fp_native_daemon_available("0", RW_FP_HW_PROBE_PRESENT, false, true));
+	assert(!rw_fp_native_daemon_available(NULL, RW_FP_HW_PROBE_PRESENT, false, false));
+	assert(rw_fp_native_daemon_available(NULL, RW_FP_HW_PROBE_INDETERMINATE, false, true));
+	assert(!rw_fp_native_daemon_available(NULL, RW_FP_HW_PROBE_INDETERMINATE, false, false));
+}
+
+static void
 test_role_classifiers(void)
 {
 	/* FairPlay guard-only roster (5 original + 7 Apple Music / Media / Store daemons) */
@@ -285,6 +312,14 @@ test_role_classifiers(void)
 		"atc",
 		"videosubscriptionsd",
 		"askpermissiond",
+		"Spotlight",
+		"managedappdistributiond",
+		"CategoriesService",
+		"SeymourMetricsService",
+		"clipserviced",
+		"appstorecomponentsd",
+		"AppStoreWidgetsExtension",
+		"ProductPageExtension",
 	};
 	for (size_t i = 0u; i < sizeof(k_fp_guard) / sizeof(k_fp_guard[0]); i++) {
 		assert(rw_proc_is_fp_guard_only(k_fp_guard[i]));
@@ -324,6 +359,13 @@ test_role_classifiers(void)
 	assert(!rw_proc_needs_kc_compat("Music"));
 	assert(!rw_proc_needs_kc_compat("MobileStore"));
 	assert(!rw_proc_needs_kc_compat("Podcasts"));
+	assert(!rw_proc_needs_kc_compat("managedappdistributiond"));
+	assert(!rw_proc_needs_kc_compat("CategoriesService"));
+	assert(!rw_proc_needs_kc_compat("SeymourMetricsService"));
+	assert(!rw_proc_needs_kc_compat("clipserviced"));
+	assert(!rw_proc_needs_kc_compat("appstorecomponentsd"));
+	assert(!rw_proc_needs_kc_compat("AppStoreWidgetsExtension"));
+	assert(!rw_proc_needs_kc_compat("ProductPageExtension"));
 
 	/* Null/empty/unrelated safety */
 	assert(!rw_proc_is_fp_guard_only(NULL));
@@ -334,6 +376,85 @@ test_role_classifiers(void)
 	assert(!rw_proc_is_icloud_kc_only(NULL));
 	assert(!rw_proc_needs_kc_compat(NULL));
 	assert(!rw_proc_needs_kc_compat("SpringBoard"));
+}
+
+static void
+test_appstore_sandbox_token_and_main_thread_policies(void)
+{
+	assert(rw_anisette_open_err_uses_default(ENOENT));
+	assert(rw_anisette_open_err_uses_default(EPERM));
+	assert(rw_anisette_open_err_uses_default(EACCES));
+	assert(!rw_anisette_open_err_uses_default(ELOOP));
+	assert(!rw_anisette_open_err_uses_default(EISDIR));
+	assert(!rw_anisette_open_err_uses_default(EIO));
+	assert(!rw_anisette_open_err_uses_default(0));
+
+	const char *fake = "redwood-media-token";
+	assert(rw_media_token_is_poisoned_fake(fake, strlen(fake)));
+	assert(!rw_media_token_is_valid_jwt(fake, strlen(fake)));
+	const char *local_fake = "hakios-media-token";
+	assert(rw_media_token_is_poisoned_fake(local_fake, strlen(local_fake)));
+	assert(!rw_media_token_is_valid_jwt(local_fake, strlen(local_fake)));
+	const char *good_jwt =
+	    "eyJhbGciOiJFUzI1NiIsImtpZCI6IkFCQ0QxMjM0In0."
+	    "eyJpc3MiOiJhcHBsZSIsImV4cCI6MTkwMDAwMDAwMH0."
+	    "abcdefghijklmnopqrstuvwxyz0123456789-_ABCDEF";
+	assert(!rw_media_token_is_poisoned_fake(good_jwt, strlen(good_jwt)));
+	assert(rw_media_token_is_valid_jwt(good_jwt, strlen(good_jwt)));
+	const char *err_msg = "Unauthorized request missing valid authentication token";
+	assert(!rw_media_token_is_valid_jwt(err_msg, strlen(err_msg)));
+	const char *two_seg = "eyJhbGciOiJFUzI1NiJ9.eyJpc3MiOiJhcHBsZSIsImV4cCI6MTIzfQ";
+	assert(!rw_media_token_is_valid_jwt(two_seg, strlen(two_seg)));
+	const char *four_seg = "eyJhbGciOiJFUzI1NiJ9.eyJpc3MiOiJhcHBsZSJ9.abcdefghijkl.mnopqrstuvwx";
+	assert(!rw_media_token_is_valid_jwt(four_seg, strlen(four_seg)));
+	const char *bad_prefix = "abcJhbGciOiJFUzI1NiJ9.eyJpc3MiOiJhcHBsZSJ9.abcdefghijklmnopqrstuvwxyz";
+	assert(!rw_media_token_is_valid_jwt(bad_prefix, strlen(bad_prefix)));
+	const char *short_sig = "eyJhbGciOiJFUzI1NiIsImtpZCI6IjEifQ.eyJpc3MiOiJhcHBsZSJ9.abc";
+	assert(!rw_media_token_is_valid_jwt(short_sig, strlen(short_sig)));
+	assert(!rw_media_token_is_valid_jwt(NULL, 0u));
+
+	assert(!rw_sync_http_allow_nsurlsession(true));
+	assert(rw_sync_http_allow_nsurlsession(false));
+	assert(rw_sync_http_loopback_timeout_ms(18LL, true) == 250LL);
+	assert(rw_sync_http_loopback_timeout_ms(18LL, false) == 15000LL);
+	assert(rw_sync_http_loopback_timeout_ms(4LL, false) == 4000LL);
+	assert(rw_sync_http_loopback_timeout_ms(0LL, false) == 0LL);
+
+	int64_t base_ms = 0LL, max_ms = 0LL;
+	rw_sapd_backoff_bounds_ms(ECONNREFUSED, &base_ms, &max_ms);
+	assert(base_ms == 30000LL && max_ms == 120000LL);
+	rw_sapd_backoff_bounds_ms(EPERM, &base_ms, &max_ms);
+	assert(base_ms == 30000LL && max_ms == 120000LL);
+	rw_sapd_backoff_bounds_ms(ETIMEDOUT, &base_ms, &max_ms);
+	assert(base_ms == 3000LL && max_ms == 30000LL);
+
+	assert(rw_store_should_register_late_hooks_v23(
+	    false, false, false, false, true, false, false, false, false, false));
+	assert(!rw_store_should_register_late_hooks_v23(
+	    false, false, false, false, true, false, false, false, false, true));
+	assert(!rw_store_should_register_late_hooks_v23(
+	    false, false, false, true, false, false, false, false, true, false));
+	assert(!rw_store_should_register_late_hooks_v23(
+	    false, true, false, false, false, false, true, false, false, false));
+
+	long tv_sec = -1;
+	int tv_usec = -1;
+	rw_sock_timeval_from_ms(0LL, &tv_sec, &tv_usec);
+	assert(tv_sec == 0 && tv_usec == 1000);
+	rw_sock_timeval_from_ms(-50LL, &tv_sec, &tv_usec);
+	assert(tv_sec == 0 && tv_usec == 1000);
+	rw_sock_timeval_from_ms(250LL, &tv_sec, &tv_usec);
+	assert(tv_sec == 0 && tv_usec == 250000);
+	rw_sock_timeval_from_ms(1500LL, &tv_sec, &tv_usec);
+	assert(tv_sec == 1 && tv_usec == 500000);
+	rw_sock_timeval_from_ms(999999LL, &tv_sec, &tv_usec);
+	assert(tv_sec == 300 && tv_usec == 0);
+	assert(rw_loopback_connect_timeout_sec(0LL) == 1);
+	assert(rw_loopback_connect_timeout_sec(80LL) == 1);
+	assert(rw_loopback_connect_timeout_sec(1000LL) == 1);
+	assert(rw_loopback_connect_timeout_sec(1500LL) == 2);
+	assert(rw_loopback_connect_timeout_sec(2000LL) == 2);
+	assert(rw_loopback_connect_timeout_sec(60000LL) == 30);
 }
 
 static void
@@ -356,7 +477,9 @@ main(void)
 	test_disabled_plist_xml();
 	test_disabled_plist_bplist();
 	test_fp_daemon_effective_presence();
+	test_fp_hw_probe_and_availability();
 	test_role_classifiers();
+	test_appstore_sandbox_token_and_main_thread_policies();
 	test_nac_route_policy();
 	puts("PASS: test_compat_policy");
 	return 0;

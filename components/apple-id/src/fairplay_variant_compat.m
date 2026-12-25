@@ -1,5 +1,5 @@
 /* fairplay_variant_compat.m -- opt-in App Store Variant B and installd FairPlay delivery.
- * Source: UniXNU/AppleAuthStore compat/AppleAuthStoreCompat.mm (63e655a), reduced to the
+ * Source: UniXNU/AppleAuthStore compat/AppleAuthStoreCompat.mm (63e655a..6721554), reduced to the
  * MZFinance buyProduct route named by the HakiOS integration contract. No request headers,
  * bodies, account identifiers, bundle paths, credentials, or signatures are logged or persisted.
  * Both entry points are called only for store_variant_b=1 in the matching process.
@@ -11,9 +11,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
-#include <poll.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -23,13 +23,49 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "anisetted_http.h"
+#include "compat_policy.h"
 
 #define HAKIOS_FP_APPS_ROOT "/private/var/containers/Bundle/Application"
 #define HAKIOS_FP_ARMED_MARKER HAKIOS_FP_APPS_ROOT "/.rw_fpdec_armed"
 #define HAKIOS_VARIANT_MAX_RESPONSE (2u * 1024u * 1024u)
+
+static int64_t
+hakios_fc_monotonic_ms(void)
+{
+	struct timespec ts;
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0LL;
+	return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000LL);
+}
+
+static void
+hakios_fc_set_sock_timeout_ms(int fd, int optname, int64_t ms)
+{
+	struct timeval tv;
+	long sec = 0;
+	int usec = 0;
+	rw_sock_timeval_from_ms(ms, &sec, &usec);
+	tv.tv_sec = sec;
+	tv.tv_usec = usec;
+	(void)setsockopt(fd, SOL_SOCKET, optname, &tv, sizeof(tv));
+}
+
+static void
+hakios_fc_configure_socket(int fd, int connect_ms, int io_ms)
+{
+	(void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+	int one = 1;
+	(void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#ifdef TCP_CONNECTIONTIMEOUT
+	int conn_sec = rw_loopback_connect_timeout_sec(connect_ms);
+	(void)setsockopt(fd, IPPROTO_TCP, TCP_CONNECTIONTIMEOUT, &conn_sec, sizeof(conn_sec));
+#endif
+	hakios_fc_set_sock_timeout_ms(fd, SO_SNDTIMEO, connect_ms > 0 ? connect_ms : io_ms);
+	hakios_fc_set_sock_timeout_ms(fd, SO_RCVTIMEO, io_ms);
+}
 
 static bool
 hakios_fc_write_all(int fd, const void *buf, size_t len)
@@ -52,38 +88,19 @@ hakios_fc_loopback(uint16_t port, const char *path, const char *content_type,
 {
 	if (status_out != NULL) *status_out = 0L;
 	if (path == NULL || content_type == NULL || body.length > 1024u * 1024u || timeout_ms <= 0) return nil;
+	int64_t deadline_ms = hakios_fc_monotonic_ms() + (int64_t)timeout_ms;
 	int fd = socket(AF_INET, SOCK_STREAM, 0);
 	if (fd < 0) return nil;
-	int one = 1;
-	(void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-	int flags = fcntl(fd, F_GETFL, 0);
-	if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) {
-		close(fd);
-		return nil;
-	}
+	hakios_fc_configure_socket(fd, timeout_ms < 1500 ? timeout_ms : 1500, timeout_ms);
 	struct sockaddr_in sa;
 	memset(&sa, 0, sizeof(sa));
 	sa.sin_len = sizeof(sa);
 	sa.sin_family = AF_INET;
 	sa.sin_port = htons(port);
 	sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-	int rc = connect(fd, (struct sockaddr *)&sa, sizeof(sa));
-	if (rc != 0) {
-		if (errno != EINPROGRESS) { close(fd); return nil; }
-		struct pollfd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
-		int pr;
-		do { pr = poll(&pfd, 1, timeout_ms < 2000 ? timeout_ms : 2000); } while (pr < 0 && errno == EINTR);
-		int soerr = 0;
-		socklen_t slen = sizeof(soerr);
-		if (pr <= 0 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &slen) != 0 || soerr != 0) {
-			close(fd);
-			return nil;
-		}
-	}
-	if (fcntl(fd, F_SETFL, flags) != 0) { close(fd); return nil; }
-	struct timeval tv = { .tv_sec = timeout_ms / 1000, .tv_usec = (timeout_ms % 1000) * 1000 };
-	(void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-	(void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	int rc;
+	do { rc = connect(fd, (struct sockaddr *)&sa, sizeof(sa)); } while (rc < 0 && errno == EINTR);
+	if (rc != 0) { close(fd); return nil; }
 	NSString *head = [NSString stringWithFormat:
 	    @"POST %s HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nContent-Type: %s\r\n"
 	    @"Content-Length: %lu\r\nConnection: close\r\n\r\n",
@@ -95,6 +112,9 @@ hakios_fc_loopback(uint16_t port, const char *path, const char *content_type,
 	NSMutableData *resp = [NSMutableData dataWithCapacity:1024u];
 	uint8_t chunk[8192];
 	for (;;) {
+		int64_t remaining_ms = deadline_ms - hakios_fc_monotonic_ms();
+		if (remaining_ms <= 0LL) { close(fd); return nil; }
+		hakios_fc_set_sock_timeout_ms(fd, SO_RCVTIMEO, remaining_ms);
 		ssize_t nr = read(fd, chunk, sizeof(chunk));
 		if (nr < 0 && errno == EINTR) continue;
 		if (nr < 0) { close(fd); return nil; }
@@ -269,6 +289,7 @@ static NSData *
 hakios_variant_post(NSMutableURLRequest *req, long *status_out)
 {
 	if (status_out != NULL) *status_out = 0L;
+	if (!rw_sync_http_allow_nsurlsession(pthread_main_np() != 0 || [NSThread isMainThread])) return nil;
 	NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
 	cfg.timeoutIntervalForRequest = 20.0;
 	cfg.timeoutIntervalForResource = 25.0;
@@ -315,6 +336,7 @@ static NSData *
 hakios_variant_fetch_finance(uint64_t item_id, uint64_t evid, long *status_out)
 {
 	if (status_out != NULL) *status_out = 0L;
+	if (pthread_main_np() != 0 || [NSThread isMainThread]) return nil;
 	pthread_mutex_lock(&g_variant_mu);
 	uint64_t purchase_item = hakios_variant_purchase_item(g_variant_purchase);
 	NSURLRequest *captured = g_variant_buy_request;

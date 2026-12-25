@@ -1079,6 +1079,30 @@ rw_fpdec_normalize_bundle_path(const char *apps_root, const char *raw, char *out
 }
 /* END RW_V58_FPDEC_WATCH_LOGIC */
 
+/* Fake-IP (198.18.0.0/15) and system-first DNS selection. */
+static inline __attribute__((unused)) bool
+fuxi_ani_is_fake_ip_v4(uint32_t ipv4_host_order)
+{
+	return (ipv4_host_order & 0xfffe0000u) == 0xc6120000u;
+}
+
+static inline __attribute__((unused)) bool
+fuxi_ani_dns_should_stop(size_t good_count, bool is_system_dns, bool has_fake_ip)
+{
+	(void)is_system_dns;
+	(void)has_fake_ip;
+	return good_count > 0u;
+}
+
+static inline __attribute__((unused)) bool
+fuxi_ani_dns_should_try_public_fallback(size_t sys_good_count, bool has_fake_ip, bool sys_connect_failed)
+{
+	if (has_fake_ip) {
+		return false;
+	}
+	return (sys_good_count == 0u) || sys_connect_failed;
+}
+
 #ifdef __cplusplus
 }
 #endif

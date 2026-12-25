@@ -31,6 +31,7 @@
 #import <dispatch/dispatch.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
+#import <os/log.h>
 
 #include <arpa/inet.h>
 #include <dlfcn.h>
@@ -40,7 +41,7 @@
 #include <mach/bootstrap.h>
 #include <mach-o/dyld.h>
 #include <netinet/in.h>
-#include <poll.h>
+#include <netinet/tcp.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -55,27 +56,15 @@
 #include <time.h>
 #include <unistd.h>
 
-/* The iPhoneOS16.5 SDK used by the isolated Linux build has no xpc/xpc.h. These are the only
- * public libSystem XPC ABI declarations used by the FairPlay IPC guard below. */
-typedef void *xpc_object_t;
-typedef void *xpc_connection_t;
-typedef void *xpc_endpoint_t;
-typedef void (^xpc_handler_t)(xpc_object_t event);
-extern xpc_connection_t xpc_connection_create(const char *name, dispatch_queue_t targetq);
-extern xpc_endpoint_t xpc_endpoint_create(xpc_connection_t connection);
-extern xpc_connection_t xpc_connection_create_from_endpoint(xpc_endpoint_t endpoint);
-extern void xpc_connection_set_target_queue(xpc_connection_t connection, dispatch_queue_t targetq);
-extern void xpc_connection_set_event_handler(xpc_connection_t connection, xpc_handler_t handler);
-extern void xpc_connection_cancel(xpc_connection_t connection);
-extern void xpc_connection_resume(xpc_connection_t connection);
+#include "hakios_anisette_util.h"
+#include "compat_policy.h"
+#include "fp_dead_xpc.h"
+
 extern xpc_connection_t xpc_connection_create_mach_service(const char *name,
     dispatch_queue_t targetq, uint64_t flags);
 extern kern_return_t bootstrap_look_up(mach_port_t bp, const char *name, mach_port_t *sp);
 extern kern_return_t bootstrap_look_up2(mach_port_t bp, const char *name, mach_port_t *sp,
     pid_t pid, uint64_t flags);
-
-#include "hakios_anisette_util.h"
-#include "compat_policy.h"
 
 #define HAKIOS_AUTH_RETRY_TTL_MS    5000LL
 #define HAKIOS_AUTH_ANISETTE_TTL_MS 2000LL
@@ -126,24 +115,66 @@ hakios_monotonic_ms(void)
 	return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000LL);
 }
 
+static bool
+hakios_is_main_thread(void)
+{
+	return pthread_main_np() != 0 || [NSThread isMainThread];
+}
+
+static void
+hakios_set_sock_timeout_ms(int fd, int optname, int64_t ms)
+{
+	struct timeval tv;
+	long sec = 0;
+	int usec = 0;
+	rw_sock_timeval_from_ms(ms, &sec, &usec);
+	tv.tv_sec = sec;
+	tv.tv_usec = usec;
+	(void)setsockopt(fd, SOL_SOCKET, optname, &tv, sizeof(tv));
+}
+
+static void
+hakios_configure_loopback_socket(int fd, int connect_ms, int io_ms)
+{
+	(void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+	int one = 1;
+	(void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#ifdef TCP_CONNECTIONTIMEOUT
+	int conn_sec = rw_loopback_connect_timeout_sec(connect_ms);
+	(void)setsockopt(fd, IPPROTO_TCP, TCP_CONNECTIONTIMEOUT, &conn_sec, sizeof(conn_sec));
+#endif
+	int snd_ms = (connect_ms > 0 && (io_ms <= 0 || connect_ms < io_ms)) ? connect_ms : io_ms;
+	hakios_set_sock_timeout_ms(fd, SO_SNDTIMEO, snd_ms > 0 ? snd_ms : 250);
+	hakios_set_sock_timeout_ms(fd, SO_RCVTIMEO, io_ms > 0 ? io_ms : 250);
+}
+
+static os_log_t
+hakios_os_log_handle(void)
+{
+	static os_log_t s_log = NULL;
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{
+		s_log = os_log_create("org.unixnu.apple-auth-store", "compat");
+	});
+	return s_log != NULL ? s_log : OS_LOG_DEFAULT;
+}
+
 static void
 hakios_say(const char *fmt, ...)
 {
 	char line[320];
 	va_list ap;
 	int n = snprintf(line, sizeof(line), "hakios: appleauth(%s): ", g_proc[0] ? g_proc : "?");
+	if (n < 0 || (size_t)n >= sizeof(line)) return;
 	va_start(ap, fmt);
-	n += vsnprintf(line + n, sizeof(line) - (size_t)n, fmt, ap);
+	int body = vsnprintf(line + n, sizeof(line) - (size_t)n, fmt, ap);
 	va_end(ap);
-	if (n > (int)sizeof(line) - 2) {
-		n = (int)sizeof(line) - 2;
-	}
-	line[n++] = '\n';
-	int fd = open("/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK);
-	if (fd >= 0) {
-		(void)write(fd, line, (size_t)n);
-		close(fd);
-	}
+	if (body < 0) return;
+	size_t len = (size_t)n + (size_t)body;
+	if (len >= sizeof(line)) len = sizeof(line) - 1u;
+	while (len > 0u && (line[len - 1u] == '\n' || line[len - 1u] == '\r')) len--;
+	line[len] = '\0';
+	if (len > 0u) os_log_with_type(hakios_os_log_handle(), OS_LOG_TYPE_DEFAULT, "%{public}s", line);
 }
 
 static int
@@ -329,6 +360,8 @@ static char g_ani_url_cached[256] = "";
 static int64_t g_ani_url_checked_ms = 0LL;
 static NSDictionary *g_ani_hdrs_cached = nil;
 static int64_t g_ani_hdrs_cached_ms = 0LL;
+static volatile int g_ani_warmup_inflight = 0;
+static volatile int g_ams_warmup_inflight = 0;
 
 static bool
 hakios_read_anisette_url(char *out, size_t cap)
@@ -364,7 +397,7 @@ hakios_read_anisette_url(char *out, size_t cap)
 				}
 			}
 			close(fd);
-		} else if (errno == ENOENT) {
+		} else if (rw_anisette_open_err_uses_default(errno)) {
 			strlcpy(url_buf, HAKIOS_AUTH_DEFAULT_ANISETTE, sizeof(url_buf));
 		}
 	}
@@ -427,17 +460,14 @@ hakios_loopback_anisette_get(const char *override_path, bool bypass_cache)
 	}
 	const char *req_path = (override_path != NULL && override_path[0] == '/') ? override_path : path;
 
+	bool is_main = hakios_is_main_thread();
+	int io_ms = (int)rw_sync_http_loopback_timeout_ms(25, is_main);
 	int fd = socket(AF_INET, SOCK_STREAM, 0);
 	if (fd < 0) {
 		hakios_say("anisette socket() failed errno=%d", errno);
 		return nil;
 	}
-	int one = 1;
-	(void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-	struct timeval rcv_tv = { .tv_sec = 25, .tv_usec = 0 };
-	struct timeval snd_tv = { .tv_sec = 4, .tv_usec = 0 };
-	(void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rcv_tv, sizeof(rcv_tv));
-	(void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &snd_tv, sizeof(snd_tv));
+	hakios_configure_loopback_socket(fd, is_main ? 80 : 1000, io_ms);
 
 	struct sockaddr_in sa;
 	memset(&sa, 0, sizeof(sa));
@@ -447,10 +477,18 @@ hakios_loopback_anisette_get(const char *override_path, bool bypass_cache)
 	sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 
 	int64_t t0 = hakios_monotonic_ms();
-	if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+	int rc;
+	do { rc = connect(fd, (struct sockaddr *)&sa, sizeof(sa)); } while (rc < 0 && errno == EINTR);
+	if (rc != 0) {
 		int e = errno;
 		close(fd);
 		hakios_say("anisette connect 127.0.0.1:%u failed errno=%d (%s)", (unsigned)port, e, strerror(e));
+		if (is_main && __atomic_exchange_n(&g_ani_warmup_inflight, 1, __ATOMIC_ACQ_REL) == 0) {
+			dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+				@autoreleasepool { (void)hakios_loopback_anisette_get(override_path, bypass_cache); }
+				__atomic_store_n(&g_ani_warmup_inflight, 0, __ATOMIC_RELEASE);
+			});
+		}
 		return nil;
 	}
 	char req[384];
@@ -541,14 +579,16 @@ hakios_reprovision_anisette(void)
 static NSString *
 hakios_gsa_client_info(NSDictionary *hdrs)
 {
-	id v = hdrs[@"X-Hakios-GSA-Client-Info"] ?: hdrs[@"X-UniXNU-GSA-Client-Info"] ?: hdrs[@"X-MMe-Client-Info"];
+	id v = hdrs[@"X-Redwood-GSA-Client-Info"] ?: hdrs[@"X-Hakios-GSA-Client-Info"] ?:
+	    hdrs[@"X-UniXNU-GSA-Client-Info"] ?: hdrs[@"X-MMe-Client-Info"];
 	return ([v isKindOfClass:[NSString class]] && [(NSString *)v length] > 0) ? (NSString *)v : nil;
 }
 
 static NSString *
 hakios_gsa_device_id(NSDictionary *hdrs)
 {
-	id v = hdrs[@"X-Hakios-GSA-Device-Id"] ?: hdrs[@"X-UniXNU-GSA-Device-Id"] ?: hdrs[@"X-Mme-Device-Id"];
+	id v = hdrs[@"X-Redwood-GSA-Device-Id"] ?: hdrs[@"X-Hakios-GSA-Device-Id"] ?:
+	    hdrs[@"X-UniXNU-GSA-Device-Id"] ?: hdrs[@"X-Mme-Device-Id"];
 	return ([v isKindOfClass:[NSString class]] && [(NSString *)v length] > 0) ? (NSString *)v : nil;
 }
 
@@ -1204,6 +1244,35 @@ hook_svc_att_req(id self, SEL _cmd, id reqData, void (^completion)(id, NSError *
 	if (fn != NULL) fn(self, _cmd, reqData, completion);
 }
 
+static uint32_t g_att_relay_log_cnt = 0u;
+static void (*orig_svc_iatt_req)(id, SEL, id, void (^)(id, NSError *));
+static void
+hook_svc_iatt_req(id self, SEL _cmd, id reqData, void (^completion)(id, NSError *))
+{
+	char url[256];
+	if (completion != nil && hakios_read_anisette_url(url, sizeof(url))) {
+		void (^cb)(id, NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			id baa = hakios_build_ak_baa_attestation_data(hakios_fetch_anisette_headers());
+			if (baa != nil) {
+				if (__atomic_fetch_add(&g_att_relay_log_cnt, 1u, __ATOMIC_RELAXED) < 8u) {
+					hakios_say("AKAnisetteProvisioningService _attestation relay OK");
+				}
+				cb(baa, nil);
+				return;
+			}
+			void (*fn)(id, SEL, id, void (^)(id, NSError *)) =
+			    __atomic_load_n(&orig_svc_iatt_req, __ATOMIC_ACQUIRE);
+			if (fn != NULL) fn(self, _cmd, reqData, cb);
+			else cb(nil, nil);
+		});
+		return;
+	}
+	void (*fn)(id, SEL, id, void (^)(id, NSError *)) =
+	    __atomic_load_n(&orig_svc_iatt_req, __ATOMIC_ACQUIRE);
+	if (fn != NULL) fn(self, _cmd, reqData, completion);
+}
+
 static void (*orig_svc_att_dev)(id, SEL, id, id, void (^)(id, NSError *));
 static void
 hook_svc_att_dev(id self, SEL _cmd, id device, id req, void (^completion)(id, NSError *))
@@ -1853,37 +1922,16 @@ hakios_nac_local_http(const char *method, const char *path, NSData *body, int ti
 	    body.length > HAKIOS_NAC_MAX_BODY_BYTES) return nil;
 	int fd = socket(AF_INET, SOCK_STREAM, 0);
 	if (fd < 0) return nil;
-	int one = 1;
-	(void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-	int flags = fcntl(fd, F_GETFL, 0);
-	if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) {
-		close(fd);
-		return nil;
-	}
+	hakios_configure_loopback_socket(fd, timeout_ms < 2000 ? timeout_ms : 2000, timeout_ms);
 	struct sockaddr_in addr;
 	memset(&addr, 0, sizeof(addr));
 	addr.sin_len = sizeof(addr);
 	addr.sin_family = AF_INET;
 	addr.sin_port = htons(port);
 	addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-	int rc = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
-	if (rc != 0) {
-		if (errno != EINPROGRESS) { close(fd); return nil; }
-		struct pollfd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
-		int pr;
-		int connect_ms = timeout_ms < 2000 ? timeout_ms : 2000;
-		do { pr = poll(&pfd, 1, connect_ms); } while (pr < 0 && errno == EINTR);
-		int so_err = 0;
-		socklen_t so_len = sizeof(so_err);
-		if (pr <= 0 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &so_len) != 0 || so_err != 0) {
-			close(fd);
-			return nil;
-		}
-	}
-	if (fcntl(fd, F_SETFL, flags) != 0) { close(fd); return nil; }
-	struct timeval tv = { .tv_sec = timeout_ms / 1000, .tv_usec = (timeout_ms % 1000) * 1000 };
-	(void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-	(void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	int rc;
+	do { rc = connect(fd, (struct sockaddr *)&addr, sizeof(addr)); } while (rc < 0 && errno == EINTR);
+	if (rc != 0) { close(fd); return nil; }
 
 	NSString *head = [NSString stringWithFormat:
 	    @"%s %s HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAccept: application/json\r\n"
@@ -1957,13 +2005,7 @@ hakios_nac_bridge_sign(const hakios_nac_signer_conf_t *conf, NSData *body)
 	}
 	int fd = socket(AF_INET, SOCK_STREAM, 0);
 	if (fd < 0) return nil;
-	int one = 1;
-	(void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-	int flags = fcntl(fd, F_GETFL, 0);
-	if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) {
-		close(fd);
-		return nil;
-	}
+	hakios_configure_loopback_socket(fd, 2000, 8000);
 
 	struct sockaddr_in addr;
 	memset(&addr, 0, sizeof(addr));
@@ -1972,24 +2014,11 @@ hakios_nac_bridge_sign(const hakios_nac_signer_conf_t *conf, NSData *body)
 	addr.sin_port = htons(conf->port);
 	addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 
-	int rc = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
-	if (rc != 0) {
-		if (errno != EINPROGRESS) { close(fd); return nil; }
-		struct pollfd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
-		int pr;
-		do { pr = poll(&pfd, 1, 2000); } while (pr < 0 && errno == EINTR);
-		int so_err = 0;
-		socklen_t so_len = sizeof(so_err);
-		if (pr <= 0 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &so_len) != 0 || so_err != 0) {
-			close(fd);
-			return nil;
-		}
-	}
-	if (fcntl(fd, F_SETFL, flags) != 0) { close(fd); return nil; }
-
-	struct timeval snd_tv = { 4, 0 }, rcv_tv = { 8, 0 };
-	(void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &snd_tv, sizeof(snd_tv));
-	(void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rcv_tv, sizeof(rcv_tv));
+	int rc;
+	do { rc = connect(fd, (struct sockaddr *)&addr, sizeof(addr)); } while (rc < 0 && errno == EINTR);
+	if (rc != 0) { close(fd); return nil; }
+	hakios_set_sock_timeout_ms(fd, SO_SNDTIMEO, 4000);
+	hakios_set_sock_timeout_ms(fd, SO_RCVTIMEO, 8000);
 
 	uint64_t req_id = __atomic_add_fetch(&g_nac_req_seq, 1ULL, __ATOMIC_RELAXED);
 	NSString *nonceStr = [NSString stringWithUTF8String:conf->nonce];
@@ -2381,7 +2410,8 @@ hook_aa_ctx_appleid_hdrs(id self, SEL _cmd, id session, id task, id response,
 static NSData *
 hakios_nac_sign_authkit(NSData *body)
 {
-	if (body == nil || body.length > HAKIOS_NAC_MAX_BODY_BYTES || hakios_nac_cb_is_open()) return nil;
+	if (body == nil || body.length > HAKIOS_NAC_MAX_BODY_BYTES || hakios_is_main_thread() ||
+	    hakios_nac_cb_is_open()) return nil;
 	hakios_nac_signer_conf_t conf;
 	hakios_read_cached_nac_conf(&conf);
 	NSData *sig = nil;
@@ -2447,24 +2477,24 @@ hakios_align_webview_request(NSMutableURLRequest *req)
 	hakios_apply_gsa_identity_to_request(req, true);
 }
 
-static void (*orig_ak_srl_sign_comp)(id, SEL, NSMutableURLRequest *, void (^)(void));
+static void (*orig_ak_srl_sign_comp)(id, SEL, NSMutableURLRequest *, void (^)(BOOL, NSError *));
 static void (*orig_ak_srl_sign_common)(id, SEL, NSMutableURLRequest *);
 
 static void
-hook_ak_srl_sign_comp(id self, SEL _cmd, NSMutableURLRequest *req, void (^completion)(void))
+hook_ak_srl_sign_comp(id self, SEL _cmd, NSMutableURLRequest *req, void (^completion)(BOOL, NSError *))
 {
-	void (*fn)(id, SEL, NSMutableURLRequest *, void (^)(void)) =
+	void (*fn)(id, SEL, NSMutableURLRequest *, void (^)(BOOL, NSError *)) =
 	    __atomic_load_n(&orig_ak_srl_sign_comp, __ATOMIC_ACQUIRE);
 	if (fn != NULL) {
-		void (^cb)(void) = completion != nil ? [completion copy] : nil;
-		fn(self, _cmd, req, ^{
+		void (^cb)(BOOL, NSError *) = completion != nil ? [completion copy] : nil;
+		fn(self, _cmd, req, ^(BOOL ok, NSError *err) {
 			hakios_align_webview_request(req);
-			if (cb != nil) cb();
+			if (cb != nil) cb(ok, err);
 		});
 		return;
 	}
 	hakios_align_webview_request(req);
-	if (completion != nil) completion();
+	if (completion != nil) completion(YES, nil);
 }
 
 static void
@@ -2638,6 +2668,9 @@ install_auth_hooks(void)
 	(void)hakios_swizzle_method("AKAnisetteProvisioningService",
 	    "attestationDataForRequestData:completion:", false,
 	    (IMP)hook_svc_att_req, (IMP *)&orig_svc_att_req);
+	(void)hakios_swizzle_method("AKAnisetteProvisioningService",
+	    "_attestationDataForRequestData:completion:", false,
+	    (IMP)hook_svc_iatt_req, (IMP *)&orig_svc_iatt_req);
 	(void)hakios_swizzle_method("AKAnisetteProvisioningService",
 	    "attestationDataForDevice:withRequest:completion:", false,
 	    (IMP)hook_svc_att_dev, (IMP *)&orig_svc_att_dev);
@@ -3261,17 +3294,14 @@ hakios_loopback_http(const char *method, const char *req_path, const char *conte
 	}
 
 	t_in_ams_loopback++;
+	bool is_main = hakios_is_main_thread();
+	int io_ms = (int)rw_sync_http_loopback_timeout_ms(timeout_sec > 0 ? timeout_sec : 20, is_main);
 	int fd = socket(AF_INET, SOCK_STREAM, 0);
 	if (fd < 0) {
 		t_in_ams_loopback--;
 		return nil;
 	}
-	int one = 1;
-	(void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-	struct timeval rcv_tv = { .tv_sec = timeout_sec > 0 ? timeout_sec : 20, .tv_usec = 0 };
-	struct timeval snd_tv = { .tv_sec = 5, .tv_usec = 0 };
-	(void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rcv_tv, sizeof(rcv_tv));
-	(void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &snd_tv, sizeof(snd_tv));
+	hakios_configure_loopback_socket(fd, is_main ? 80 : 1000, io_ms);
 
 	struct sockaddr_in sa;
 	memset(&sa, 0, sizeof(sa));
@@ -3280,9 +3310,26 @@ hakios_loopback_http(const char *method, const char *req_path, const char *conte
 	sa.sin_port = htons(port);
 	sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 
-	if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+	int rc;
+	do { rc = connect(fd, (struct sockaddr *)&sa, sizeof(sa)); } while (rc < 0 && errno == EINTR);
+	if (rc != 0) {
 		close(fd);
 		t_in_ams_loopback--;
+		if (is_main && __atomic_exchange_n(&g_ams_warmup_inflight, 1, __ATOMIC_ACQ_REL) == 0) {
+			char *warm_method = strdup(method);
+			char *warm_path = strdup(req_path);
+			char *warm_type = content_type != NULL ? strdup(content_type) : NULL;
+			dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+				long warm_status = 0L;
+				@autoreleasepool {
+					(void)hakios_loopback_http(warm_method, warm_path, warm_type, req_body, timeout_sec, &warm_status);
+				}
+				free(warm_method);
+				free(warm_path);
+				free(warm_type);
+				__atomic_store_n(&g_ams_warmup_inflight, 0, __ATOMIC_RELEASE);
+			});
+		}
 		return nil;
 	}
 
@@ -4126,11 +4173,71 @@ hakios_install_fairplayd_guard(void)
 static int g_fp_disk_cache = 0;
 static bool g_fp_ipc_active = false;
 
+typedef CFMutableDictionaryRef (*hakios_io_matching_fn_t)(const char *name);
+typedef uint32_t (*hakios_io_get_svc_fn_t)(uint32_t main_port, CFDictionaryRef matching);
+typedef int (*hakios_io_release_fn_t)(uint32_t obj);
+
+static int
+hakios_iokit_service_exists(
+    hakios_io_matching_fn_t fn_matching,
+    hakios_io_get_svc_fn_t fn_get_svc,
+    hakios_io_release_fn_t fn_release,
+    const char *class_name)
+{
+	CFMutableDictionaryRef dict = fn_matching(class_name);
+	if (dict == NULL) return -1;
+	uint32_t svc = fn_get_svc(0u, dict);
+	if (svc != 0u) {
+		(void)fn_release(svc);
+		return 1;
+	}
+	return 0;
+}
+
+static rw_fp_hw_probe_t
+hakios_fp_probe_apple_hw_iokit(void)
+{
+	void *iok = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY | RTLD_LOCAL);
+	void *sym_handle = iok != NULL ? iok : RTLD_DEFAULT;
+	hakios_io_matching_fn_t fn_matching = (hakios_io_matching_fn_t)dlsym(sym_handle, "IOServiceMatching");
+	hakios_io_get_svc_fn_t fn_get_svc =
+	    (hakios_io_get_svc_fn_t)dlsym(sym_handle, "IOServiceGetMatchingService");
+	hakios_io_release_fn_t fn_release = (hakios_io_release_fn_t)dlsym(sym_handle, "IOObjectRelease");
+	if (fn_matching == NULL || fn_get_svc == NULL || fn_release == NULL) {
+		return RW_FP_HW_PROBE_INDETERMINATE;
+	}
+	int has_res = hakios_iokit_service_exists(fn_matching, fn_get_svc, fn_release, "IOResources");
+	if (has_res <= 0) return rw_fp_classify_hw_iokit(has_res, 0, 0);
+	int has_sep = hakios_iokit_service_exists(fn_matching, fn_get_svc, fn_release, "AppleSEPManager");
+	if (has_sep <= 0) return rw_fp_classify_hw_iokit(has_res, has_sep, 0);
+	int has_fp = hakios_iokit_service_exists(fn_matching, fn_get_svc, fn_release,
+	    "com_apple_driver_FairPlayIOKit");
+	if (has_fp == 0) {
+		has_fp = hakios_iokit_service_exists(fn_matching, fn_get_svc, fn_release, "FairPlayIOKit");
+	}
+	return rw_fp_classify_hw_iokit(has_res, has_sep, has_fp);
+}
+
 static bool
 hakios_fp_daemons_present(void)
 {
 	int cached = __atomic_load_n(&g_fp_disk_cache, __ATOMIC_ACQUIRE);
 	if (cached != 0) return cached > 0;
+	const char *fp_env = getenv("UNIXNU_FP_INTERPOSE");
+	if (!rw_fp_native_daemon_available(fp_env, RW_FP_HW_PROBE_PRESENT, false, true)) {
+		__atomic_store_n(&g_fp_disk_cache, -1, __ATOMIC_RELEASE);
+		return false;
+	}
+	rw_fp_hw_probe_t hw_probe = hakios_fp_probe_apple_hw_iokit();
+	if (!rw_fp_native_daemon_available(fp_env, hw_probe, false, true)) {
+		__atomic_store_n(&g_fp_disk_cache, -1, __ATOMIC_RELEASE);
+		return false;
+	}
+	bool has_fp_dev = access("/dev/unixnu_fp", F_OK) == 0;
+	if (!rw_fp_native_daemon_available(fp_env, hw_probe, has_fp_dev, true)) {
+		__atomic_store_n(&g_fp_disk_cache, -1, __ATOMIC_RELEASE);
+		return false;
+	}
 	static const char *const paths[] = {
 		"/System/Library/LaunchDaemons/com.apple.fairplayd.H2.plist",
 		"/System/Library/LaunchDaemons/com.apple.fairplayd.A2.plist",
@@ -4181,8 +4288,15 @@ hakios_fp_daemons_present(void)
 		found = rw_fp_daemons_effective_present(exists, labels, 4, disabled, disabled_len);
 		free(heap_buf);
 	}
+	found = rw_fp_native_daemon_available(fp_env, hw_probe, has_fp_dev, found);
 	__atomic_store_n(&g_fp_disk_cache, found ? 1 : -1, __ATOMIC_RELEASE);
 	return found;
+}
+
+__attribute__((visibility("default"))) bool
+hakios_fp_native_daemon_available(void)
+{
+	return hakios_fp_daemons_present();
 }
 
 static bool
@@ -4213,28 +4327,50 @@ hook_fp_bootstrap_look_up2(mach_port_t bp, const char *name, mach_port_t *sp, pi
 	return bootstrap_look_up2(bp, name, sp, pid, flags);
 }
 
+typedef id (*hakios_xpc_init_mach_fn_t)(__attribute__((ns_consumed)) id, SEL, id, NSUInteger)
+    __attribute__((ns_returns_retained));
+typedef id (*hakios_xpc_init_ep_fn_t)(__attribute__((ns_consumed)) id, SEL, id)
+    __attribute__((ns_returns_retained));
+static hakios_xpc_init_mach_fn_t orig_fp_xpc_init_mach = NULL;
+
+__attribute__((ns_returns_retained))
+static id
+hook_fp_xpc_init_mach(__attribute__((ns_consumed)) id self, SEL _cmd, id serviceName, NSUInteger options)
+{
+	hakios_xpc_init_mach_fn_t orig_fn = __atomic_load_n(&orig_fp_xpc_init_mach, __ATOMIC_ACQUIRE);
+	const char *svc = [serviceName isKindOfClass:[NSString class]] ? [(NSString *)serviceName UTF8String] : NULL;
+	if (__atomic_load_n(&g_fp_ipc_active, __ATOMIC_ACQUIRE) && hakios_fp_service_name(svc)) {
+		Class listenerCls = objc_getClass("NSXPCListener");
+		SEL s_anon = sel_registerName("anonymousListener");
+		SEL s_ep = sel_registerName("endpoint");
+		SEL s_init_ep = sel_registerName("initWithListenerEndpoint:");
+		if (listenerCls != Nil && [(id)listenerCls respondsToSelector:s_anon] &&
+		    [self respondsToSelector:s_init_ep]) {
+			id listener = ((id (*)(id, SEL))objc_msgSend)((id)listenerCls, s_anon);
+			id ep = (listener != nil && [listener respondsToSelector:s_ep])
+			    ? ((id (*)(id, SEL))objc_msgSend)(listener, s_ep) : nil;
+			if (ep != nil) {
+				id conn = ((hakios_xpc_init_ep_fn_t)objc_msgSend)(self, s_init_ep, ep);
+				rw_fp_finalize_dead_nsxpc(listener, conn);
+				return conn;
+			}
+			if (listener != nil) rw_fp_finalize_dead_nsxpc(listener, nil);
+		}
+	}
+	return orig_fn != NULL ? orig_fn(self, _cmd, serviceName, options) : nil;
+}
+
+static _Thread_local unsigned t_in_fp_xpc_create = 0u;
+
 static xpc_connection_t
 hook_fp_xpc_create_mach(const char *name, dispatch_queue_t targetq, uint64_t flags)
 {
-	if (__atomic_load_n(&g_fp_ipc_active, __ATOMIC_ACQUIRE) && hakios_fp_service_name(name)) {
-		xpc_connection_t listener = xpc_connection_create(NULL, NULL);
-		xpc_connection_t client = NULL;
-		if (listener != NULL) {
-			xpc_endpoint_t ep = xpc_endpoint_create(listener);
-			if (ep != NULL) {
-				client = xpc_connection_create_from_endpoint(ep);
-				if (client != NULL && targetq != NULL) {
-					xpc_connection_set_target_queue(client, targetq);
-				}
-			}
-			xpc_connection_set_event_handler(listener, ^(xpc_object_t event) { (void)event; });
-			xpc_connection_cancel(listener);
-			xpc_connection_resume(listener);
-		}
-		if (client != NULL) {
-			xpc_connection_cancel(client);
-			return client;
-		}
+	if (t_in_fp_xpc_create == 0u && __atomic_load_n(&g_fp_ipc_active, __ATOMIC_ACQUIRE) &&
+	    hakios_fp_service_name(name)) {
+		t_in_fp_xpc_create++;
+		xpc_connection_t client = rw_fp_create_dead_xpc_client();
+		t_in_fp_xpc_create--;
+		if (client != NULL) return client;
 	}
 	return xpc_connection_create_mach_service(name, targetq, flags);
 }
@@ -4380,6 +4516,8 @@ static void
 install_fp_guard_hooks(void)
 {
 	if (!g_fp_active || hakios_fp_daemons_present()) return;
+	(void)hakios_swizzle_method("NSXPCConnection", "initWithMachServiceName:options:", false,
+	    (IMP)hook_fp_xpc_init_mach, (IMP *)&orig_fp_xpc_init_mach);
 	(void)hakios_swizzle_method("AMSFairPlayContext", "fairplayContextIDWithError:", false,
 	    (IMP)hook_ams_fp_unavailable, (IMP *)&orig_ams_fp_ctx);
 	(void)hakios_swizzle_method("AMSKeybag", "fairplayContextWithError:", false,
@@ -4782,6 +4920,8 @@ install_nehelper_hooks(void)
 
 static pthread_mutex_t g_hook_mu = PTHREAD_MUTEX_INITIALIZER;
 static int g_in_add_image = 0;
+static volatile int g_rehook_armed = 0;
+static dispatch_queue_t g_rehook_queue = NULL;
 
 static void
 hakios_install_active_hooks(void)
@@ -4829,10 +4969,14 @@ hakios_image_added(const struct mach_header *hdr, intptr_t slide)
 {
 	(void)hdr;
 	(void)slide;
-	if (g_disabled || __atomic_load_n(&g_in_add_image, __ATOMIC_ACQUIRE) != 0) {
+	if (g_disabled || __atomic_load_n(&g_in_add_image, __ATOMIC_ACQUIRE) != 0 ||
+	    __atomic_exchange_n(&g_rehook_armed, 1, __ATOMIC_ACQ_REL) != 0) {
 		return;
 	}
-	hakios_install_active_hooks();
+	dispatch_async(g_rehook_queue, ^{
+		__atomic_store_n(&g_rehook_armed, 0, __ATOMIC_RELEASE);
+		if (!g_disabled) hakios_install_active_hooks();
+	});
 }
 
 __attribute__((constructor))
@@ -4920,6 +5064,8 @@ hakios_apple_auth_hooks_init(void)
 	if (g_icloud_on && (g_is_preferences || g_is_accountsd || strcmp(g_proc, "amsengagementd") == 0)) {
 		hakios_install_fairplayd_guard();
 	}
+	g_rehook_queue = dispatch_queue_create("org.unixnu.apple-auth-store.rehook", DISPATCH_QUEUE_SERIAL);
+	(void)hakios_os_log_handle();
 	hakios_install_active_hooks();
 	if ((g_is_cloudd && (g_icloud_on || g_cloudd_persona_on)) || (g_is_apsd && g_apns_on) ||
 	    ((g_is_icloud_auth_client || g_is_store_proc) && g_icloud_on) ||

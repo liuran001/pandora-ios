@@ -1007,7 +1007,7 @@ rw_resolve_sc_once(void)
 }
 
 static std::vector<std::string>
-discover_ipv4_dns_servers(void)
+discover_system_ipv4_dns_servers(void)
 {
 	std::vector<std::string> servers;
 	auto add_v4 = [&](const char *s) {
@@ -1044,10 +1044,6 @@ discover_ipv4_dns_servers(void)
 			CFRelease(store);
 		}
 	}
-	/* Multi-carrier / multi-edge public DNS supplements (mitigates dead ISP Apple edge IPs) */
-	add_v4("223.5.5.5");
-	add_v4("119.29.29.29");
-	add_v4("1.1.1.1");
 	return servers;
 }
 
@@ -1215,18 +1211,28 @@ https_apple_ipv4(NSString *method, NSString *urlStr, NSDictionary *hdrs, NSData 
 	if (u.query.length) path = [path stringByAppendingFormat:@"?%@", u.query];
 
 	std::vector<struct in_addr> ips;
-	auto servers = discover_ipv4_dns_servers();
-	for (const auto &srv : servers) {
+	auto count_good = [&](size_t from_idx, bool *has_fake_out) -> size_t {
+		size_t good = 0u;
+		bool fake = false;
+		for (size_t i = from_idx; i < ips.size(); i++) {
+			if (fuxi_ani_is_fake_ip_v4(ntohl(ips[i].s_addr))) fake = true;
+			if (!is_bad_ip(ips[i])) good++;
+		}
+		if (has_fake_out != NULL) *has_fake_out = fake;
+		return good;
+	};
+
+	bool has_fake_ip = false;
+	size_t sys_good = 0u;
+	auto sys_servers = discover_system_ipv4_dns_servers();
+	for (const auto &srv : sys_servers) {
 		if (g_stop) return nil;
 		udp_dns_a_all(srv.c_str(), host.UTF8String, ips);
-		size_t good = 0;
-		for (const auto &ip : ips) {
-			if (!is_bad_ip(ip)) good++;
-		}
-		if (good >= 2u) break;
+		sys_good = count_good(0u, &has_fake_ip);
+		if (fuxi_ani_dns_should_stop(sys_good, true, has_fake_ip)) break;
 	}
 	if (g_stop) return nil;
-	if (ips.empty()) {
+	if (sys_good == 0u) {
 		struct addrinfo hints, *res = NULL;
 		memset(&hints, 0, sizeof(hints));
 		hints.ai_family = AF_INET;
@@ -1236,6 +1242,7 @@ https_apple_ipv4(NSString *method, NSString *urlStr, NSDictionary *hdrs, NSData 
 				push_unique_ip(ips, ((struct sockaddr_in *)p->ai_addr)->sin_addr);
 			}
 			freeaddrinfo(res);
+			sys_good = count_good(0u, &has_fake_ip);
 		}
 	}
 
@@ -1243,41 +1250,58 @@ https_apple_ipv4(NSString *method, NSString *urlStr, NSDictionary *hdrs, NSData 
 	SSLContextRef ssl = NULL;
 	char ipbuf[64] = "";
 	int tls_attempts = 0;
-	/* Pass 1: try non-blacklisted IPs first (1.8s fast failover + TLS handshake failover);
-	 * Pass 2: fallback to blacklisted IPs if all failed. */
-	for (int pass = 0; pass < 2 && ssl == NULL && !g_stop; pass++) {
-		for (const auto &ip : ips) {
-			if (g_stop || tls_attempts >= 4) break;
-			bool bad = is_bad_ip(ip);
-			if ((pass == 0 && bad) || (pass == 1 && !bad)) continue;
-			inet_ntop(AF_INET, &ip, ipbuf, sizeof(ipbuf));
-			int cand_fd = connect_nonblock_ms(ip, 443, 1800);
-			if (cand_fd < 0) {
-				if (pass == 0) mark_bad_ip(ip);
-				continue;
+	auto try_connect_range = [&](size_t start_idx, size_t end_idx) {
+		for (int pass = 0; pass < 2 && ssl == NULL && !g_stop; pass++) {
+			for (size_t idx = start_idx; idx < end_idx; idx++) {
+				const auto &ip = ips[idx];
+				if (g_stop || tls_attempts >= 4) break;
+				bool bad = is_bad_ip(ip);
+				if ((pass == 0 && bad) || (pass == 1 && !bad)) continue;
+				inet_ntop(AF_INET, &ip, ipbuf, sizeof(ipbuf));
+				int cand_fd = connect_nonblock_ms(ip, 443, 1800);
+				if (cand_fd < 0) {
+					if (pass == 0) mark_bad_ip(ip);
+					continue;
+				}
+				tls_attempts++;
+				SSLContextRef cand_ssl = SSLCreateContext(NULL, kSSLClientSide, kSSLStreamType);
+				if (!cand_ssl) {
+					close(cand_fd);
+					continue;
+				}
+				fd = cand_fd;
+				SSLSetIOFuncs(cand_ssl, st_read, st_write);
+				SSLSetConnection(cand_ssl, &fd);
+				SSLSetPeerDomainName(cand_ssl, host.UTF8String, strlen(host.UTF8String));
+				OSStatus hs = SSLHandshake(cand_ssl);
+				if (hs != noErr) {
+					fprintf(stderr, "[hakios-anisetted] TLS handshake %s (%s) err=%d\n",
+					    host.UTF8String, ipbuf, (int)hs);
+					CFRelease(cand_ssl);
+					close(fd);
+					fd = -1;
+					if (pass == 0) mark_bad_ip(ip);
+					continue;
+				}
+				ssl = cand_ssl;
+				break;
 			}
-			tls_attempts++;
-			SSLContextRef cand_ssl = SSLCreateContext(NULL, kSSLClientSide, kSSLStreamType);
-			if (!cand_ssl) {
-				close(cand_fd);
-				continue;
-			}
-			fd = cand_fd;
-			SSLSetIOFuncs(cand_ssl, st_read, st_write);
-			SSLSetConnection(cand_ssl, &fd);
-			SSLSetPeerDomainName(cand_ssl, host.UTF8String, strlen(host.UTF8String));
-			OSStatus hs = SSLHandshake(cand_ssl);
-			if (hs != noErr) {
-				fprintf(stderr, "[hakios-anisetted] TLS handshake %s (%s) err=%d\n", host.UTF8String, ipbuf, (int)hs);
-				CFRelease(cand_ssl);
-				close(fd);
-				fd = -1;
-				if (pass == 0) mark_bad_ip(ip);
-				continue;
-			}
-			ssl = cand_ssl;
-			break;
 		}
+	};
+
+	size_t sys_end = ips.size();
+	if (sys_end > 0u) try_connect_range(0u, sys_end);
+	if (ssl == NULL && !g_stop &&
+	    fuxi_ani_dns_should_try_public_fallback(sys_good, has_fake_ip, sys_end > 0u)) {
+		static const char *const kFallbackDns[] = { "223.5.5.5", "119.29.29.29", "1.1.1.1" };
+		size_t fb_start = ips.size();
+		for (size_t i = 0u; i < sizeof(kFallbackDns) / sizeof(kFallbackDns[0]); i++) {
+			if (g_stop) return nil;
+			udp_dns_a_all(kFallbackDns[i], host.UTF8String, ips);
+			size_t fb_good = count_good(fb_start, NULL);
+			if (fuxi_ani_dns_should_stop(fb_good, false, false)) break;
+		}
+		if (ips.size() > fb_start && !g_stop) try_connect_range(fb_start, ips.size());
 	}
 	if (fd < 0 || ssl == NULL) {
 		fprintf(stderr, "[hakios-anisetted] connect/TLS failed for %s (%zu candidates)\n", host.UTF8String, ips.size());
@@ -1351,7 +1375,10 @@ https_apple_ipv4(NSString *method, NSString *urlStr, NSDictionary *hdrs, NSData 
  * ============================================================================ */
 
 struct AnisetteState {
+	/* mu covers memory and local commits only; WAN provisioning uses the outer per-profile locks. */
 	pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+	pthread_mutex_t gsa_prov_mu = PTHREAD_MUTEX_INITIALIZER;
+	pthread_mutex_t store_prov_mu = PTHREAD_MUTEX_INITIALIZER;
 	std::string state_dir = RW_ANI_DEFAULT_STATE_DIR;
 	apple_auth::HardwareId hw{};
 	std::string device_id;
@@ -1366,6 +1393,8 @@ struct AnisetteState {
 	uint32_t next_prov_sid = 1u;
 	rw_ani_backoff_t gsa_backoff = { 0u, 0LL };
 	rw_ani_backoff_t store_backoff = { 0u, 0LL };
+	uint64_t gsa_epoch = 0ULL;
+	uint64_t store_epoch = 0ULL;
 
 	std::string meta_path(void) const { return state_dir + "/state.json"; }
 	std::string prof_path(void) const { return state_dir + "/profile.bin"; }
@@ -1488,26 +1517,77 @@ struct AnisetteState {
 		}
 	}
 
-	bool provision_locked(bool force_reset) {
+	std::string build_gsa_json_locked(void) {
+		std::string out;
+		if (!profile) return out;
+		try {
+			std::string mid = profile->machine_id_header();
+			std::string otp = profile->otp_header(apple_auth::time_counter(time(NULL)));
+			std::string now = iso_utc_now();
+			NSDictionary *d = @{
+				@"X-Apple-I-MD": rw_safe_nsstr(otp.c_str(), @""),
+				@"X-Apple-I-MD-M": rw_safe_nsstr(mid.c_str(), @""),
+				@"X-Apple-I-MD-RINFO": rw_safe_nsstr(routing_info.c_str(), @RW_ANI_DEFAULT_RINFO),
+				@"X-Apple-I-MD-LU": rw_safe_nsstr(local_user_hash.c_str(), @""),
+				@"X-Apple-I-Client-Time": rw_safe_nsstr(now.c_str(), @""),
+				@"X-Apple-I-TimeZone": @"UTC",
+				@"X-Apple-Locale": @"en_US",
+				@"X-Hakios-GSA-Client-Info": @RW_ANI_PROV_CLIENT_INFO,
+				@"X-Hakios-GSA-Device-Id": rw_safe_nsstr(device_id.c_str(), @""),
+				@"X-Redwood-GSA-Client-Info": @RW_ANI_PROV_CLIENT_INFO,
+				@"X-Redwood-GSA-Device-Id": rw_safe_nsstr(device_id.c_str(), @""),
+			};
+			NSData *json = [NSJSONSerialization dataWithJSONObject:d options:0 error:nil];
+			if (json.length) out.assign((const char *)json.bytes, json.length);
+		} catch (const std::exception &e) {
+			fprintf(stderr, "[hakios-anisetted] otp error: %s\n", e.what());
+		}
+		return out;
+	}
+
+	bool ensure_gsa_provisioned(bool force_reset) {
+		pthread_mutex_lock(&gsa_prov_mu);
+		apple_auth::HardwareId snap_hw{};
+		std::string snap_dev, snap_lu;
+		uint64_t snap_epoch = 0ULL;
+
+		pthread_mutex_lock(&mu);
 		if (force_reset) {
 			profile.reset();
+			gsa_epoch++;
 			unlink(prof_path().c_str());
 			rw_ani_backoff_on_success(&gsa_backoff);
 		}
-		if (profile) return true;
+		if (profile) {
+			pthread_mutex_unlock(&mu);
+			pthread_mutex_unlock(&gsa_prov_mu);
+			return true;
+		}
 		int64_t now_ms = rw_ani_monotonic_ms();
 		if (!force_reset && rw_ani_backoff_is_open(&gsa_backoff, now_ms)) {
+			pthread_mutex_unlock(&mu);
+			pthread_mutex_unlock(&gsa_prov_mu);
 			return false;
 		}
-
 		ensure_state_dir_locked();
 		ensure_identity_locked();
+		snap_hw = hw;
+		snap_dev = device_id;
+		snap_lu = local_user_hash;
+		snap_epoch = gsa_epoch;
+		pthread_mutex_unlock(&mu);
 
+		auto record_fail = [&]() {
+			pthread_mutex_lock(&mu);
+			int64_t dms = rw_ani_backoff_on_failure(&gsa_backoff, rw_ani_monotonic_ms(), 2000LL, 30000LL);
+			pthread_mutex_unlock(&mu);
+			return dms;
+		};
 		NSMutableDictionary *hdrs = [@{
 			@"User-Agent": @RW_ANI_PROV_USER_AGENT,
 			@"Content-Type": @"application/x-www-form-urlencoded",
-			@"X-Mme-Device-Id": rw_safe_nsstr(device_id.c_str(), @""),
-			@"X-Apple-I-MD-LU": rw_safe_nsstr(local_user_hash.c_str(), @""),
+			@"X-Mme-Device-Id": rw_safe_nsstr(snap_dev.c_str(), @""),
+			@"X-Apple-I-MD-LU": rw_safe_nsstr(snap_lu.c_str(), @""),
 			@"X-MMe-Client-Info": @RW_ANI_PROV_CLIENT_INFO,
 			@"X-Apple-Client-App-Name": @RW_ANI_PROV_APP_NAME,
 			@"X-Apple-I-Client-Time": rw_safe_nsstr(iso_utc_now().c_str(), @""),
@@ -1518,8 +1598,9 @@ struct AnisetteState {
 		long st = 0;
 		NSData *bagData = https_apple_ipv4(@"GET", @"https://gsa.apple.com/grandslam/GsService2/lookup", hdrs, nil, &st);
 		if (st != 200 || !bagData.length) {
-			int64_t dms = rw_ani_backoff_on_failure(&gsa_backoff, rw_ani_monotonic_ms(), 2000LL, 30000LL);
+			int64_t dms = record_fail();
 			fprintf(stderr, "[hakios-anisetted] lookup failed http=%ld (backoff=%lldms)\n", st, (long long)dms);
+			pthread_mutex_unlock(&gsa_prov_mu);
 			return false;
 		}
 		NSDictionary *bagPl = [NSPropertyListSerialization propertyListWithData:bagData options:0 format:NULL error:nil];
@@ -1528,8 +1609,9 @@ struct AnisetteState {
 		NSString *endUrl = [urls isKindOfClass:[NSDictionary class]] ? urls[@"midFinishProvisioning"] : nil;
 		if (![startUrl isKindOfClass:[NSString class]] || !startUrl.length ||
 		    ![endUrl isKindOfClass:[NSString class]] || !endUrl.length) {
-			(void)rw_ani_backoff_on_failure(&gsa_backoff, rw_ani_monotonic_ms(), 2000LL, 30000LL);
+			(void)record_fail();
 			fprintf(stderr, "[hakios-anisetted] lookup missing provisioning URLs\n");
+			pthread_mutex_unlock(&gsa_prov_mu);
 			return false;
 		}
 
@@ -1539,8 +1621,9 @@ struct AnisetteState {
 		    "<plist version=\"1.0\"><dict><key>Header</key><dict/><key>Request</key><dict/></dict></plist>";
 		NSData *spimResp = https_apple_ipv4(@"POST", startUrl, hdrs, [startXml dataUsingEncoding:NSUTF8StringEncoding], &st);
 		if (st != 200 || !spimResp.length) {
-			(void)rw_ani_backoff_on_failure(&gsa_backoff, rw_ani_monotonic_ms(), 2000LL, 30000LL);
+			(void)record_fail();
 			fprintf(stderr, "[hakios-anisetted] midStartProvisioning failed http=%ld\n", st);
+			pthread_mutex_unlock(&gsa_prov_mu);
 			return false;
 		}
 		NSDictionary *spimPl = [NSPropertyListSerialization propertyListWithData:spimResp options:0 format:NULL error:nil];
@@ -1548,17 +1631,17 @@ struct AnisetteState {
 		NSString *spimB64 = [spimRespDict isKindOfClass:[NSDictionary class]] ? spimRespDict[@"spim"] : nil;
 		NSData *spim = [spimB64 isKindOfClass:[NSString class]] ? [[NSData alloc] initWithBase64EncodedString:spimB64 options:0] : nil;
 		if (!spim.length) {
-			(void)rw_ani_backoff_on_failure(&gsa_backoff, rw_ani_monotonic_ms(), 2000LL, 30000LL);
+			(void)record_fail();
 			fprintf(stderr, "[hakios-anisetted] missing spim\n");
+			pthread_mutex_unlock(&gsa_prov_mu);
 			return false;
 		}
 
 		try {
 			apple_auth::ProvisioningSession ps(
 			    apple_auth::ByteView((const uint8_t *)spim.bytes, spim.length),
-			    hw, (uint32_t)time(NULL), apple_auth::ProfilePlatform::mac);
+			    snap_hw, (uint32_t)time(NULL), apple_auth::ProfilePlatform::mac);
 			std::string cpimB64 = apple_auth::base64(ps.request());
-
 			hdrs[@"X-Apple-I-Client-Time"] = rw_safe_nsstr(iso_utc_now().c_str(), @"");
 			NSString *endXml = [NSString stringWithFormat:
 			    @"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
@@ -1567,8 +1650,9 @@ struct AnisetteState {
 			    "<key>cpim</key><string>%s</string></dict></dict></plist>", cpimB64.c_str()];
 			NSData *endResp = https_apple_ipv4(@"POST", endUrl, hdrs, [endXml dataUsingEncoding:NSUTF8StringEncoding], &st);
 			if (st != 200 || !endResp.length) {
-				(void)rw_ani_backoff_on_failure(&gsa_backoff, rw_ani_monotonic_ms(), 2000LL, 30000LL);
+				(void)record_fail();
 				fprintf(stderr, "[hakios-anisetted] midFinishProvisioning failed http=%ld\n", st);
+				pthread_mutex_unlock(&gsa_prov_mu);
 				return false;
 			}
 			NSDictionary *endPl = [NSPropertyListSerialization propertyListWithData:endResp options:0 format:NULL error:nil];
@@ -1579,87 +1663,123 @@ struct AnisetteState {
 			NSData *ptm = [ptmB64 isKindOfClass:[NSString class]] ? [[NSData alloc] initWithBase64EncodedString:ptmB64 options:0] : nil;
 			NSData *tk = [tkB64 isKindOfClass:[NSString class]] ? [[NSData alloc] initWithBase64EncodedString:tkB64 options:0] : nil;
 			if (!ptm.length || tk.length != 16) {
-				(void)rw_ani_backoff_on_failure(&gsa_backoff, rw_ani_monotonic_ms(), 2000LL, 30000LL);
+				(void)record_fail();
 				fprintf(stderr, "[hakios-anisetted] invalid ptm/tk\n");
+				pthread_mutex_unlock(&gsa_prov_mu);
 				return false;
 			}
-
 			apple_auth::Block tkBlk{};
 			memcpy(tkBlk.data(), tk.bytes, 16);
 			auto p = ps.finish(apple_auth::ByteView((const uint8_t *)ptm.bytes, ptm.length), tkBlk);
-			auto blob = p.export_file(hw, RW_ANI_PROFILE_NAME);
+			auto blob = p.export_file(snap_hw, RW_ANI_PROFILE_NAME);
+			std::string new_rinfo = ([ri isKindOfClass:[NSString class]] && ri.length > 0)
+			    ? std::string(ri.UTF8String) : std::string(RW_ANI_DEFAULT_RINFO);
 
-			if ([ri isKindOfClass:[NSString class]] && ri.length > 0) {
-				routing_info = ri.UTF8String;
-			} else {
-				routing_info = RW_ANI_DEFAULT_RINFO;
+			pthread_mutex_lock(&mu);
+			bool committed = false;
+			if (gsa_epoch == snap_epoch) {
+				routing_info = new_rinfo;
+				(void)save_meta_locked();
+				(void)atomic_write_file(prof_path(), blob.data(), blob.size(), 0600);
+				profile = std::make_unique<apple_auth::Profile>(std::move(p));
+				rw_ani_backoff_on_success(&gsa_backoff);
+				committed = true;
 			}
-			(void)save_meta_locked();
-			(void)atomic_write_file(prof_path(), blob.data(), blob.size(), 0600);
-			profile = std::make_unique<apple_auth::Profile>(std::move(p));
-			rw_ani_backoff_on_success(&gsa_backoff);
-			fprintf(stderr, "[hakios-anisetted] provisioned OK (blob=%zu B, rinfo=%s)\n",
-			    blob.size(), routing_info.c_str());
-			return true;
+			pthread_mutex_unlock(&mu);
+			if (committed) {
+				fprintf(stderr, "[hakios-anisetted] provisioned OK (blob=%zu B, rinfo=%s)\n",
+				    blob.size(), new_rinfo.c_str());
+			}
+			pthread_mutex_unlock(&gsa_prov_mu);
+			return committed;
 		} catch (const std::exception &e) {
-			(void)rw_ani_backoff_on_failure(&gsa_backoff, rw_ani_monotonic_ms(), 2000LL, 30000LL);
+			(void)record_fail();
 			fprintf(stderr, "[hakios-anisetted] provision exception: %s\n", e.what());
+			pthread_mutex_unlock(&gsa_prov_mu);
 			return false;
 		}
 	}
 
 	std::string build_headers_json(bool force_reprovision) {
-		pthread_mutex_lock(&mu);
-		bool ok = provision_locked(force_reprovision);
-		std::string out;
-		if (ok && profile) {
-			try {
-				std::string mid = profile->machine_id_header();
-				std::string otp = profile->otp_header(apple_auth::time_counter(time(NULL)));
-				std::string now = iso_utc_now();
-				NSDictionary *d = @{
-					@"X-Apple-I-MD": rw_safe_nsstr(otp.c_str(), @""),
-					@"X-Apple-I-MD-M": rw_safe_nsstr(mid.c_str(), @""),
-					@"X-Apple-I-MD-RINFO": rw_safe_nsstr(routing_info.c_str(), @RW_ANI_DEFAULT_RINFO),
-					@"X-Apple-I-MD-LU": rw_safe_nsstr(local_user_hash.c_str(), @""),
-					@"X-Apple-I-Client-Time": rw_safe_nsstr(now.c_str(), @""),
-					@"X-Apple-I-TimeZone": @"UTC",
-					@"X-Apple-Locale": @"en_US",
-					@"X-Hakios-GSA-Client-Info": @RW_ANI_PROV_CLIENT_INFO,
-					@"X-Hakios-GSA-Device-Id": rw_safe_nsstr(device_id.c_str(), @""),
-				};
-				NSData *json = [NSJSONSerialization dataWithJSONObject:d options:0 error:nil];
-				if (json.length) {
-					out.assign((const char *)json.bytes, json.length);
-				}
-			} catch (const std::exception &e) {
-				fprintf(stderr, "[hakios-anisetted] otp error: %s\n", e.what());
+		if (!force_reprovision) {
+			pthread_mutex_lock(&mu);
+			if (profile) {
+				std::string out = build_gsa_json_locked();
+				pthread_mutex_unlock(&mu);
+				return out;
 			}
+			pthread_mutex_unlock(&mu);
 		}
+		if (!ensure_gsa_provisioned(force_reprovision)) return "";
+		pthread_mutex_lock(&mu);
+		std::string out = profile ? build_gsa_json_locked() : "";
 		pthread_mutex_unlock(&mu);
 		return out;
 	}
 
-	bool provision_store_locked(bool force_reset) {
+	std::string build_store_json_locked(void) {
+		std::string out;
+		if (!store_profile) return out;
+		try {
+			std::string mid = store_profile->machine_id_header();
+			std::string otp = store_profile->otp_header(apple_auth::time_counter(time(NULL)));
+			NSDictionary *d = @{
+				@"X-Apple-AMD": rw_safe_nsstr(otp.c_str(), @""),
+				@"X-Apple-AMD-M": rw_safe_nsstr(mid.c_str(), @""),
+				@"X-Apple-AMD-RINFO": rw_safe_nsstr(routing_info.c_str(), @RW_ANI_DEFAULT_RINFO),
+			};
+			NSData *json = [NSJSONSerialization dataWithJSONObject:d options:0 error:nil];
+			if (json.length) out.assign((const char *)json.bytes, json.length);
+		} catch (const std::exception &e) {
+			fprintf(stderr, "[hakios-anisetted] store otp error: %s\n", e.what());
+		}
+		return out;
+	}
+
+	bool ensure_store_provisioned(bool force_reset) {
+		pthread_mutex_lock(&store_prov_mu);
+		apple_auth::HardwareId snap_hw{};
+		std::string snap_dev, snap_lu, snap_guid;
+		uint64_t snap_epoch = 0ULL;
+
+		pthread_mutex_lock(&mu);
 		if (force_reset) {
 			store_profile.reset();
+			store_epoch++;
 			unlink(store_prof_path().c_str());
 			rw_ani_backoff_on_success(&store_backoff);
 		}
-		if (store_profile) return true;
+		if (store_profile) {
+			pthread_mutex_unlock(&mu);
+			pthread_mutex_unlock(&store_prov_mu);
+			return true;
+		}
 		int64_t now_ms = rw_ani_monotonic_ms();
 		if (!force_reset && rw_ani_backoff_is_open(&store_backoff, now_ms)) {
+			pthread_mutex_unlock(&mu);
+			pthread_mutex_unlock(&store_prov_mu);
 			return false;
 		}
-
 		ensure_state_dir_locked();
 		ensure_identity_locked();
+		snap_hw = hw;
+		snap_dev = device_id;
+		snap_lu = local_user_hash;
+		snap_guid = store_guid;
+		snap_epoch = store_epoch;
+		pthread_mutex_unlock(&mu);
 
+		auto record_fail = [&]() {
+			pthread_mutex_lock(&mu);
+			int64_t dms = rw_ani_backoff_on_failure(&store_backoff, rw_ani_monotonic_ms(), 2000LL, 30000LL);
+			pthread_mutex_unlock(&mu);
+			return dms;
+		};
 		NSMutableDictionary *hdrs = [@{
 			@"User-Agent": @RW_ANI_PROV_USER_AGENT,
 			@"Content-Type": @"application/x-www-form-urlencoded",
-			@"X-Mme-Device-Id": rw_safe_nsstr(device_id.c_str(), @""),
-			@"X-Apple-I-MD-LU": rw_safe_nsstr(local_user_hash.c_str(), @""),
+			@"X-Mme-Device-Id": rw_safe_nsstr(snap_dev.c_str(), @""),
+			@"X-Apple-I-MD-LU": rw_safe_nsstr(snap_lu.c_str(), @""),
 			@"X-MMe-Client-Info": @RW_ANI_PROV_CLIENT_INFO,
 			@"X-Apple-Client-App-Name": @RW_ANI_PROV_APP_NAME,
 			@"X-Apple-I-Client-Time": rw_safe_nsstr(iso_utc_now().c_str(), @""),
@@ -1670,26 +1790,28 @@ struct AnisetteState {
 		long st = 0;
 		NSData *bagData = https_apple_ipv4(@"GET", @"https://gsa.apple.com/grandslam/GsService2/lookup", hdrs, nil, &st);
 		if (st != 200 || !bagData.length) {
-			int64_t dms = rw_ani_backoff_on_failure(&store_backoff, rw_ani_monotonic_ms(), 2000LL, 30000LL);
+			int64_t dms = record_fail();
 			fprintf(stderr, "[hakios-anisetted] store lookup failed http=%ld (backoff=%lldms)\n", st, (long long)dms);
+			pthread_mutex_unlock(&store_prov_mu);
 			return false;
 		}
 		NSDictionary *bagPl = [NSPropertyListSerialization propertyListWithData:bagData options:0 format:NULL error:nil];
 		NSDictionary *urls = [bagPl isKindOfClass:[NSDictionary class]] ? bagPl[@"urls"] : nil;
 		NSString *startUrl = [urls isKindOfClass:[NSDictionary class]] ? urls[@"midStartProvisioning"] : nil;
 		if (![startUrl isKindOfClass:[NSString class]] || !startUrl.length) {
-			(void)rw_ani_backoff_on_failure(&store_backoff, rw_ani_monotonic_ms(), 2000LL, 30000LL);
+			(void)record_fail();
+			pthread_mutex_unlock(&store_prov_mu);
 			return false;
 		}
-
 		hdrs[@"X-Apple-I-Client-Time"] = rw_safe_nsstr(iso_utc_now().c_str(), @"");
 		NSString *startXml = @"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
 		    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
 		    "<plist version=\"1.0\"><dict><key>Header</key><dict/><key>Request</key><dict/></dict></plist>";
 		NSData *spimResp = https_apple_ipv4(@"POST", startUrl, hdrs, [startXml dataUsingEncoding:NSUTF8StringEncoding], &st);
 		if (st != 200 || !spimResp.length) {
-			(void)rw_ani_backoff_on_failure(&store_backoff, rw_ani_monotonic_ms(), 2000LL, 30000LL);
+			(void)record_fail();
 			fprintf(stderr, "[hakios-anisetted] store midStartProvisioning failed http=%ld\n", st);
+			pthread_mutex_unlock(&store_prov_mu);
 			return false;
 		}
 		NSDictionary *spimPl = [NSPropertyListSerialization propertyListWithData:spimResp options:0 format:NULL error:nil];
@@ -1697,16 +1819,17 @@ struct AnisetteState {
 		NSString *spimB64 = [spimRespDict isKindOfClass:[NSDictionary class]] ? spimRespDict[@"spim"] : nil;
 		NSData *spim = [spimB64 isKindOfClass:[NSString class]] ? [[NSData alloc] initWithBase64EncodedString:spimB64 options:0] : nil;
 		if (!spim.length) {
-			(void)rw_ani_backoff_on_failure(&store_backoff, rw_ani_monotonic_ms(), 2000LL, 30000LL);
+			(void)record_fail();
+			fprintf(stderr, "[hakios-anisetted] store missing spim\n");
+			pthread_mutex_unlock(&store_prov_mu);
 			return false;
 		}
 
 		try {
 			apple_auth::ProvisioningSession ps(
 			    apple_auth::ByteView((const uint8_t *)spim.bytes, spim.length),
-			    hw, (uint32_t)time(NULL), apple_auth::ProfileKind::store);
+			    snap_hw, (uint32_t)time(NULL), apple_auth::ProfileKind::store);
 			std::string cpimB64 = apple_auth::base64(ps.request());
-
 			NSDictionary *storeHdrs = @{
 				@"User-Agent": @RW_ANI_STORE_USER_AGENT,
 				@"Content-Type": @"application/x-apple-plist",
@@ -1718,12 +1841,13 @@ struct AnisetteState {
 			    "<plist version=\"1.0\"><dict>"
 			    "<key>clientData</key><string>%s</string>"
 			    "<key>guid</key><string>%s</string>"
-			    "</dict></plist>", cpimB64.c_str(), store_guid.c_str()];
+			    "</dict></plist>", cpimB64.c_str(), snap_guid.c_str()];
 			NSData *endResp = https_apple_ipv4(@"POST", @RW_ANI_STORE_FINISH_URL, storeHdrs,
 			    [endXml dataUsingEncoding:NSUTF8StringEncoding], &st);
 			if (st != 200 || !endResp.length) {
-				(void)rw_ani_backoff_on_failure(&store_backoff, rw_ani_monotonic_ms(), 2000LL, 30000LL);
+				(void)record_fail();
 				fprintf(stderr, "[hakios-anisetted] store amd-finish-provisioning failed http=%ld\n", st);
+				pthread_mutex_unlock(&store_prov_mu);
 				return false;
 			}
 			NSDictionary *endPl = [NSPropertyListSerialization propertyListWithData:endResp options:0 format:NULL error:nil];
@@ -1732,49 +1856,50 @@ struct AnisetteState {
 			NSData *si = [siB64 isKindOfClass:[NSString class]] ? [[NSData alloc] initWithBase64EncodedString:siB64 options:0] : nil;
 			NSData *tk = [tkB64 isKindOfClass:[NSString class]] ? [[NSData alloc] initWithBase64EncodedString:tkB64 options:0] : nil;
 			if (!si.length || tk.length != 16) {
-				(void)rw_ani_backoff_on_failure(&store_backoff, rw_ani_monotonic_ms(), 2000LL, 30000LL);
+				(void)record_fail();
 				fprintf(stderr, "[hakios-anisetted] store invalid settingInfo/transportKey\n");
+				pthread_mutex_unlock(&store_prov_mu);
 				return false;
 			}
-
 			apple_auth::Block tkBlk{};
 			memcpy(tkBlk.data(), tk.bytes, 16);
 			auto p = ps.finish(apple_auth::ByteView((const uint8_t *)si.bytes, si.length), tkBlk);
-			auto blob = p.export_file(hw, RW_ANI_STORE_PROF_NAME);
-			(void)save_meta_locked();
-			(void)atomic_write_file(store_prof_path(), blob.data(), blob.size(), 0600);
-			store_profile = std::make_unique<apple_auth::Profile>(std::move(p));
-			rw_ani_backoff_on_success(&store_backoff);
-			fprintf(stderr, "[hakios-anisetted] provisioned Store AMD OK (blob=%zu B)\n", blob.size());
-			return true;
+			auto blob = p.export_file(snap_hw, RW_ANI_STORE_PROF_NAME);
+
+			pthread_mutex_lock(&mu);
+			bool committed = false;
+			if (store_epoch == snap_epoch) {
+				(void)save_meta_locked();
+				(void)atomic_write_file(store_prof_path(), blob.data(), blob.size(), 0600);
+				store_profile = std::make_unique<apple_auth::Profile>(std::move(p));
+				rw_ani_backoff_on_success(&store_backoff);
+				committed = true;
+			}
+			pthread_mutex_unlock(&mu);
+			if (committed) fprintf(stderr, "[hakios-anisetted] provisioned Store AMD OK (blob=%zu B)\n", blob.size());
+			pthread_mutex_unlock(&store_prov_mu);
+			return committed;
 		} catch (const std::exception &e) {
-			(void)rw_ani_backoff_on_failure(&store_backoff, rw_ani_monotonic_ms(), 2000LL, 30000LL);
+			(void)record_fail();
 			fprintf(stderr, "[hakios-anisetted] store provision exception: %s\n", e.what());
+			pthread_mutex_unlock(&store_prov_mu);
 			return false;
 		}
 	}
 
 	std::string build_store_headers_json(bool force_reprovision) {
-		pthread_mutex_lock(&mu);
-		bool ok = provision_store_locked(force_reprovision);
-		std::string out;
-		if (ok && store_profile) {
-			try {
-				std::string mid = store_profile->machine_id_header();
-				std::string otp = store_profile->otp_header(apple_auth::time_counter(time(NULL)));
-				NSDictionary *d = @{
-					@"X-Apple-AMD": rw_safe_nsstr(otp.c_str(), @""),
-					@"X-Apple-AMD-M": rw_safe_nsstr(mid.c_str(), @""),
-					@"X-Apple-AMD-RINFO": rw_safe_nsstr(routing_info.c_str(), @RW_ANI_DEFAULT_RINFO),
-				};
-				NSData *json = [NSJSONSerialization dataWithJSONObject:d options:0 error:nil];
-				if (json.length) {
-					out.assign((const char *)json.bytes, json.length);
-				}
-			} catch (const std::exception &e) {
-				fprintf(stderr, "[hakios-anisetted] store otp error: %s\n", e.what());
+		if (!force_reprovision) {
+			pthread_mutex_lock(&mu);
+			if (store_profile) {
+				std::string out = build_store_json_locked();
+				pthread_mutex_unlock(&mu);
+				return out;
 			}
+			pthread_mutex_unlock(&mu);
 		}
+		if (!ensure_store_provisioned(force_reprovision)) return "";
+		pthread_mutex_lock(&mu);
+		std::string out = store_profile ? build_store_json_locked() : "";
 		pthread_mutex_unlock(&mu);
 		return out;
 	}
@@ -2065,6 +2190,7 @@ struct AnisetteState {
 	void erase_store_profile(void) {
 		pthread_mutex_lock(&mu);
 		store_profile.reset();
+		store_epoch++;
 		unlink(store_prof_path().c_str());
 		rw_ani_backoff_on_success(&store_backoff);
 		for (size_t i = 0u; i < RW_ANI_MAX_PROV_SESSIONS; i++) {

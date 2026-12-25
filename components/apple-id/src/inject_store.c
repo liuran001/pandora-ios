@@ -154,6 +154,7 @@
 
 #include "absinthe_bag.h"
 #include "storepriv.h"
+#include "compat_policy.h"
 
 extern const void *_dyld_get_shared_cache_range(size_t *length);
 
@@ -168,6 +169,10 @@ extern const void *_dyld_get_shared_cache_range(size_t *length);
 static uintptr_t slide;
 static bool watch_only;         /* accountsd: looked at, never changed (see the constructor) */
 static bool first_pass_pending; /* the constructor's first pass over the images is to come or under way */
+static volatile int g_in_add_image_register = 0;
+static volatile int g_rehook_armed = 0;
+static volatile int g_appstore_all_done = 0;
+static dispatch_queue_t g_store_rehook_queue = NULL;
 static bool g_absinthe_only;    /* amsaccountsd: install only the ISAMSBagShim absinthe-requests row */
 static bool g_opt_store_account; /* boot-arg store_account=1: bridge owner's ipatool iTunes account into AMS/storekitd */
 static bool g_opt_store_session; /* boot-arg store_session=1 (needs store_account=1): see "THE SESSION" */
@@ -240,6 +245,7 @@ static struct replacement replacements[];
 static bool code_starts_function(const void *p) { return p != NULL && *(const unsigned int *)p == 0xd503237fu; }
 static size_t replacement_count(void);
 static void image_added(const struct mach_header *header, intptr_t image_slide);
+static void install_image_hooks(const struct mach_header *header, intptr_t image_slide);
 static void make_account_types(void);
 static const char *knob(const char *name);     /* a switch from /var/hakios-store.conf; see knob() */
 static bool noisy(const char *name);            /* a report asked for by name (the log is small); see noisy() */
@@ -347,6 +353,7 @@ host_ip(void)
 static void
 sink_send(const char *buf, int n)
 {
+	if (pthread_main_np() != 0) return;
 	static time_t dead_until;
 	const char *on = knob("HAKIOS_SINK"), *host = knob("HAKIOS_HOST");
 	struct sockaddr_in addr;
@@ -390,7 +397,6 @@ sink_send(const char *buf, int n)
 static void
 say(const char *format, ...)
 {
-	static int console = -2;
 	char line[512];
 	va_list ap;
 	int n;
@@ -398,37 +404,19 @@ say(const char *format, ...)
 	va_start(ap, format);
 	n = vsnprintf(line, sizeof(line), format, ap);
 	va_end(ap);
-	if (n > (int)sizeof(line) - 1) {
-		n = sizeof(line) - 1;
-	}
-	if (console == -2) {
-		console = open("/dev/console", O_WRONLY | O_APPEND);
-	}
-	/*
-	 * And say which process. Two of them carry this library and both write to the one console, so a
-	 * report read by position belongs to whichever process happened to be writing -- the lines are
-	 * interleaved, not grouped. Every line names its own program instead.
-	 */
+	if (n < 0) return;
+	if (n > (int)sizeof(line) - 1) n = sizeof(line) - 1;
 	if (strncmp(line, "hakios: store: ", 15) == 0) {
 		char named[sizeof(line) + 32];
-
-		/*
-		 * 15, the length of the prefix -- not 16. Comparing 16 bytes compared the literal's own NUL
-		 * against the first character of the rest, which never matches, so no line was ever renamed:
-		 * every line said "store" and the two processes' reports read as one. That is what made the
-		 * daemon look as if none of its hooks ran.
-		 */
 		n = snprintf(named, sizeof(named), "hakios: %s: %s", who, line + 15);
-		if (n > (int)sizeof(named) - 1) {
-			n = sizeof(named) - 1;
-		}
-		write(console >= 0 ? console : 2, named, (size_t)n);
+		if (n > (int)sizeof(named) - 1) n = sizeof(named) - 1;
+		os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_DEFAULT, "%{public}s", named);
 		if (strstr(named, "error") || strstr(named, "COMPLETED") || strstr(named, "ccount")) {
 			sink_send(named, n);
 		}
 		return;
 	}
-	write(console >= 0 ? console : 2, line, (size_t)n);
+	os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_DEFAULT, "%{public}s", line);
 	if (strstr(line, "error") || strstr(line, "COMPLETED") || strstr(line, "ccount")) {
 		sink_send(line, n);
 	}
@@ -1512,28 +1500,84 @@ new_jsctx_exception(id self, SEL cmd)
 
 static void marks_line(const char *line);
 
-/* the storefront apiToken, as the answer from the token service gives it (see keep_api_token) */
-static const char *volatile api_token = "";
+/* Genuine storefront JWT state. No placeholder token is ever constructed or returned. */
+static pthread_mutex_t g_api_token_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_api_token_cv = PTHREAD_COND_INITIALIZER;
+static char g_api_token[1536] = "";
+static int64_t g_api_token_ts_ms = 0LL;
+static volatile int g_api_token_inflight = 0;
 
-/* an AMSMediaToken holding whatever token is in hand AT THIS MOMENT (the apiToken, if it has arrived) */
+static int64_t
+store_monotonic_ms(void)
+{
+	struct timespec ts;
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0LL;
+	return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000LL);
+}
+
+static void
+keep_api_token_cstr(const char *tok, size_t len)
+{
+	if (!rw_media_token_is_valid_jwt(tok, len)) return;
+	int64_t now = store_monotonic_ms();
+	pthread_mutex_lock(&g_api_token_mu);
+	bool changed = strcmp(g_api_token, tok) != 0;
+	strlcpy(g_api_token, tok, sizeof(g_api_token));
+	g_api_token_ts_ms = now;
+	pthread_cond_broadcast(&g_api_token_cv);
+	pthread_mutex_unlock(&g_api_token_mu);
+	if (changed) say("hakios: store: captured a genuine storefront JWT (%zu characters)\n", len);
+}
+
+static bool
+media_token_obj_is_poisoned(id tok)
+{
+	if (tok == nil || !((bool (*)(id, SEL, SEL))objc_msgSend)(tok,
+	    sel_registerName("respondsToSelector:"), sel_registerName("tokenString"))) return false;
+	id ts = ((id (*)(id, SEL))objc_msgSend)(tok, sel_registerName("tokenString"));
+	if (![ts isKindOfClass:[NSString class]]) return false;
+	const char *cs = [(NSString *)ts UTF8String];
+	return cs != NULL && rw_media_token_is_poisoned_fake(cs, strlen(cs));
+}
+
+static void
+keep_media_token_object(id tok)
+{
+	if (tok == nil || media_token_obj_is_poisoned(tok) ||
+	    !((bool (*)(id, SEL, SEL))objc_msgSend)(tok,
+	    sel_registerName("respondsToSelector:"), sel_registerName("tokenString"))) return;
+	id ts = ((id (*)(id, SEL))objc_msgSend)(tok, sel_registerName("tokenString"));
+	const char *cs = [ts isKindOfClass:[NSString class]] ? [(NSString *)ts UTF8String] : NULL;
+	if (cs != NULL) keep_api_token_cstr(cs, strlen(cs));
+}
+
+/* Construct only from a fresh, structurally valid genuine JWT. */
 static id
 a_media_token(void)
 {
 	Class tokCls = objc_getClass("AMSMediaToken");
 	Class dateCls = objc_getClass("NSDate");
 	Class strCls = objc_getClass("NSString");
-	id str, date, alloc;
+	char buf[sizeof(g_api_token)];
+	int64_t ts_ms;
 
-	if (tokCls == Nil || dateCls == Nil || strCls == Nil) {
-		return nil;
-	}
-	str = ((id (*)(id, SEL, const char *))objc_msgSend)((id)strCls, sel_registerName("stringWithUTF8String:"),
-	    api_token[0] != 0 ? api_token : "hakios-media-token");
-	date = ((id (*)(id, SEL, double))objc_msgSend)((id)dateCls, sel_registerName("dateWithTimeIntervalSinceNow:"),
-	    36000.0);
-	alloc = ((id (*)(id, SEL))objc_msgSend)((id)tokCls, sel_registerName("alloc"));
-	return alloc != nil ? ((id (*)(id, SEL, id, id, double, bool))objc_msgSend)(alloc,
-	    sel_registerName("initWithString:expirationDate:lifetime:valid:"), str, date, 36000.0, true) : nil;
+	if (tokCls == Nil || dateCls == Nil || strCls == Nil) return nil;
+	pthread_mutex_lock(&g_api_token_mu);
+	strlcpy(buf, g_api_token, sizeof(buf));
+	ts_ms = g_api_token_ts_ms;
+	pthread_mutex_unlock(&g_api_token_mu);
+	size_t len = strlen(buf);
+	int64_t now = store_monotonic_ms();
+	if (!rw_media_token_is_valid_jwt(buf, len) || ts_ms <= 0LL || now < ts_ms ||
+	    now - ts_ms >= 3600000LL) return nil;
+	id str = ((id (*)(id, SEL, const char *))objc_msgSend)((id)strCls,
+	    sel_registerName("stringWithUTF8String:"), buf);
+	id date = ((id (*)(id, SEL, double))objc_msgSend)((id)dateCls,
+	    sel_registerName("dateWithTimeIntervalSinceNow:"), 3600.0);
+	id alloc = ((id (*)(id, SEL))objc_msgSend)((id)tokCls, sel_registerName("alloc"));
+	return str != nil && date != nil && alloc != nil
+	    ? ((id (*)(id, SEL, id, id, double, bool))objc_msgSend)(alloc,
+	    sel_registerName("initWithString:expirationDate:lifetime:valid:"), str, date, 3600.0, true) : nil;
 }
 
 /*
@@ -1552,7 +1596,6 @@ static id (*old_fetchMediaToken)(id, SEL);
 static id
 new_fetchMediaToken(id self, SEL cmd)
 {
-	const char *on = knob("HAKIOS_FAKE_MEDIA_TOKEN");
 	const char *me = who_i_am();
 	Class tokCls = objc_getClass("AMSMediaToken");
 	Class dateCls = objc_getClass("NSDate");
@@ -1564,7 +1607,7 @@ new_fetchMediaToken(id self, SEL cmd)
 	/* ONLY in the AppStore app process -- the Today feed's HttpAction runs there. In appstored/
 	 * amsaccountsd a fake media token breaks the daemon's own token logic (SIGILL crash-loop, which
 	 * cascades to the app stalling because it can't reach appstored over XPC). */
-	if (on == NULL || *on == '0' || me == NULL || strcmp(me, "AppStore") != 0 ||
+	if (me == NULL || strcmp(me, "AppStore") != 0 ||
 	    tokCls == Nil || dateCls == Nil || strCls == Nil || promiseCls == Nil) {
 		id real = old_fetchMediaToken(self, cmd);
 
@@ -1595,70 +1638,87 @@ new_fetchMediaToken(id self, SEL cmd)
 		}
 		return real;
 	}
-	/*
-	 * THE TOKEN THE SERVER ACCEPTS. amp-api answers 401 to a made-up token and 200 to the storefront
-	 * apiToken (measured, both) -- that token is the one kept by keep_api_token when the genuine path
-	 * fetches it, and the genuine path only runs because it is started here. So the token is BUILT WHEN
-	 * IT IS HANDED OVER, not before: a promise built three seconds in, when the apiToken had not yet
-	 * arrived, was the 401. The real promise is passed through if it ever resolves; otherwise the
-	 * apiToken is waited for, second by second, and only after sixty is a placeholder used -- which
-	 * at least keeps the app from waiting forever. Fifteen was too few: on a boot where the token came
-	 * later, the placeholder went out first, amp-api answered 401, and the Apps page said "Cannot
-	 * Connect" for good, the real token arriving seconds after it was no longer asked for.
-	 */
+	/* Apple finishes first. Only a fresh genuine storefront JWT may finish the fallback promise;
+	 * the wait is at most two seconds and only while an apiToken request is actually in flight. */
 	{
 		Class mutable = objc_getClass("AMSMutablePromise");
 		id ours = mutable != Nil ? ((id (*)(id, SEL))objc_msgSend)(((id (*)(Class, SEL))objc_msgSend)(
 		    mutable, sel_registerName("alloc")), sel_registerName("init")) : nil;
-		id real = ours != nil ? old_fetchMediaToken(self, cmd) : nil;
+		id real = old_fetchMediaToken(self, cmd);
 
 		if (ours == nil || real == nil || !((bool (*)(id, SEL, SEL))objc_msgSend)(real,
 		    sel_registerName("respondsToSelector:"), sel_registerName("addFinishBlock:"))) {
-			return real != nil ? real : old_fetchMediaToken(self, cmd);
+			return real;
 		}
+		void (^finishWithErr)(id) = ^(id errObj) {
+			if (((bool (*)(id, SEL))objc_msgSend)(ours, sel_registerName("isFinished"))) return;
+			if (!((bool (*)(id, SEL, SEL))objc_msgSend)(ours,
+			    sel_registerName("respondsToSelector:"), sel_registerName("finishWithError:"))) return;
+			NSError *ferr = [errObj isKindOfClass:[NSError class]] ? (NSError *)errObj
+			    : [NSError errorWithDomain:@"AMSErrorDomain" code:301
+			    userInfo:@{ NSLocalizedDescriptionKey: @"media token unavailable" }];
+			((void (*)(id, SEL, id))objc_msgSend)(ours, sel_registerName("finishWithError:"), ferr);
+		};
 		((void (*)(id, SEL, id))objc_msgSend)(real, sel_registerName("addFinishBlock:"),
 		    (id)^(id result, id error) {
-			if (((bool (*)(id, SEL))objc_msgSend)(ours, sel_registerName("isFinished"))) {
-				return;
-			}
+			if (((bool (*)(id, SEL))objc_msgSend)(ours, sel_registerName("isFinished"))) return;
 			if (result != NULL) {
-				say("hakios: store: fetchMediaToken -> the token Apple issued\n");
-				((void (*)(id, SEL, id))objc_msgSend)(ours, sel_registerName("finishWithResult:"),
-				    result);
-			} else {
-				id made = a_media_token();
-
-				say("hakios: store: the real media token was refused; the %s instead\n",
-				    api_token[0] != 0 ? "storefront apiToken" : "placeholder");
-				if (made != nil) {
-					((void (*)(id, SEL, id))objc_msgSend)(ours,
-					    sel_registerName("finishWithResult:"), made);
-				}
-			}
-		});
-		for (unsigned second = 1; second <= 60; second++) {
-			bool last = second == 60;
-
-			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (long long)second * NSEC_PER_SEC),
-			    dispatch_get_global_queue(0, 0), ^{
-				id made;
-
-				if (((bool (*)(id, SEL))objc_msgSend)(ours, sel_registerName("isFinished")) ||
-				    (api_token[0] == 0 && !last)) {
+				if (media_token_obj_is_poisoned(result)) {
+					SEL inv = sel_registerName("invalidateMediaToken");
+					if (((bool (*)(id, SEL, SEL))objc_msgSend)(self,
+					    sel_registerName("respondsToSelector:"), inv)) {
+						((void (*)(id, SEL))objc_msgSend)(self, inv);
+					}
+					finishWithErr(error);
 					return;
 				}
-				made = a_media_token();
-				say("hakios: store: fetchMediaToken -> the %s, after %u s\n",
-				    api_token[0] != 0 ? "storefront apiToken" : "placeholder", second);
+				keep_media_token_object(result);
+				say("hakios: store: fetchMediaToken -> the token Apple issued\n");
+				((void (*)(id, SEL, id))objc_msgSend)(ours, sel_registerName("finishWithResult:"), result);
+				return;
+			}
+			id immediate = a_media_token();
+			if (immediate != nil) {
+				((void (*)(id, SEL, id))objc_msgSend)(ours, sel_registerName("finishWithResult:"), immediate);
+				return;
+			}
+			if (__atomic_load_n(&g_api_token_inflight, __ATOMIC_ACQUIRE) <= 0) {
+				finishWithErr(error);
+				return;
+			}
+			dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+				int64_t end_ms = store_monotonic_ms() + 2000LL;
+				pthread_mutex_lock(&g_api_token_mu);
+				while (g_api_token[0] == '\0' &&
+				       __atomic_load_n(&g_api_token_inflight, __ATOMIC_ACQUIRE) > 0) {
+					int64_t rem_ms = end_ms - store_monotonic_ms();
+					if (rem_ms <= 0LL) break;
+#ifdef __APPLE__
+					struct timespec rel = { .tv_sec = (time_t)(rem_ms / 1000LL),
+						.tv_nsec = (long)((rem_ms % 1000LL) * 1000000LL) };
+					if (pthread_cond_timedwait_relative_np(&g_api_token_cv, &g_api_token_mu, &rel) != 0) break;
+#else
+					struct timespec wait_ts;
+					clock_gettime(CLOCK_REALTIME, &wait_ts);
+					wait_ts.tv_sec += (time_t)(rem_ms / 1000LL);
+					wait_ts.tv_nsec += (long)((rem_ms % 1000LL) * 1000000LL);
+					if (wait_ts.tv_nsec >= 1000000000L) { wait_ts.tv_sec++; wait_ts.tv_nsec -= 1000000000L; }
+					if (pthread_cond_timedwait(&g_api_token_cv, &g_api_token_mu, &wait_ts) != 0) break;
+#endif
+				}
+				pthread_mutex_unlock(&g_api_token_mu);
+				if (((bool (*)(id, SEL))objc_msgSend)(ours, sel_registerName("isFinished"))) return;
+				id made = a_media_token();
 				if (made != nil) {
-					((void (*)(id, SEL, id))objc_msgSend)(ours,
-					    sel_registerName("finishWithResult:"), made);
+					((void (*)(id, SEL, id))objc_msgSend)(ours, sel_registerName("finishWithResult:"), made);
+				} else {
+					finishWithErr(error);
 				}
 			});
-		}
+		});
 		if (!said) {
 			said = true;
-			say("hakios: store: fetchMediaToken: the real token first, then the storefront apiToken\n");
+			say("hakios: store: fetchMediaToken: Apple first, then a fresh genuine storefront JWT\n");
 		}
 		return ours;
 	}
@@ -3425,46 +3485,57 @@ static id new_sess_req_act(id self, SEL cmd, id r, id a) { net_way("session.requ
 static void
 keep_api_token(id data)
 {
-	id str = ((id (*)(id, SEL, id, unsigned long))objc_msgSend)(((id (*)(Class, SEL))objc_msgSend)(
-	    (Class)objc_getClass("NSString"), sel_registerName("alloc")),
-	    sel_registerName("initWithData:encoding:"), data, 4);
-	char body[2048] = "";
-	const char *p;
-	char best[1200] = "";
-	size_t best_len = 0;
-
-	if (str == NULL) {
-		return;
+	if (![data isKindOfClass:[NSData class]] || [(NSData *)data length] < 40u ||
+	    [(NSData *)data length] > 65536u) return;
+	id parsed = [NSJSONSerialization JSONObjectWithData:(NSData *)data options:0 error:nil];
+	if (![parsed isKindOfClass:[NSDictionary class]]) return;
+	NSDictionary *dict = (NSDictionary *)parsed;
+	id tok = dict[@"token"];
+	if (![tok isKindOfClass:[NSString class]]) tok = dict[@"mediaToken"];
+	if (![tok isKindOfClass:[NSString class]] && [dict[@"data"] isKindOfClass:[NSDictionary class]]) {
+		tok = ((NSDictionary *)dict[@"data"])[@"token"];
 	}
-	((char (*)(id, SEL, char *, long, unsigned long))objc_msgSend)(str,
-	    sel_registerName("getCString:maxLength:encoding:"), body, (long)sizeof(body), 4);
-	/* the longest quoted string in the body */
-	for (p = body; *p != 0; p++) {
-		if (*p == '"') {
-			const char *end = strchr(p + 1, '"');
-			size_t len = end != NULL ? (size_t)(end - p - 1) : 0;
+	const char *cs = [tok isKindOfClass:[NSString class]] ? [(NSString *)tok UTF8String] : NULL;
+	if (cs != NULL) keep_api_token_cstr(cs, strlen(cs));
+}
 
-			if (end == NULL) {
-				break;
+static void
+api_token_begin(void)
+{
+	pthread_mutex_lock(&g_api_token_mu);
+	__atomic_fetch_add(&g_api_token_inflight, 1, __ATOMIC_ACQ_REL);
+	pthread_mutex_unlock(&g_api_token_mu);
+}
+
+static id
+wrap_api_token_completion(id handler)
+{
+	api_token_begin();
+	void *orig = _Block_copy((const void *)handler);
+	__block int32_t done = 0;
+	void (^wrapped)(id, id) = ^(id result, id error) {
+		if (error == nil && result != nil) {
+			long status = 200L;
+			if (((bool (*)(id, SEL, SEL))objc_msgSend)(result,
+			    sel_registerName("respondsToSelector:"), sel_registerName("responseStatusCode"))) {
+				status = (long)((long long (*)(id, SEL))objc_msgSend)(result,
+				    sel_registerName("responseStatusCode"));
 			}
-			if (len > best_len && len < sizeof(best)) {
-				best_len = len;
-				memcpy(best, p + 1, len);
-				best[len] = 0;
+			if (status == 200L && ((bool (*)(id, SEL, SEL))objc_msgSend)(result,
+			    sel_registerName("respondsToSelector:"), sel_registerName("data"))) {
+				keep_api_token(((id (*)(id, SEL))objc_msgSend)(result, sel_registerName("data")));
 			}
-			p = end;
 		}
-	}
-	/* (a new one is as long as the old one: compared as a whole, and the old one left for who is reading it) */
-	if (best_len > 40 && strcmp(best, api_token) != 0) {
-		char *kept = strdup(best);
-
-		if (kept == NULL) {
-			return;
+		if (__atomic_exchange_n(&done, 1, __ATOMIC_ACQ_REL) == 0) {
+			pthread_mutex_lock(&g_api_token_mu);
+			if (__atomic_fetch_sub(&g_api_token_inflight, 1, __ATOMIC_ACQ_REL) <= 1) {
+				pthread_cond_broadcast(&g_api_token_cv);
+			}
+			pthread_mutex_unlock(&g_api_token_mu);
 		}
-		api_token = kept;
-		say("hakios: store: the storefront apiToken is in hand (%zu characters)\n", best_len);
-	}
+		((void (^)(id, id))orig)(result, error);
+	};
+	return (id)_Block_copy((const void *)wrapped);
 }
 
 /*
@@ -3726,18 +3797,7 @@ static void new_sess_create(id self, SEL cmd, id r, unsigned long long sp, id a,
 		h2 = (id)_Block_copy((const void *)wrap);
 	}
 	if (strstr(ub, "apiToken") != NULL && h2 != NULL) {
-		void *orig = _Block_copy((const void *)h2);
-		void (^wrap)(id, id) = ^(id result, id error) {
-			id data = result != NULL ? ((id (*)(id, SEL))objc_msgSend)(result,
-			    sel_registerName("data")) : NULL;
-
-			if (data != NULL) {
-				keep_api_token(data);
-			}
-			((void (^)(id, id))orig)(result, error);
-		};
-
-		h2 = (id)_Block_copy((const void *)wrap);
+		h2 = wrap_api_token_completion(h2);
 	}
 	if (on != NULL && *on != '0' && strstr(ub, "amp-api") != NULL && strstr(ub, "/v1/") != NULL &&
 	    h2 != NULL) {
@@ -3796,6 +3856,57 @@ static void new_sess_create(id self, SEL cmd, id r, unsigned long long sp, id a,
 		h2 = (id)_Block_copy((const void *)wrap);
 	}
 	old_sess_create(self, cmd, r, sp, a, h1, h2);
+}
+
+static void
+new_sess_create(id self, SEL cmd, id r, unsigned long long sp, id a, id h1, id h2)
+{
+	if (old_sess_create == NULL) return;
+	if (t_in_sess_create > 0) {
+		old_sess_create(self, cmd, r, sp, a, h1, h2);
+		return;
+	}
+	t_in_sess_create++;
+	new_sess_create_impl(self, cmd, r, sp, a, h1, h2);
+	t_in_sess_create--;
+}
+
+static id (*old_sess_create4)(id, SEL, id, id, id, id);
+static void
+new_sess_create4(id self, SEL cmd, id r, id activity, id h1, id h2)
+{
+	if (old_sess_create4 == NULL) return;
+	if (t_in_sess_create > 0) {
+		old_sess_create4(self, cmd, r, activity, h1, h2);
+		return;
+	}
+	net_way("session.createDataTask4", r);
+	id u = r != NULL ? ((id (*)(id, SEL))objc_msgSend)(r, sel_registerName("URL")) : NULL;
+	id us = u != NULL ? ((id (*)(id, SEL))objc_msgSend)(u, sel_registerName("absoluteString")) : NULL;
+	char ub[2048] = "";
+	if (us != NULL) {
+		((char (*)(id, SEL, char *, long, unsigned long))objc_msgSend)(us,
+		    sel_registerName("getCString:maxLength:encoding:"), ub, (long)sizeof(ub), 4);
+	}
+	if (strstr(ub, "apiToken") != NULL && h2 != NULL) h2 = wrap_api_token_completion(h2);
+	t_in_sess_create++;
+	old_sess_create4(self, cmd, r, activity, h1, h2);
+	t_in_sess_create--;
+}
+
+static id (*old_token_store_retrieve)(id, SEL);
+static id
+new_token_store_retrieve(id self, SEL cmd)
+{
+	id tok = old_token_store_retrieve != NULL ? old_token_store_retrieve(self, cmd) : nil;
+	if (tok != nil && media_token_obj_is_poisoned(tok)) {
+		SEL del = sel_registerName("deleteToken");
+		if (((bool (*)(id, SEL, SEL))objc_msgSend)(self, sel_registerName("respondsToSelector:"), del)) {
+			((void (*)(id, SEL))objc_msgSend)(self, del);
+		}
+		return nil;
+	}
+	return tok;
 }
 /*
  * WHAT THE FIRST TASK CAME BACK WITH. A reconfigure is AMS starting the request again, and it is the step
@@ -4928,7 +5039,7 @@ one_report(unsigned seconds)
 	bool first = seconds <= 15;
 
 	say("hakios: store(%s): report at %u s\n", who, seconds);
-	image_added(NULL, 0);           /* and try again for anything whose class has turned up since */
+		install_image_hooks(NULL, 0);   /* retry outside dyld's loader lock */
 	/*
 	 * These two on their own, before the long report: last time the brotli counter was one line of
 	 * sixty and it went missing, and a missing line is what this branch has been wrong about five
@@ -7600,31 +7711,39 @@ fabricated_account(id store)
  * block's own invoke pointer, so this file needs no block support), and what comes back is a finished
  * promise, which is what a caller that chains expects to hold.
  */
-struct block_layout {
-	void *isa;
-	int flags;
-	int reserved;
-	void (*invoke)(void *, ...);
-};
+static id
+account_promise_chain(id self, id block, SEL chain)
+{
+	Class promise_class = objc_getClass("AMSPromise");
+	if (promise_class != Nil) {
+		id promise = ((id (*)(id, SEL, id))objc_msgSend)((id)promise_class,
+		    sel_registerName("promiseWithResult:"), self);
+		if (promise != nil) {
+			return block != nil
+			    ? ((id (*)(id, SEL, id))objc_msgSend)(promise, chain, block) : promise;
+		}
+	}
+	if (block != nil) {
+		if (chain == sel_registerName("thenWithBlock:")) {
+			return ((id (^)(id))block)(self);
+		}
+		return ((id (^)(id, id))block)(self, nil);
+	}
+	return nil;
+}
 
 static id
 account_continue_with_block(id self, SEL cmd, void *block)
 {
-	struct block_layout *b = block;
-	Class promise_class = objc_getClass("AMSPromise");
-	static bool said;
-
 	(void)cmd;
-	if (!said) {
-		said = true;
-		say("hakios: store: the account was sent a promise's message; the block is called with the "
-		    "account itself\n");
-	}
-	if (b != NULL && b->invoke != NULL) {
-		b->invoke(b, self, NULL);
-	}
-	return promise_class != Nil ? ((id (*)(id, SEL, id))objc_msgSend)((id)promise_class,
-	    sel_registerName("promiseWithResult:"), NULL) : NULL;
+	return account_promise_chain(self, (id)block, sel_registerName("continueWithBlock:"));
+}
+
+static id
+account_then_with_block(id self, SEL cmd, void *block)
+{
+	(void)cmd;
+	return account_promise_chain(self, (id)block, sel_registerName("thenWithBlock:"));
 }
 
 static void
@@ -7644,7 +7763,7 @@ teach_account_to_be_a_promise(void)
 	}
 	if (class_getInstanceMethod(account_class, sel_registerName("thenWithBlock:")) == NULL) {
 		class_addMethod(account_class, sel_registerName("thenWithBlock:"),
-		    (IMP)account_continue_with_block, "@@:@?");
+		    (IMP)account_then_with_block, "@@:@?");
 	}
 	say("hakios: store: ACAccount now answers -continueWithBlock: and -thenWithBlock:\n");
 }
@@ -7782,6 +7901,7 @@ fetch_ipatool_account_from_installerd(bool want_token, char *email_out, size_t e
     long long *dsid_out, char *sf_out, size_t sf_sz, char *pod_out, size_t pod_sz,
     char *tok_out, size_t tok_sz)
 {
+	if (pthread_main_np() != 0) return false;
 	struct sockaddr_un a;
 	int s, flags, err = 0;
 	struct pollfd p;
@@ -9547,21 +9667,25 @@ new_##name(id self, SEL cmd, void *a, void *b, void *c) \
  * refused. A daemon that is absent fails fast; a daemon launchd keeps restarting makes its clients
  * wait for ever. That is the README's "look at what launchd restarts" bullet seen from the client.
  */
-#define FAIRPLAY_DEVICE_TYPE "REDWOOD-INJECTED-NOT-A-FAIRPLAY-DEVICE"
-
-static CFStringRef fairplay_device_type;
-
 static id (*old_fpDeviceType)(id, SEL);
 static id
 new_fpDeviceType(id self, SEL _cmd)
 {
-	(void)self;
-	(void)_cmd;
 	entered[COUNT_fpDeviceType]++;
+	typedef bool (*native_probe_fn_t)(void);
+	static native_probe_fn_t native_probe;
+	static bool probed;
+	if (!probed) {
+		probed = true;
+		native_probe = (native_probe_fn_t)dlsym(RTLD_DEFAULT, "hakios_fp_native_daemon_available");
+	}
+	if (native_probe == NULL || !native_probe()) {
+		returned[COUNT_fpDeviceType]++;
+		return nil;
+	}
+	id result = old_fpDeviceType != NULL ? old_fpDeviceType(self, _cmd) : nil;
 	returned[COUNT_fpDeviceType]++;
-	say("hakios: store: FairPlay device type answered INJECTED \"" FAIRPLAY_DEVICE_TYPE "\" "
-	    "(not measured; the real one blocks for ever, see src/inject_fairplay.c)\n");
-	return (id)fairplay_device_type;
+	return result;
 }
 
 /*
@@ -9587,6 +9711,9 @@ new_afterUpdating(id self, SEL cmd, void *storefront)
 	id account;
 
 	(void)storefront;
+	if (pthread_main_np() != 0 && old_afterUpdating != NULL) {
+		return old_afterUpdating(self, cmd, storefront);
+	}
 	entered[COUNT_afterUpdating]++;
 	account = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("ams_localiTunesAccount"));
 	returned[COUNT_afterUpdating]++;
@@ -9622,6 +9749,10 @@ new_accountForMediaType(id self, SEL cmd, void *media_type, BOOL update_storefro
 	static bool said;
 	id answer;
 
+	if (pthread_main_np() != 0) {
+		return old_accountForMediaType != NULL
+		    ? old_accountForMediaType(self, cmd, media_type, update_storefront) : nil;
+	}
 	if (depth > 0) {
 		Class promise_class = objc_getClass("AMSPromise");
 
@@ -10321,6 +10452,10 @@ static struct replacement replacements[] = {
 	{ "AMSURLSession", "dataTaskPromiseWithRequest:activity:", false, (IMP)new_sess_req_act, (IMP *)&old_sess_req_act, false },
 	{ "AMSURLSession", "createDataTaskWithRequest:signpostID:activity:dataTaskCreationCompletionHandler:requestCompletionHandler:", false,
 	  (IMP)new_sess_create, (IMP *)&old_sess_create, false },
+	{ "AMSURLSession", "createDataTaskWithRequest:activity:dataTaskCreationCompletionHandler:requestCompletionHandler:", false,
+	  (IMP)new_sess_create4, (IMP *)&old_sess_create4, false },
+	{ "AMSMediaTokenServiceStore", "retrieveToken", false,
+	  (IMP)new_token_store_retrieve, (IMP *)&old_token_store_retrieve, false },
 	{ "AMSURLSession", "_reconfigureNewRequest:originalTask:protocolHandler:redirect:", false, (IMP)new_sess_reconf, (IMP *)&old_sess_reconf, false },
 	{ "AMSURLRequestEncoder", "requestByEncodingRequest:parameters:", false, (IMP)new_enc_req, (IMP *)&old_enc_req, false },
 	{ "AMSMediaProtocolHandler", "reconfigureNewRequest:originalTask:redirect:completionHandler:", false,
@@ -10607,7 +10742,7 @@ note_swift_module(const struct mach_header *header)
 }
 
 static void
-image_added(__unused const struct mach_header *header, __unused intptr_t image_slide)
+install_image_hooks(__unused const struct mach_header *header, __unused intptr_t image_slide)
 {
 	if (watch_only) {
 		return;
@@ -10670,6 +10805,32 @@ image_added(__unused const struct mach_header *header, __unused intptr_t image_s
 		say("hakios: store: %c[%s %s] taken (was %#lx unslid)\n", r->class_method ? '+' : '-', r->class_name,
 		    r->selector, (uintptr_t)original - slide);
 	}
+	if (who != NULL && strcmp(who, "AppStore") == 0) {
+		bool all_done = true;
+		for (size_t i = 0; i < replacement_count(); i++) {
+			if (!replacements[i].done) { all_done = false; break; }
+		}
+		if (all_done) __atomic_store_n(&g_appstore_all_done, 1, __ATOMIC_RELEASE);
+	}
+}
+
+static void
+image_added(const struct mach_header *header, intptr_t image_slide)
+{
+	if (watch_only) return;
+	/* Mach-O-only bookkeeping is loader-lock safe and must include the initial replay. */
+	note_swift_module(header);
+	bool is_appstore = who != NULL && strcmp(who, "AppStore") == 0;
+	if (__atomic_load_n(&g_in_add_image_register, __ATOMIC_ACQUIRE) != 0 ||
+	    !rw_store_should_register_late_hooks_v23(false, false, false, false, is_appstore,
+	        false, false, false, false, __atomic_load_n(&g_appstore_all_done, __ATOMIC_ACQUIRE) != 0) ||
+	    __atomic_exchange_n(&g_rehook_armed, 1, __ATOMIC_ACQ_REL) != 0) {
+		return;
+	}
+	dispatch_async(g_store_rehook_queue, ^{
+		__atomic_store_n(&g_rehook_armed, 0, __ATOMIC_RELEASE);
+		install_image_hooks(header, image_slide);
+	});
 }
 
 __attribute__((constructor))
@@ -10846,8 +11007,6 @@ hakios_store_init(void)
 		if (nothing != NULL && *nothing != '0') {
 			watch_only = true;
 		}
-		fairplay_device_type = CFStringCreateWithCString(NULL, FAIRPLAY_DEVICE_TYPE,
-		    kCFStringEncodingUTF8);
 		who = name;
 		ssv_anisette = (ssv_anisette_fn)dlsym(RTLD_DEFAULT, "SSVAnisetteAddHeadersToURLRequest");
 		say("hakios: store(%s): ours is in, storefront to answer with is %s, anisette primitive %s%s\n",
@@ -10893,7 +11052,12 @@ hakios_store_init(void)
 			say("hakios: store: REAL_GET asked for, but libhakios-storeget.dylib is not in this process\n");
 		}
 	}
-	_dyld_register_func_for_add_image(image_added);         /* also called for every image already there */
+	g_store_rehook_queue = dispatch_queue_create("org.unixnu.apple-auth-store.store-rehook", DISPATCH_QUEUE_SERIAL);
+	install_image_hooks(NULL, 0);
+	__atomic_store_n(&g_in_add_image_register, 1, __ATOMIC_RELEASE);
+	_dyld_register_func_for_add_image(image_added);         /* replay is suppressed; future images rehook async */
+	__atomic_store_n(&g_in_add_image_register, 0, __ATOMIC_RELEASE);
+	install_image_hooks(NULL, 0);       /* include Swift modules discovered during the replay */
 	__atomic_store_n(&first_pass_pending, false, __ATOMIC_RELEASE);
 }
 
