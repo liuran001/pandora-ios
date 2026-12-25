@@ -1767,14 +1767,19 @@ dcs_send(uint32_t raw)
 
 /* ---- the light, followed ------------------------------------------------------------------------- */
 
-/* the light at `level': false when the panel could not be told (then it is to be tried again) */
+static uint32_t bl_smooth;              /* boot-arg bl_smooth=1: the light moves sixty times a second, by the panel's own steps */
+
+/* the light at `now', in 1024ths of a level: false when the panel could not be told (then it is to be tried again) */
 static bool
-apply(uint32_t level)
+apply(uint32_t now)
 {
+	const uint32_t level = (now + 512) >> 10;
+
 	shown_level = level;
 	switch (profile.backend) {
 	case BL_DCS: {
-		uint32_t raw = bl_level_to_raw(level, profile.raw_min, profile.raw_max);
+		uint32_t raw = bl_smooth ? bl_level_to_raw_fine(now, profile.raw_min, profile.raw_max) :
+		    bl_level_to_raw(level, profile.raw_min, profile.raw_max);
 
 		if (raw == shown_raw) {
 			break;
@@ -1890,7 +1895,8 @@ bl_thread(__unused void *argument, __unused wait_result_t result)
 	uint32_t now = user_level << 10;        /* in 1024ths of a level */
 	uint32_t reference_mlx = ambient_mlx, target = automatic ? bl_auto_target(ambient_mlx, auto_offset) : user_level;
 	bool dark = false;
-	bool behind = !apply(user_level);       /* the panel not told what `now' is: to be tried again */
+	bool behind = !apply(now);              /* the panel not told what `now' is: to be tried again */
+	uint64_t stepped = 0;                   /* (bl_smooth) when `now' last moved: a poke in between makes it no faster */
 
 	for (;;) {
 		/*
@@ -1937,20 +1943,26 @@ bl_thread(__unused void *argument, __unused wait_result_t result)
 		}
 		goal = on == 2 && target > BL_DIMMED_MAX ? BL_DIMMED_MAX : target;
 		goal = goal > cap ? cap : goal;
-		if (now != goal << 10) {
+		if (bl_smooth) {
+			if (now != goal << 10 && now_us() - stepped >= (BL_FINE_MS - 1) * 1000) {
+				stepped = now_us();
+				now = bl_step_fine(now, goal << 10, by_hand);
+				behind = true;
+			}
+		} else if (now != goal << 10) {
 			/* by hand: there in a fifth of a second; automatic: bl_step()'s pace */
 			now = by_hand ? (now < goal << 10 ? now + ((goal << 10) - now + 3) / 4 :
 			    now - (now - (goal << 10) + 3) / 4) : bl_step(now, goal << 10);
 			behind = true;
 		}
 		if (behind) {
-			behind = !apply((now + 512) >> 10);
+			behind = !apply(now);
 		}
 		/* asleep until poked only with nothing more to do: a send that failed is tried again at the next tick */
 		if (now == goal << 10 && by_hand && (!behind || broken)) {
 			assert_wait(&poke, THREAD_UNINT);
 		} else {
-			assert_wait_timeout(&poke, THREAD_UNINT, TICK_MS, NSEC_PER_MSEC);
+			assert_wait_timeout(&poke, THREAD_UNINT, bl_smooth && now != goal << 10 ? BL_FINE_MS : TICK_MS, NSEC_PER_MSEC);
 		}
 		/*
 		 * A poke that came after this turn read what it acted on and before the wait above was
@@ -2158,6 +2170,9 @@ hakios_backlight_init(void)
 	}
 	if (PE_parse_boot_argn("bl_auto", &value, sizeof(value))) {
 		automatic = value != 0;
+	}
+	if (PE_parse_boot_argn("bl_smooth", &value, sizeof(value))) {
+		bl_smooth = value != 0;
 	}
 	if (PE_parse_boot_argn("bl_floor", &value, sizeof(value))) {
 		soft_floor = value > 256 ? 256 : value;

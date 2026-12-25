@@ -1001,6 +1001,38 @@ automatic_brightness(void)
 	CHECK(m.errors == 0, "%s", m.error);
 }
 
+/* bl_smooth=1: the light moves in many small sends, by hand and by itself, and arrives where it did */
+static void
+smooth_brightness(void)
+{
+	uint32_t before;
+
+	phone("phone-cmd", false);
+	boot_args = "backlight=2 bl_level=500 bl_smooth=1";
+	hakios_backlight_init();
+	WAIT_FOR(last_sent() == bl_level_to_raw_fine(500 * 1024, 1, 2047), 1000);
+	set("lux", 0);
+	set("auto", 1);
+	WAIT_FOR(get("shown") == 60, 12000);
+	CHECK(get("shown") == 60, "dark room: %u", get("shown"));
+	before = m.sent_n;
+	set("lux", 30000000);                   /* sunlight */
+	usleep(150000);
+	CHECK(get("shown") > 60 && get("shown") < 300, "brightening, not jumping: %u", get("shown"));
+	WAIT_FOR(last_sent() == 2047, 12000);
+	CHECK(last_sent() == 2047 && m.sent_n - before >= 50, "sun: %u, in %u sends", last_sent(), m.sent_n - before);
+	set("auto", 0);
+	set("level", 400);
+	WAIT_FOR(last_sent() == bl_level_to_raw_fine(400 * 1024, 1, 2047), 4000);
+	CHECK(get("shown") == 400 && last_sent() == bl_level_to_raw_fine(400 * 1024, 1, 2047), "by hand: %u", last_sent());
+	set("power", 0);
+	WAIT_FOR(last_sent() == 0, 1000);
+	set("power", 1);
+	WAIT_FOR(last_sent() == bl_level_to_raw_fine(400 * 1024, 1, 2047), 1000);
+	CHECK(last_sent() == bl_level_to_raw_fine(400 * 1024, 1, 2047), "off, and on again where it was: %u", last_sent());
+	CHECK(m.errors == 0, "%s", m.error);
+}
+
 static void
 display_power(void)
 {
@@ -1675,6 +1707,7 @@ main(int argc, char **argv)
 		{ "lit_again_after_a_failed_send", lit_again_after_a_failed_send }, { "dark_once_told", dark_once_told },
 		{ "quiesce_after_broken", quiesce_after_broken }, { "controller_error", controller_error },
 		{ "soft_unknown_board", soft_unknown_board }, { "asked_just_before_it_sleeps", asked_just_before_it_sleeps }, { "automatic", automatic_brightness },
+		{ "smooth_brightness", smooth_brightness },
 		{ "display_power", display_power }, { "soft_power", soft_power },
 		{ "backend_from_boot_arg", backend_from_boot_arg }, { "incomplete_profile", incomplete_profile }, { "no_controller", no_controller },
 		{ "no_range", no_range }, { "lowest_is_dark", lowest_is_dark }, { "one_byte_too_few", one_byte_too_few },

@@ -27,6 +27,24 @@ static const uint32_t bl_gamma_table[17] = {
 	0, 147, 676, 1648, 3104, 5072, 7574, 10632, 14263, 18482, 23303, 28739, 34802, 41503, 48853, 56860, 65535,
 };
 
+/*
+ * (bl_smooth=1) The same with the level in 1024ths, so that a panel of 12 to 14 bits can move by its own single steps between two
+ * levels. After HackiOS-byron (DannerTomas; patches/hakios/0019).
+ */
+static inline uint32_t
+bl_light_q16_fine(uint32_t level_q10)
+{
+	uint64_t at;
+	uint32_t i;
+
+	if (level_q10 >= BL_LEVEL_MAX * 1024u) {
+		return bl_gamma_table[16];
+	}
+	at = ((uint64_t)level_q10 << 10) / BL_LEVEL_MAX;        /* where it falls in the table, in 65536ths of a step */
+	i = (uint32_t)(at >> 16);
+	return bl_gamma_table[i] + (uint32_t)(((uint64_t)(bl_gamma_table[i + 1] - bl_gamma_table[i]) * (at & 0xffff)) >> 16);
+}
+
 /* A level as a fraction of the panel's whole light, in 65536ths (0 to 65535): level ^ 2.2. */
 static inline uint32_t
 bl_light_q16(uint32_t level)
@@ -53,6 +71,15 @@ bl_level_to_raw(uint32_t level, uint32_t raw_min, uint32_t raw_max)
 		return raw_min;
 	}
 	return raw_min + (uint32_t)(((uint64_t)(raw_max - raw_min) * bl_light_q16(level) + 32767) / 65535);
+}
+
+static inline uint32_t
+bl_level_to_raw_fine(uint32_t level_q10, uint32_t raw_min, uint32_t raw_max)
+{
+	if (raw_max <= raw_min) {
+		return raw_min;
+	}
+	return raw_min + (uint32_t)(((uint64_t)(raw_max - raw_min) * bl_light_q16_fine(level_q10) + 32767) / 65535);
 }
 
 /*
@@ -188,6 +215,31 @@ bl_step(uint32_t now, uint32_t target)
 		return now - target < move ? target : now - move;
 	}
 	return now;
+}
+
+/*
+ * (bl_smooth=1) The same way in steps of a sixtieth of a second: a fraction of the way, never more than so many levels at once, and
+ * at least an eighth (up) or a tenth (down) of a level. Brightening from end to end takes about two seconds, darkening some four.
+ * By hand: a fifth of the way, at least a level.
+ */
+#define BL_FINE_MS              16
+
+static inline uint32_t
+bl_step_fine(uint32_t now, uint32_t target, bool by_hand)
+{
+	uint32_t way = now < target ? target - now : now - target, move;
+
+	if (by_hand) {
+		move = (way + 4) / 5;
+		move = move < 1024 ? 1024 : move;
+	} else if (now < target) {
+		move = way / 24;
+		move = move > 8 * 1024 ? 8 * 1024 : move < 128 ? 128 : move;
+	} else {
+		move = way / 56;
+		move = move > 4 * 1024 ? 4 * 1024 : move < 96 ? 96 : move;
+	}
+	return way <= move ? target : now < target ? now + move : now - move;
 }
 
 /*

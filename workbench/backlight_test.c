@@ -50,6 +50,20 @@ test_raw(void)
 	CHECK(bl_level_to_raw(1, 0, 255) <= 1, "%u", bl_level_to_raw(1, 0, 255));
 	/* nonsense limits: the least */
 	CHECK(bl_level_to_raw(700, 50, 10) == 50, "%u", bl_level_to_raw(700, 50, 10));
+	/* the fine way: never back, no step of the panel's passed over where the coarse one jumps, and the same at whole levels */
+	for (uint32_t now = 0, last = bl_level_to_raw_fine(0, 1, 16383); now <= 1000 * 1024; now += 32) {
+		uint32_t raw = bl_level_to_raw_fine(now, 1, 16383);
+
+		CHECK(raw >= last && raw - last <= 2 && raw <= 16383, "1..16383 at %u: %u after %u", now, raw, last);
+		if (now % 1024 == 0) {
+			uint32_t coarse = bl_level_to_raw(now / 1024, 1, 16383);
+
+			CHECK((raw > coarse ? raw - coarse : coarse - raw) <= 12, "level %u: %u, and %u", now / 1024, raw, coarse);
+		}
+		last = raw;
+	}
+	CHECK(bl_level_to_raw_fine(1000 * 1024, 1, 2047) == 2047 && bl_level_to_raw_fine(~0u, 1, 2047) == 2047 &&
+	    bl_level_to_raw_fine(700 * 1024, 50, 10) == 50, "its ends");
 	for (uint32_t level = 1, last = bl_level_to_raw(0, 8, 2047); level <= 1000; level++) {
 		uint32_t raw = bl_level_to_raw(level, 8, 2047);
 
@@ -137,6 +151,27 @@ test_step(void)
 	}
 	CHECK(steps >= 40 && steps <= 200, "darkening took %d steps", steps);
 	CHECK(bl_step(5, 5) == 5, "still");
+	/* bl_smooth=1: sixty steps a second, no step of the light by more than 8 levels up or 4 down, and it arrives */
+	now = 0;
+	for (steps = 0; now != 1000 * 1024 && steps < 1000; steps++) {
+		uint32_t next = bl_step_fine(now, 1000 * 1024, false);
+
+		CHECK(next > now && next - now <= 8 * 1024, "a step up from %u to %u", now, next);
+		now = next;
+	}
+	CHECK(steps >= 60 && steps <= 360, "brightening from end to end took %d steps", steps);
+	for (steps = 0; now != 0 && steps < 2000; steps++) {
+		uint32_t next = bl_step_fine(now, 0, false);
+
+		CHECK(next < now && now - next <= 4 * 1024, "a step down from %u to %u", now, next);
+		now = next;
+	}
+	CHECK(steps >= 180 && steps <= 720, "darkening from end to end took %d steps", steps);
+	for (steps = 0; now != 700 * 1024 && steps < 100; steps++) {
+		now = bl_step_fine(now, 700 * 1024, true);
+	}
+	CHECK(steps >= 8 && steps <= 40, "by hand it took %d steps", steps);
+	CHECK(bl_step_fine(5, 5, false) == 5 && bl_step_fine(5, 5, true) == 5, "still");
 }
 
 static void
