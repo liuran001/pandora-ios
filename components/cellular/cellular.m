@@ -1695,6 +1695,19 @@ find_carrier_bundle(void)
 		say("carrier bundle: no network from the modem");
 		return;
 	}
+	/*
+	 * (2026-12-25, from jiuyan660's 9819195 upstream) A Chinese SIM's own operator, by its ICCID (8986 and two digits): the network it
+	 * is on may be another's or a shared one (460-11, 460-15), whose bundle is not the SIM's.
+	 */
+	NSString *iccid = kernel_string("kern.hakios.cellular_iccid");
+	if (mcc == 460 && iccid.length >= 6 && [iccid hasPrefix:@"8986"]) {
+		switch ([[iccid substringWithRange:NSMakeRange(4, 2)] intValue]) {
+		case 0: case 2: case 4: case 7: case 8: mnc = 0; break;         /* China Mobile */
+		case 1: case 6: case 9: mnc = 1; break;                         /* China Unicom */
+		case 3: case 5: case 11: mnc = 11; break;                       /* China Telecom */
+		case 15: mnc = 15; break;                                       /* China Broadnet */
+		}
+	}
 	NSArray *codes = @[ [NSString stringWithFormat:@"%03d%02d", mcc, mnc], [NSString stringWithFormat:@"%03d%03d", mcc, mnc] ];
 	NSString *sim = modem_operator();
 	/* (the answer kept for the next launch: About asked before the scan of 671 bundles was through, 11-24) */
