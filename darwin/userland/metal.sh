@@ -33,7 +33,7 @@ for f in open first_problem status formats variant_hook; do
 done
 # shellcheck disable=SC2086  # (DYN, MESA_LIBS and M2V_LEFT are lists of words)
 $DYN -bundle -framework Foundation -framework IOKit -framework IOSurface -framework Metal -lobjc \
-	-I"$M/include" -I"$M/plugin" -o "$OBJ/HakiosMetal" "$M/plugin/HakiosMetalCA.m" "$M/plugin/ca_paths.c" "$M/out/ios/libhakios-metal.a" $MESA_LIBS -lc++ \
+	-I"$M/include" -I"$M/plugin" -o "$OBJ/HakiosMetal" "$M/plugin/HakiosMetalCA.m" "$M/plugin/ca_paths.c" "$M/plugin/mtlb_llvm35_upgrade.c" "$M/out/ios/libhakios-metal.a" $MESA_LIBS -lc++ \
 	$M2V_LEFT
 pac_strip "$OBJ/HakiosMetal"
 "$LDID" -S "$OBJ/HakiosMetal"

@@ -50,7 +50,11 @@
 #import <objc/message.h>
 #import <dlfcn.h>
 #include <fcntl.h>
+#include <mach/mach.h>
+#include <sys/stat.h>
 #include <unistd.h>
+
+extern kern_return_t bootstrap_look_up(mach_port_t bp, const char *service_name, mach_port_t *sp);
 
 #define PL_DIR   @"/var/jb/Library/PreferenceLoader/Preferences"
 #define LIBPREFS "/var/jb/usr/lib/libprefs.dylib"
@@ -807,12 +811,150 @@ my_move(UICollectionView *self, SEL _cmd)
 	}
 }
 
+/*
+ * Settings stability guards (ported from chashaochang/nx789j):
+ *  1. NSURL nil-path guard: prevents General -> iPhone Storage SIGABRT when
+ *     sandbox_container_path_for_pid() returns nil into +[NSURL fileURLWithPath:nil ...].
+ *  2. CRCarKitServiceClient sync XPC short-circuit: prevents Notifications / CarPlay
+ *     main-thread hangs when com.apple.carkit.service is not running (yields immediately
+ *     when carkitd is live).
+ */
+#define PREFS_FALLBACK_DIR "/tmp/hakios-prefs-fallback"
+
+static IMP orig_url_cls_with_dir, orig_url_cls_no_dir, orig_url_init_with_dir, orig_url_init_no_dir;
+static IMP orig_carkit_perform_sync, orig_carkit_sync_fetch, orig_carkit_fetch;
+
+static NSString *
+guard_nil_url_path(NSString *path)
+{
+	if (path != nil) {
+		return path;
+	}
+	mkdir(PREFS_FALLBACK_DIR, 0755);
+	static unsigned logged;
+	if (logged++ < 3) {
+		say(@"guarded nil NSURL file path -> %s", PREFS_FALLBACK_DIR);
+	}
+	return @PREFS_FALLBACK_DIR;
+}
+
+static id
+my_url_cls_with_dir(id self, SEL _cmd, NSString *path, BOOL is_dir)
+{
+	return ((id (*)(id, SEL, id, BOOL))orig_url_cls_with_dir)(self, _cmd, guard_nil_url_path(path), is_dir);
+}
+
+static id
+my_url_cls_no_dir(id self, SEL _cmd, NSString *path)
+{
+	return ((id (*)(id, SEL, id))orig_url_cls_no_dir)(self, _cmd, guard_nil_url_path(path));
+}
+
+static id
+my_url_init_with_dir(id self, SEL _cmd, NSString *path, BOOL is_dir)
+{
+	return ((id (*)(id, SEL, id, BOOL))orig_url_init_with_dir)(self, _cmd, guard_nil_url_path(path), is_dir);
+}
+
+static id
+my_url_init_no_dir(id self, SEL _cmd, NSString *path)
+{
+	return ((id (*)(id, SEL, id))orig_url_init_no_dir)(self, _cmd, guard_nil_url_path(path));
+}
+
+static BOOL
+carkit_service_live(void)
+{
+	mach_port_t port = MACH_PORT_NULL;
+	kern_return_t kr = bootstrap_look_up(bootstrap_port, "com.apple.carkit.service", &port);
+	if (kr == KERN_SUCCESS && port != MACH_PORT_NULL) {
+		mach_port_deallocate(mach_task_self(), port);
+		return YES;
+	}
+	return NO;
+}
+
+static void
+my_carkit_perform_sync(id self, SEL _cmd, id service_block, id error_handler)
+{
+	if (carkit_service_live() && orig_carkit_perform_sync != NULL) {
+		((void (*)(id, SEL, id, id))orig_carkit_perform_sync)(self, _cmd, service_block, error_handler);
+		return;
+	}
+	static unsigned logged;
+	if (logged++ < 3) {
+		say(@"CRCarKitServiceClient sync XPC -> fail-fast (carkitd absent)");
+	}
+	if (error_handler != nil) {
+		void (^eh)(NSError *) = (void (^)(NSError *))error_handler;
+		eh([NSError errorWithDomain:NSCocoaErrorDomain code:4099 userInfo:nil]);
+	}
+}
+
+static void
+my_carkit_fetch(id self, SEL _cmd, id completion)
+{
+	if (carkit_service_live() && orig_carkit_fetch != NULL) {
+		((void (*)(id, SEL, id))orig_carkit_fetch)(self, _cmd, completion);
+		return;
+	}
+	if (completion != nil) {
+		void (^cb)(NSSet *, NSError *) = (void (^)(NSSet *, NSError *))completion;
+		cb([NSSet set], nil);
+	}
+}
+
+static void
+my_carkit_sync_fetch(id self, SEL _cmd, id completion)
+{
+	if (carkit_service_live() && orig_carkit_sync_fetch != NULL) {
+		((void (*)(id, SEL, id))orig_carkit_sync_fetch)(self, _cmd, completion);
+		return;
+	}
+	if (completion != nil) {
+		void (^cb)(NSSet *, NSError *) = (void (^)(NSSet *, NSError *))completion;
+		cb([NSSet set], nil);
+	}
+}
+
+static BOOL
+replace_cls_method(Class cls, SEL sel, IMP imp, IMP *orig_out)
+{
+	Method m = cls != Nil ? class_getClassMethod(cls, sel) : NULL;
+	if (m == NULL) {
+		return NO;
+	}
+	*orig_out = method_setImplementation(m, imp);
+	return *orig_out != NULL;
+}
+
+static void
+install_settings_stability_guards(void)
+{
+	Class url_cls = [NSURL class];
+	int url_ok = 0;
+	url_ok += replace_cls_method(url_cls, @selector(fileURLWithPath:isDirectory:), (IMP)my_url_cls_with_dir, &orig_url_cls_with_dir) ? 1 : 0;
+	url_ok += replace_cls_method(url_cls, @selector(fileURLWithPath:), (IMP)my_url_cls_no_dir, &orig_url_cls_no_dir) ? 1 : 0;
+	url_ok += replace(url_cls, @selector(initFileURLWithPath:isDirectory:), (IMP)my_url_init_with_dir, &orig_url_init_with_dir) ? 1 : 0;
+	url_ok += replace(url_cls, @selector(initFileURLWithPath:), (IMP)my_url_init_no_dir, &orig_url_init_no_dir) ? 1 : 0;
+
+	Class ck_client = objc_getClass("CRCarKitServiceClient");
+	Class ck_mgr = objc_getClass("CRPairedVehicleManager");
+	BOOL ck_ok = ck_client != Nil && replace(ck_client, @selector(performSynchronousServiceBlock:errorHandler:), (IMP)my_carkit_perform_sync, &orig_carkit_perform_sync);
+	if (ck_mgr != Nil) {
+		(void)replace(ck_mgr, @selector(fetchAllVehiclesWithCompletion:), (IMP)my_carkit_fetch, &orig_carkit_fetch);
+		(void)replace(ck_mgr, @selector(synchronousFetchAllVehiclesWithCompletion:), (IMP)my_carkit_sync_fetch, &orig_carkit_sync_fetch);
+	}
+	say(@"stability guards: NSURL nil-path (%d/4), CRCarKitServiceClient (%s)", url_ok, ck_ok ? "hooked" : "absent");
+}
+
 __attribute__((constructor)) static void
 hakios_tweakprefs_init(void)
 {
 	if (strcmp(getprogname(), "Preferences") != 0) {
 		return;
 	}
+	install_settings_stability_guards();
 	BOOL a = replace([UICollectionView class], @selector(layoutSubviews), (IMP)my_layout, &orig_layout);
 	BOOL b = replace([UICollectionView class], @selector(didMoveToWindow), (IMP)my_move, &orig_move);
 	Class sui = objc_getClass(SUI_CV);

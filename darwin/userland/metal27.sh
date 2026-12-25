@@ -32,7 +32,7 @@ MK
 )
 # shellcheck disable=SC2086
 $DYN -bundle -framework Foundation -framework IOKit -framework IOSurface -framework Metal -framework CoreFoundation -lobjc \
-	-I"$M/include" -I"$M/plugin" -o "$OBJ/HakiosMetal" "$M/plugin/HakiosMetalCA.m" "$M/plugin/ca_paths.c" "$M/out/ios/libhakios-metal.a" $MESA_LIBS \
+	-I"$M/include" -I"$M/plugin" -o "$OBJ/HakiosMetal" "$M/plugin/HakiosMetalCA.m" "$M/plugin/ca_paths.c" "$M/plugin/mtlb_llvm35_upgrade.c" "$M/out/ios/libhakios-metal.a" $MESA_LIBS \
 	"$V/frontend.o" "$V/libadreno_metal_bridge.a" -lc++ -Wl,-dead_strip
 pac_strip "$OBJ/HakiosMetal"
 "$LDID" -S "$OBJ/HakiosMetal"

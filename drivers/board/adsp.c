@@ -2113,8 +2113,8 @@ glink_send(struct glink_channel *channel, const void *data, uint32_t length)
 static struct {
 	uint32_t service, instance, node, port;
 	bool there;
-} qrtr_servers[64];
-static uint32_t qrtr_peer, qrtr_in, qrtr_out, qrtr_hellos, qrtr_lookups;
+} qrtr_servers[256];
+static uint32_t qrtr_peer, qrtr_in, qrtr_out, qrtr_hellos, qrtr_lookups, qrtr_full_drops;
 static uint32_t qrtr_hello_answered;    /* the opening of "IPCRTR" (its count) whose hello has been answered; 0: none */
 
 static int
@@ -2183,6 +2183,13 @@ qrtr_control(const struct qrtr_header *header, const struct qrtr_control *contro
 			qrtr_servers[found].instance = control->words[1];
 			qrtr_servers[found].node = control->words[2];
 			qrtr_servers[found].port = control->words[3];
+		} else {
+			uint32_t drops = ++qrtr_full_drops;
+			if (drops == 1u || (drops & 0x3fu) == 0u) {
+				printf("adsp: qrtr: server table full (%zu slots), dropped svc=%u node=%u port=%u (drops=%u)\n",
+				    sizeof(qrtr_servers) / sizeof(qrtr_servers[0]),
+				    control->words[0], control->words[2], control->words[3], drops);
+			}
 		}
 		printf("adsp: qrtr: a service: %u (%#x), version %u, instance %u, at node %u port %u\n", control->words[0],
 		    control->words[0], control->words[1] & 0xff, control->words[1] >> 8, control->words[2], control->words[3]);

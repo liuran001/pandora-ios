@@ -2493,9 +2493,9 @@ static struct hakios_qrtr_port qrtr_ports[16];
 static struct {
 	uint32_t service, instance, node, port;
 	bool there;
-} qrtr_servers[64];
+} qrtr_servers[256];
 static uint32_t qrtr_peer;                      /* the DSP's node; 0: it has not said */
-static uint32_t qrtr_next_port = QRTR_FIRST_PORT, qrtr_in, qrtr_out, qrtr_hellos;
+static uint32_t qrtr_next_port = QRTR_FIRST_PORT, qrtr_in, qrtr_out, qrtr_hellos, qrtr_full_drops;
 static thread_t link_thread_is;
 
 /* One datagram out, of any type. */
@@ -2564,6 +2564,7 @@ qrtr_control(const struct qrtr_header *header, const struct qrtr_control *contro
 {
 	struct qrtr_control hello = { .command = QRTR_HELLO };
 	int found = -1, error;
+	uint32_t drops = 0;
 
 	switch (control->command) {
 	case QRTR_HELLO:
@@ -2590,8 +2591,15 @@ qrtr_control(const struct qrtr_header *header, const struct qrtr_control *contro
 			qrtr_servers[found].instance = control->words[1];
 			qrtr_servers[found].node = control->words[2];
 			qrtr_servers[found].port = control->words[3];
+		} else {
+			drops = ++qrtr_full_drops;
 		}
 		lck_mtx_unlock(&qrtr_lock);
+		if (drops != 0u && (drops == 1u || (drops & 0x3fu) == 0u)) {
+			printf("wifi: qrtr: server table full (%zu slots), dropped svc=%u node=%u port=%u (drops=%u)\n",
+			    sizeof(qrtr_servers) / sizeof(qrtr_servers[0]),
+			    control->words[0], control->words[2], control->words[3], drops);
+		}
 		printf("wifi: qrtr: a service: %u (%#x), version %u, instance %u, at node %u port %u\n", control->words[0],
 		    control->words[0], control->words[1] & 0xff, control->words[1] >> 8, control->words[2], control->words[3]);
 		qrtr_tell(control->words[0], control->words[1], control->words[2], control->words[3], true);

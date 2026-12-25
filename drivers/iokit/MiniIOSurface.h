@@ -115,7 +115,9 @@ class MiniIOSurface : public OSObject
 public:
 	uint32_t                        sid;
 	uint32_t                        holders;        /* clients, send rights, kernel users */
-	IOBufferMemoryDescriptor *      memory;         /* one page of shared state, then the pixels */
+	IOBufferMemoryDescriptor *      memory;         /* one page of shared state, then the pixels (or state page alone when memoryPageable) */
+	bool                            memoryPageable; /* pixel buffer backed by pageable descriptor (out of KMA_DATA_SHARED) */
+	IOMemoryMap *                   stateMap;       /* permanent 1-page mapping of shared state when memoryPageable */
 	uint8_t *                       kbase;          /* the same, in the kernel */
 	/*
 	 * ... unless the surface was made around memory its maker has already (IOSurfaceAddress):
@@ -223,10 +225,22 @@ extern "C" void MiniIOSurfaceVolatile(uint32_t * idle, uint64_t * idleBytes, uin
 void            MiniIOSurfaceClearKept(void);
 /* Wait, for so many milliseconds at most, until the GPU is done with a surface's pixels (BoardGPU.cpp). */
 bool            MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds);
+void            MiniIOSurfaceFlushPixels(MiniIOSurface * surface);
+void            MiniIOSurfaceFlushMappedPixels(MiniIOSurface * surface, const void * mappedRaw);
+uint8_t *       MiniIOSurfaceMapRawPixels(MiniIOSurface * surface, IOMemoryMap ** mapOut);
+static inline uint8_t *
+MiniIOSurfaceMapPixels(MiniIOSurface * surface, IOMemoryMap ** mapOut)
+{
+	uint8_t * raw = MiniIOSurfaceMapRawPixels(surface, mapOut);
+	return raw != NULL ? raw + surface->info.offset : NULL;
+}
 MiniIOSurface * MiniIOSurfaceCreateSimple(uint32_t width, uint32_t height, uint32_t pixelFormat);
 void            MiniIOSurfaceDrop(MiniIOSurface * surface);
 /* A Mach send right for the surface in the task (what IOSurfaceCreateMachPort gives); 0 on failure. */
 mach_port_name_t MiniIOSurfaceMakeSendRight(task_t task, MiniIOSurface * surface);
+/* Kernel-side IOSurfaceSharedEvent fence helpers for MiniM2Scaler (AppleM2ScalerCSCDriver). */
+IOReturn        MiniIOSurfaceWaitSharedEvent(task_t task, mach_port_name_t portName, uint64_t target, uint64_t timeoutMS);
+IOReturn        MiniIOSurfaceSignalSharedEvent(task_t task, mach_port_name_t portName, uint64_t value);
 
 
 #endif /* _IOKIT_MINIIOSURFACE_H */

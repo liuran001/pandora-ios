@@ -1593,8 +1593,8 @@ HakiosGPUUserClient::surfaceBuffer(struct hakios_surface * request)
 		MiniIOSurfaceDrop(s);
 	} else if ((b = newBuffer(s->memory, PAGE_SIZE, mapped, 0, &request->handle, 0, size)) != NULL) {
 		b->memory = memory;
-		b->kernel = s->kbase + PAGE_SIZE;
-		b->flushSize = size;
+		b->kernel = s->kpixels;
+		b->flushSize = s->kpixels != NULL ? size : 0;
 		b->surface = s;
 		gGPUStat.surfaces++;
 	}

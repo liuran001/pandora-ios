@@ -126,6 +126,22 @@ apps' own calls, memoryless textures that take no memory, and small kernel corre
 - Shorter App Store installs: the package is no longer written twice
 - Bluetooth music in full quality: stereo instead of low-bitrate mono, on the Xiaomi 17 Pro Max
 
+## 2026-12-25
+
+- **The call page opens again.** Since the merge of 12-24 it crashed as soon as a call started, and the call could not be ended on
+  the screen. Please update if you built `main` since then.
+- **Screenshots have their preview and Markup.** The app that shows them had no access to the GPU and stopped at once.
+
+## 2026-12-24
+
+- Apps installed from the Home Screen no longer get damaged files ("Could not sign", or an app that does not open): install such apps again
+- Mobile data: more room for fast bursts, and the log says more when the modem crashes
+- LTE Only really switches 5G off
+- The network type changes without switching mobile data off and on
+- Settings > Battery shows its page and Battery Health
+- Two SIMs: each has its own ICCID and carrier name in About, and the Phone app can call from either
+- Sound of calls on SIM 2 (not confirmed on a phone yet)
+
 ## Unreleased: one image for a phone, a phone's own repository, Bluetooth, the kernel's own UFS driver
 
 ### For whoever brings up a phone

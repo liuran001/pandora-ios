@@ -1184,11 +1184,13 @@ mirrorDraw(MiniIOSurface * s)
 	uint32_t mode, turn, gen;
 	volatile uint8_t * fb = hakios_rear_mirror_target(&mode, &turn, &gen);
 	const uint32_t W = s->info.width, H = s->info.height, stride = s->info.bytesPerRow;
-	const uint8_t * px = (const uint8_t *) s->pixels();
+	IOMemoryMap * pxMap = NULL;
+	const uint8_t * px = (const uint8_t *) MiniIOSurfaceMapPixels(s, &pxMap);
 	uint32_t scale, outRows, outCols, rowOff, colOff, srcRow0 = 0, srcCol0 = 0, half, sig;
 
 	if (fb == NULL || px == NULL || W < 64 || H < 64 || W > 8192 || H > 8192 ||
 	    !s->holds(0, (uint64_t) (H - 1) * stride + (uint64_t) W * 4)) {
+		OSSafeReleaseNULL(pxMap);
 		return;
 	}
 	mirrorGeometry();
@@ -1264,6 +1266,7 @@ mirrorDraw(MiniIOSurface * s)
 		}
 		mirrorPutLine(fb, MIRROR_ROW0 + rowOff + r, gMirrorLine);
 	}
+	OSSafeReleaseNULL(pxMap);
 	hakios_rear_mirror_drawn();
 }
 
@@ -1498,8 +1501,13 @@ IOMobileFramebuffer::record(MiniIOSurface * s)
 	    (uint64_t) ((header->width - 1) * REC_STEP + 2) * 4)) {
 		return;
 	}
+	IOMemoryMap * recPxMap = NULL;
+	const uint8_t * px = MiniIOSurfaceMapPixels(s, &recPxMap);
+	if (px == NULL) {
+		return;
+	}
 	for (uint32_t y = 0; y < header->height; y++) {
-		const uint32_t * from = (const uint32_t *) (s->pixels() + (size_t) (y * REC_STEP + 1) * s->info.bytesPerRow);
+		const uint32_t * from = (const uint32_t *) (px + (size_t) (y * REC_STEP + 1) * s->info.bytesPerRow);
 
 		for (uint32_t x = 0; x < header->width; x++) {
 			uint32_t pixel = from[x * REC_STEP + 1];        /* B G R A in memory */
@@ -1509,6 +1517,7 @@ IOMobileFramebuffer::record(MiniIOSurface * s)
 			*to++ = (uint8_t) pixel;
 		}
 	}
+	OSSafeReleaseNULL(recPxMap);
 	fRecUsed += frame_size;
 	if (!fRecWrapped) {
 		header->frames++;
@@ -2595,7 +2604,8 @@ bool
 IOMobileFramebuffer::drawYUV(MiniIOSurface * s, const int32_t * src, const int32_t * dst)
 {
 	const struct minisurf_plane * luma = &s->planes[0], * chroma = &s->planes[1];
-	const uint8_t * base = s->pixels();
+	IOMemoryMap * yuvPxMap = NULL;
+	const uint8_t * base = MiniIOSurfaceMapPixels(s, &yuvPxMap);
 	const bool video = s->info.pixelFormat == FOURCC('4', '2', '0', 'v');
 	int32_t sx = src[0], sy = src[1], sw = src[2], sh = src[3];
 	int32_t dx = dst[0], dy = dst[1], dw = dst[2], dh = dst[3];
@@ -2603,6 +2613,7 @@ IOMobileFramebuffer::drawYUV(MiniIOSurface * s, const int32_t * src, const int32
 
 	if (base == NULL || s->info.planeCount != 2 || luma->width == 0 || luma->height == 0 || chroma->width == 0 ||
 	    chroma->height == 0) {
+		OSSafeReleaseNULL(yuvPxMap);
 		return false;
 	}
 	if (sw <= 0 || sh <= 0) {
@@ -2691,6 +2702,7 @@ IOMobileFramebuffer::drawYUV(MiniIOSurface * s, const int32_t * src, const int32
 	job.py1 = py1;
 	job.target = fScanTarget;
 	runJob(&job);
+	OSSafeReleaseNULL(yuvPxMap);
 	return true;
 }
 
@@ -2803,7 +2815,13 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 	}
 	fGroups = groups;
 	bzero(&job, sizeof(job));
-	job.pixels = s->pixels();
+	IOMemoryMap * layerPxMap = NULL;
+	uint8_t * layerPx = MiniIOSurfaceMapPixels(s, &layerPxMap);
+	if (layerPx == NULL) {
+		OSSafeReleaseNULL(layerPxMap);
+		return;
+	}
+	job.pixels = layerPx;
 	job.stride = s->info.bytesPerRow;
 	job.sx = sx;
 	job.sy = sy;
@@ -2863,6 +2881,7 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 		}
 	}
 	runJob(&job);
+	OSSafeReleaseNULL(layerPxMap);
 	if (job.dirty != NULL) {
 		fStatSameFrames++;
 		fStatSameStripes += job.stripesDrawn + job.stripesSkipped;
@@ -3254,9 +3273,11 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		if (fOnlyLayer && fGraphics && s != NULL && gRecSeconds == 0 && (s->info.bytesPerElement == 4 || halves) &&
 		    s->info.planeCount <= 1 && (s->info.pixelFormat == FORMAT_BGRA || halves) && src[0] == 0 && src[1] == 0 && (uint32_t) src[2] == s->info.width &&
 		    (uint32_t) src[3] == s->info.height && dst[0] == 0 && dst[1] == 0 && (uint32_t) dst[2] == fWidth &&
-		    (uint32_t) dst[3] == fHeight && s->pixels() != NULL && s->info.height != 0 &&
+		    (uint32_t) dst[3] == fHeight && s->info.height != 0 &&
 		    s->holds(0, (uint64_t) (s->info.height - 1) * s->info.bytesPerRow + (uint64_t) s->info.width * s->info.bytesPerElement)) {
 			MiniIOSurface * held = MiniIOSurfaceCopy(s->sid);
+			IOMemoryMap * directPxMap = NULL;
+			uint8_t * directPx = held != NULL ? MiniIOSurfaceMapPixels(held, &directPxMap) : NULL;
 
 			/*
 			 * (dd2) Not marked as read (shownReading) while the display shows it: every GPU submission naming the shown surface
@@ -3264,22 +3285,23 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			 * given back only once the display has taken the next frame (hakios_dd_show waits for the flush), so the window
 			 * server never draws into the one being shown.
 			 */
-			if (held == s) {
+			if (held == s && directPx != NULL) {
 				if (held->drawn == 0) {
 					/* drawn by a processor, not the GPU: what it wrote may be in its cache yet */
-					uintptr_t from = (uintptr_t) held->pixels(), to = from + (uintptr_t) held->info.height * held->info.bytesPerRow;
+					uintptr_t from = (uintptr_t) directPx, to = from + (uintptr_t) held->info.height * held->info.bytesPerRow;
 
 					for (uintptr_t line = from & ~(uintptr_t) 63; line < to; line += 64) {
 						__asm__ volatile ("dc cvac, %0" : : "r" (line) : "memory");
 					}
 					__asm__ volatile ("dsb sy" ::: "memory");
 				}
-				direct = halves ? hakios_dd_show_half(held->pixels(), held->info.width, held->info.height, held->info.bytesPerRow) :
-				    hakios_dd_show(held->pixels(), held->info.width, held->info.height, held->info.bytesPerRow);
+				direct = halves ? hakios_dd_show_half(directPx, held->info.width, held->info.height, held->info.bytesPerRow) :
+				    hakios_dd_show(directPx, held->info.width, held->info.height, held->info.bytesPerRow);
 				if (direct) {
 					mirrorOffer(held);      /* (12-09) the rear mirror */
 				}
 			}
+			OSSafeReleaseNULL(directPxMap);
 			if (direct) {
 				if (fDirect != NULL) {
 					MiniIOSurfaceDrop(fDirect);

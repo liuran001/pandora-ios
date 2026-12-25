@@ -284,6 +284,8 @@ struct channel {
 	uint32_t        rx_reposted;    /* ipa_v55_fix: receive slots posted since last EV_DOORBELL+CH_DOORBELL flush */
 	bool            started;
 	uint64_t        packets, bytes, dropped, errors;
+	uint32_t        most;           /* the most events found at one asking */
+	uint64_t        full;           /* askings that found every posted slot used: the hardware may have waited for us */
 };
 
 /*
@@ -295,7 +297,12 @@ static struct channel command = { "command", 5, 0, 7, true, true, false, false, 
 #define RECEIVE_BUFFER          16384           /* a page: the IPA aggregates into it */
 static struct channel lan_rx = { "lan-rx", 14, 1, 9, false, false, false, true, false, 16, 9, RECEIVE_BUFFER };
 static struct channel modem_tx = { "modem-tx", 2, 2, 2, true, false, true, false, false, 64, 16, 2048 };
-static struct channel modem_rx = { "modem-rx", 7, 3, 16, false, false, true, true, true, 64, 9, RECEIVE_BUFFER };
+/*
+ * (2026-12-24, #22) 256 slots, as Linux: a buffer is closed after 500 us or the modem's end of frame, with 9 KB in it on
+ * average, so 63 held some 550 KB -- 10 ms (net_thread()'s longest sleep) of 450 Mb/s. Past that the ring ran empty and the IPA
+ * held the modem's own channels back.
+ */
+static struct channel modem_rx = { "modem-rx", 7, 3, 16, false, false, true, true, true, 256, 9, RECEIVE_BUFFER };
 static struct channel *channels[] = { &command, &lan_rx, &modem_tx, &modem_rx };
 #define AGGR_LIMIT_KB           12              /* the IPA closes a receive buffer once this much is in it (a page holds another 4 KB packet) */
 #define AGGR_TIME_TICKS         5               /* ... or after 5 ticks of the first pulse generator: 500 us (TIMERS_PULSE_GRAN_CFG gran 0 = 100 us) */
@@ -625,6 +632,12 @@ channel_events(struct channel *ch, void (*each)(struct channel *, const struct e
 				ch->rx_reposted = 0;
 			}
 		}
+	}
+	if (n > ch->most) {
+		ch->most = n;
+	}
+	if (n >= ch->slots - 1) {
+		ch->full++;
 	}
 	if (unflushed != 0) {
 		event_doorbell(ch);
@@ -1194,7 +1207,8 @@ ring_lines(char *to, size_t size)
 		at += ring_line(to + at, size - at, &modem_tx);
 	}
 	if (at < size) {
-		snprintf(to + at, size - at, " | GSI status %#x", gsi_rd(GSI_STATUS));
+		snprintf(to + at, size - at, " | GSI status %#x | rx: at most %u of %u at once, full %llu times", gsi_rd(GSI_STATUS),
+		    modem_rx.most, modem_rx.slots - 1, modem_rx.full);
 	}
 }
 
@@ -1206,6 +1220,43 @@ hakios_ipa_rings(char *to, size_t size)
 		ring_lines(to, size);
 	} else {
 		snprintf(to, size, "the data path is stopped");
+	}
+	lck_mtx_unlock(&ipa_lock);
+}
+
+/*
+ * (2026-12-24, upstream's #22) "IPA Assert: status == GSI_STATUS_SUCCESS" is a command of the MODEM's to the GSI that failed: the
+ * two error logs, and the modem's channels and event rings (execution environment 1, 0x12000 after ours; Android's driver reads
+ * the same ones after a modem crash). GSI 5.0 only. Read, never written. (Lines that start so are kept whatever the log loses.)
+ */
+#define EE1                     0x12000
+#define EE1_CHANNELS            20
+
+static void
+modem_side_of_gsi(void)
+{
+	lck_mtx_lock(&ipa_lock);
+	if (!ready) {
+		lck_mtx_unlock(&ipa_lock);
+		return;
+	}
+	printf("hakios: crash of the modem: GSI: ours: status %#x, global %#x, general %#x, error log %#x; the modem's: status %#x, global %#x, "
+	    "general %#x, error log %#x, last commands: channel %#x, event ring %#x\n", gsi_rd(GSI_STATUS), gsi_rd(CNTXT_GLOB_IRQ_STTS),
+	    gsi_rd(CNTXT_GSI_IRQ_STTS), gsi_rd(ERROR_LOG), gsi_rd(GSI_STATUS + EE1), gsi_rd(CNTXT_GLOB_IRQ_STTS + EE1),
+	    gsi_rd(CNTXT_GSI_IRQ_STTS + EE1), gsi_rd(ERROR_LOG + EE1), gsi_rd(CH_CMD + EE1), gsi_rd(EV_CH_CMD + EE1));
+	for (unsigned c = 0; c < EE1_CHANNELS; c++) {
+		uint32_t channel = gsi_rd(CH_CNTXT(c, 0) + EE1), ring = gsi_rd(EV_CNTXT(c, 0) + EE1);
+
+		/* (states: 0 not allocated, 1 allocated, 2 started, 3 stopped, 4 being stopped, 15 error) */
+		if (((channel >> 20) & 0xf) != 0) {
+			printf("hakios: crash of the modem: its channel %u: state %u (%#x), ring %#x, read %#x, write %#x\n", c,
+			    (channel >> 20) & 0xf, channel, gsi_rd(CH_CNTXT(c, 1) + EE1), gsi_rd(CH_CNTXT(c, 4) + EE1),
+			    gsi_rd(CH_CNTXT(c, 6) + EE1));
+		}
+		if (((ring >> 20) & 0xf) != 0) {
+			printf("hakios: crash of the modem: its event ring %u: state %u (%#x), read %#x, write %#x\n", c,
+			    (ring >> 20) & 0xf, ring, gsi_rd(EV_CNTXT(c, 4) + EE1), gsi_rd(EV_CNTXT(c, 6) + EE1));
+		}
 	}
 	lck_mtx_unlock(&ipa_lock);
 }
@@ -1224,6 +1275,7 @@ hakios_ipa55_crash_rings(void)
 	hakios_ipa_rings(line, sizeof(line));
 	printf("ipa: when the modem gave up: %llu bytes to it, %llu from it, uplink %s; %s\n", modem_tx.bytes, modem_rx.bytes,
 	    stall.said ? "STALLED BEFORE" : "not stalled before", line);
+	modem_side_of_gsi();
 	hakios_ipa55_watch("when the modem gave up");
 }
 

@@ -3891,9 +3891,9 @@ static struct hakios_qrtr_port qrtr_ports[32];  /* (2026-11-17: 16 -> 32: with t
 static struct {
 	uint32_t service, instance, node, port;
 	bool there;
-} qrtr_servers[64];
+} qrtr_servers[256];
 static uint32_t qrtr_peer;                      /* the modem's node; 0: it has not said */
-static uint32_t qrtr_next_port = QRTR_FIRST_PORT, qrtr_in, qrtr_out, qrtr_hellos, qrtr_lookups;
+static uint32_t qrtr_next_port = QRTR_FIRST_PORT, qrtr_in, qrtr_out, qrtr_hellos, qrtr_lookups, qrtr_full_drops;
 static uint32_t qrtr_hello_answered;    /* the opening of "IPCRTR" (its count) whose hello has been answered; 0: none */
 static thread_t link_thread_is;
 
@@ -3975,6 +3975,7 @@ qrtr_control(const struct qrtr_header *header, const struct qrtr_control *contro
 	struct qrtr_control hello = { .command = QRTR_HELLO };
 	int found = -1, error;
 	uint32_t opening;
+	uint32_t drops = 0;
 
 	switch (control->command) {
 	case QRTR_HELLO:
@@ -4013,8 +4014,15 @@ qrtr_control(const struct qrtr_header *header, const struct qrtr_control *contro
 			qrtr_servers[found].instance = control->words[1];
 			qrtr_servers[found].node = control->words[2];
 			qrtr_servers[found].port = control->words[3];
+		} else {
+			drops = ++qrtr_full_drops;
 		}
 		lck_mtx_unlock(&qrtr_lock);
+		if (drops != 0u && (drops == 1u || (drops & 0x3fu) == 0u)) {
+			printf("mpss: qrtr: server table full (%zu slots), dropped svc=%u node=%u port=%u (drops=%u)\n",
+			    sizeof(qrtr_servers) / sizeof(qrtr_servers[0]),
+			    control->words[0], control->words[2], control->words[3], drops);
+		}
 		printf("mpss: qrtr: a service: %u (%#x), version %u, instance %u, at node %u port %u\n", control->words[0],
 		    control->words[0], control->words[1] & 0xff, control->words[1] >> 8, control->words[2], control->words[3]);
 		qrtr_tell(control->words[0], control->words[1], control->words[2], control->words[3], true);
@@ -7779,10 +7787,10 @@ bcd_digits(const uint8_t *b, size_t n, char *out, size_t size)
 			uint8_t d[2] = { (uint8_t)(order == 0 ? b[i] & 0xf : b[i] >> 4), (uint8_t)(order == 0 ? b[i] >> 4 : b[i] & 0xf) };
 
 			for (int j = 0; j < 2 && k + 1 < size; j++) {
-				if (d[j] > 9) {
+				if (d[j] == 0xf) {
 					goto done;
 				}
-				out[k++] = (char)('0' + d[j]);
+				out[k++] = (char)(d[j] < 10 ? '0' + d[j] : 'A' + (d[j] - 10));  /* (Chinese ICCIDs have letters) */
 			}
 		}
 done:

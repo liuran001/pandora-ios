@@ -35,6 +35,7 @@
 #include <IOKit/IOKitLib.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
+#include <execinfo.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
 #include <mach/mach_time.h>
@@ -1368,6 +1369,56 @@ display_link_rates(void)
 	    dl_max ? "; " DL_FULL_FOR "'s at the panel's rate (dl_max=1)" : "");
 }
 
+/*
+ * -[SpringBoard proximitySensorManager], which Darwin 27's application object has not got. A tester's SpringBoard was ended
+ * twice by a call of it (an unrecognized selector; the first incoming call was lost with it, issue #19). Nothing in Darwin 27
+ * was found that asks the application: the window scenes, their delegates and contexts have the method, and ask each other.
+ * So where it is missing it is added, and answers with the main display's own manager, which is what a caller can only have
+ * meant; and who asked is said, the first few times, since that is not known. Never put over a method that is there.
+ */
+#define PROXIMITY_CALLS_SAID    3
+
+static id
+application_proximity_sensor_manager(id self, __unused SEL selector)
+{
+	static _Atomic int calls;
+	SEL scene_of = sel_registerName("embeddedDisplayWindowScene"), manager_of = sel_registerName("proximitySensorManager");
+	id scene = class_respondsToSelector(object_getClass(self), scene_of) ? SEND(id, self, "embeddedDisplayWindowScene") : NULL;
+	id manager = scene != NULL && class_respondsToSelector(object_getClass(scene), manager_of) ?
+	    SEND(id, scene, "proximitySensorManager") : NULL;
+
+	if (calls < PROXIMITY_CALLS_SAID && calls++ < PROXIMITY_CALLS_SAID) {
+		void *frames[12];
+		int count = backtrace(frames, 12);
+
+		say("hakios: the application was asked for its proximitySensorManager: answered with %s\n",
+		    manager != NULL ? object_getClassName(manager) : "nil");
+		for (int i = 1; i < count; i++) {
+			Dl_info info;
+
+			if (dladdr(frames[i], &info) == 0 || info.dli_fname == NULL) {
+				say("hakios: proximity caller %d: %p\n", i, frames[i]);
+				continue;
+			}
+			say("hakios: proximity caller %d: %s + %#lx\n", i, info.dli_fname,
+			    (unsigned long)((uintptr_t)frames[i] - (uintptr_t)info.dli_fbase));
+		}
+	}
+	return manager;
+}
+
+static void
+application_proximity(void)
+{
+	Class application = objc_getClass("SpringBoard");
+	SEL selector = sel_registerName("proximitySensorManager");
+
+	if (application != NULL && class_getInstanceMethod(application, selector) == NULL) {
+		say("hakios: SpringBoard has no -proximitySensorManager: %s\n", class_addMethod(application, selector,
+		    (IMP)application_proximity_sensor_manager, "@16@0:8") ? "added" : "NOT added");
+	}
+}
+
 __attribute__((constructor))
 static void
 hakios_springboard_init(void)
@@ -1433,6 +1484,7 @@ hakios_springboard_init(void)
 	snapshot_format = replace_method_of_kind('+', "XBApplicationSnapshotManifestImpl", "_outputFormatForSnapshot:",
 	    0x1f1c91480UL, (IMP)snapshot_output_format, NULL);
 	plain_vibrancy();
+	application_proximity();
 	replace_method("SBLockHardwareButton", "longPress:", 0x1c4f6ab44UL, (IMP)lock_long_press,
 	    (IMP *)&original_lock_long_press);
 	poster_switcher = replace_method("SBMainDisplayPolicyAggregator", "_allowsCapabilityPosterSwitcherWithExplanation:",

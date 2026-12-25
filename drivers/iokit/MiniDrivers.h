@@ -15,6 +15,7 @@
 #include <IOKit/IOService.h>
 
 void MiniIOSurfaceStart(IOService * provider);
+void MiniM2ScalerStart(IOService * provider);
 void MiniIOMobileFramebufferStart(IOService * provider);
 void MiniAppleKeyStoreStart(void);
 void MiniAppleCredentialManagerStart(void);

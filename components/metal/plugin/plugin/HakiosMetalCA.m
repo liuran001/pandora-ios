@@ -86,6 +86,7 @@
  */
 
 #import <Foundation/Foundation.h>
+#include "mtlb_llvm35_upgrade.h"
 #include <sys/sysctl.h>
 #include <sys/stat.h>
 #include <fcntl.h>
@@ -517,6 +518,9 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 
 /* _MTLDevice answers this one itself (it sends the source to MTLCompilerService); the SDK's headers do not say so */
 @interface _MTLDevice (HakiosMetalSource)
+- (id)newLibraryWithData:(dispatch_data_t)data error:(NSError **)error;
+- (id)newLibraryWithURL:(NSURL *)url error:(NSError **)error;
+- (id)newLibraryWithFile:(NSString *)filepath error:(NSError **)error;
 - (id)newLibraryWithSource:(NSString *)source options:(MTLCompileOptions *)options error:(NSError **)error;
 @end
 
@@ -2284,10 +2288,11 @@ hm_m2v_missing(const char *class, const char *selector)
  * owner's word ("it should be built into the image"), the boot line drops it. */
 /* (2026-12-22) ScreenshotServicesService: the screenshot editor. PencilKit makes its paint kernels as it opens (setLabel "Paint
  * kernel", newFunctionWithName:, setComputeFunction:); without a device the function is nil and Metal aborts the process
- * (run dual, right after "is not shown the device"). Not yet seen to draw. metal_not=ScreenshotServicesService undoes. */
+ * (run dual, right after "is not shown the device"). Upstream saw it draw on popsicle (#27); MarkupPrivateExtension is Markup in
+ * Photos and Files. metal_not=ScreenshotServicesService undoes. */
 /* (2026-12-23) com.apple.MapKit.SnapshotService: draws the still maps of other programs (Weather's air quality tile), and
  * without a device each asks for ever (run hot1). Not yet seen to draw. metal_not=com.apple.MapKit.SnapshotService undoes. */
-#define HM_SHOWN        "cameracaptured,PosterBoard,faceunlockd,Preferences,AppStore,Maps,com.apple.WebKit.GPU,MediaRemoteUI,Weather,ScreenshotServicesService,com.apple.MapKit.SnapshotService," HM_POSTERS
+#define HM_SHOWN        "cameracaptured,PosterBoard,faceunlockd,Preferences,AppStore,Maps,com.apple.WebKit.GPU,MediaRemoteUI,Weather,"        "ScreenshotServicesService,MarkupPrivateExtension,com.apple.MapKit.SnapshotService," HM_POSTERS
 
 /*
  * (2026-11-28, wallpaper) The processes whose Metal no-copy buffers (newBufferWithBytesNoCopy) Turnip imports as they are,
@@ -4706,6 +4711,73 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, hakios_metal_linke
  * runs under launchd, and the library that comes back holds AIR like any .metallib, which this plug-in's compiler then
  * takes function by function (bitcodeData). Without the service -- a program run before launchd -- there is no library,
  * and the base's NSError says so. */
+/*
+ * Upgrade legacy LLVM 3.5 / MTLB v2.1-v2.2 containers in-memory before Apple's
+ * Metal parser or our compiler inspects them (fixes older Metal apps with
+ * black-screen/audio-only symptoms). Zero on-disk modification; modern MTLBs
+ * return 0 immediately from the header check.
+ */
+static dispatch_data_t
+hm_maybe_upgrade_metallib_bytes(const void *bytes, size_t size)
+{
+	uint8_t *up_buf = NULL;
+	size_t up_len = 0;
+	if (bytes == NULL || size < 16) {
+		return nil;
+	}
+	if (mtlb_upgrade_llvm35((const uint8_t *)bytes, size, &up_buf, &up_len) == 1 && up_buf != NULL) {
+		static unsigned upgraded_logged;
+		if (upgraded_logged++ < 6) {
+			hm_print("mtlb-compat: upgraded legacy LLVM 3.5 metallib in memory (%zu -> %zu bytes)\n", size, up_len);
+		}
+		return dispatch_data_create(up_buf, up_len, NULL, DISPATCH_DATA_DESTRUCTOR_FREE);
+	}
+	return nil;
+}
+
+- (id)newLibraryWithData:(dispatch_data_t)data error:(NSError **)error
+{
+	if (data != nil) {
+		const void *bytes = NULL;
+		size_t size = 0;
+		dispatch_data_t map = dispatch_data_create_map(data, &bytes, &size);
+		dispatch_data_t upgraded = hm_maybe_upgrade_metallib_bytes(bytes, size);
+		if (map != nil) {
+			dispatch_release(map);
+		}
+		if (upgraded != nil) {
+			id lib = [super newLibraryWithData:upgraded error:error];
+			dispatch_release(upgraded);
+			return lib;
+		}
+	}
+	return [super newLibraryWithData:data error:error];
+}
+
+- (id)newLibraryWithURL:(NSURL *)url error:(NSError **)error
+{
+	if (url != nil && [url isFileURL]) {
+		NSData *raw = [NSData dataWithContentsOfURL:url options:NSDataReadingMappedIfSafe error:NULL];
+		if (raw != nil) {
+			dispatch_data_t upgraded = hm_maybe_upgrade_metallib_bytes([raw bytes], [raw length]);
+			if (upgraded != nil) {
+				id lib = [super newLibraryWithData:upgraded error:error];
+				dispatch_release(upgraded);
+				return lib;
+			}
+		}
+	}
+	return [super newLibraryWithURL:url error:error];
+}
+
+- (id)newLibraryWithFile:(NSString *)filepath error:(NSError **)error
+{
+	if (filepath != nil) {
+		return [self newLibraryWithURL:[NSURL fileURLWithPath:filepath] error:error];
+	}
+	return [super newLibraryWithFile:filepath error:error];
+}
+
 - (id)newLibraryWithSource:(NSString *)source options:(MTLCompileOptions *)options error:(NSError **)error
 {
 	NSError *mine = nil;

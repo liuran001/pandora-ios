@@ -259,17 +259,28 @@ static int write_all(int fd, const uint8_t *p, size_t n)
 	return 0;
 }
 
-/* one entry's data (stored or deflated) to fd, streamed: 0 or -1 */
-static int unpack_data(const uint8_t *in, uint64_t csize, uint64_t usize, uint16_t method, int fd)
+/* one entry's data (stored or deflated) to fd, streamed: 0 or -1. Runs on several threads at once, so the buffer is the
+   call's own: a shared one mixed the entries' data, and apps were installed with damaged files (ldid then crashed on some).
+   The data is checked against the zip's CRC-32. */
+#define UNPACK_BUF ((size_t)1 << 18)
+static int unpack_data(const uint8_t *in, uint64_t csize, uint64_t usize, uint16_t method, uint32_t want, int fd)
 {
+	uLong crc = crc32(0, NULL, 0);
 	if (method == 0) {
-		return csize == usize ? write_all(fd, in, (size_t)csize) : -1;
+		if (csize != usize) return -1;
+		for (uint64_t at = 0; at < csize;) {
+			uInt k = csize - at > (1u << 30) ? (1u << 30) : (uInt)(csize - at);
+			crc = crc32(crc, in + at, k);
+			at += k;
+		}
+		return (uint32_t)crc == want ? write_all(fd, in, (size_t)csize) : -1;
 	}
 	if (method != 8) return -1;
-	static uint8_t out[1 << 18];
+	uint8_t *out = malloc(UNPACK_BUF);
+	if (out == NULL) return -1;
 	z_stream s;
 	memset(&s, 0, sizeof s);
-	if (inflateInit2(&s, -15) != Z_OK) return -1;
+	if (inflateInit2(&s, -15) != Z_OK) { free(out); return -1; }
 	uint64_t left = csize;
 	int r = Z_OK;
 	while (r != Z_STREAM_END) {
@@ -281,15 +292,17 @@ static int unpack_data(const uint8_t *in, uint64_t csize, uint64_t usize, uint16
 			left -= chunk;
 		}
 		s.next_out = out;
-		s.avail_out = sizeof out;
+		s.avail_out = (uInt)UNPACK_BUF;
 		r = inflate(&s, Z_NO_FLUSH);
 		if (r != Z_OK && r != Z_STREAM_END) break;
-		if (write_all(fd, out, sizeof out - s.avail_out) != 0) { r = Z_ERRNO; break; }
+		crc = crc32(crc, out, (uInt)(UNPACK_BUF - s.avail_out));
+		if (write_all(fd, out, UNPACK_BUF - s.avail_out) != 0) { r = Z_ERRNO; break; }
 		if (r == Z_OK && s.avail_in == 0 && left == 0 && s.avail_out != 0) { r = Z_DATA_ERROR; break; }  /* input ended early */
 	}
 	uint64_t total = s.total_out;
 	inflateEnd(&s);
-	return r == Z_STREAM_END && total == usize ? 0 : -1;
+	free(out);
+	return r == Z_STREAM_END && total == usize && (uint32_t)crc == want ? 0 : -1;
 }
 
 /* the whole IPA into `dest` (central directory, ZIP64; stored or deflated; Unix modes; symbolic links made last, relative
@@ -316,6 +329,7 @@ static long zip_extract(NSString *path, NSString *dest)
 	typedef struct {
 		uint64_t data, csize, usize;
 		uint16_t method;
+		uint32_t crc;
 		mode_t mode;
 		const char *outPath;
 		const char *entryName;
@@ -343,7 +357,7 @@ static long zip_extract(NSString *path, NSString *dest)
 		uint16_t made = zr_le16(z + p + 4), flags = zr_le16(z + p + 8), method = zr_le16(z + p + 10);
 		uint16_t nlen = zr_le16(z + p + 28), xlen = zr_le16(z + p + 30), clen = zr_le16(z + p + 32);
 		uint64_t csize = zr_le32(z + p + 20), usize = zr_le32(z + p + 24), local = zr_le32(z + p + 42);
-		uint32_t ext = zr_le32(z + p + 38);
+		uint32_t ext = zr_le32(z + p + 38), crc = zr_le32(z + p + 16);
 		if (p + 46 + nlen + xlen > size) { why = "broken zip directory"; break; }
 		for (uint64_t x = p + 46 + nlen; x + 4 <= p + 46 + nlen + xlen;) {
 			uint16_t id = zr_le16(z + x), len = zr_le16(z + x + 2);
@@ -380,7 +394,7 @@ static long zip_extract(NSString *path, NSString *dest)
 			if (usize == 0 || usize > 1024) { why = "a strange symbolic link"; break; }
 			char tmpl[] = "/var/tmp/installerd-link-XXXXXX";
 			int t = mkstemp(tmpl);
-			if (t < 0 || unpack_data(z + data, csize, usize, method, t) != 0) { if (t >= 0) { close(t); unlink(tmpl); } why = "a symbolic link that does not unpack"; break; }
+			if (t < 0 || unpack_data(z + data, csize, usize, method, crc, t) != 0) { if (t >= 0) { close(t); unlink(tmpl); } why = "a symbolic link that does not unpack"; break; }
 			char target[1025] = { 0 };
 			pread(t, target, (size_t)usize, 0);
 			close(t);
@@ -399,7 +413,7 @@ static long zip_extract(NSString *path, NSString *dest)
 		[ownedStrings addObject:out];
 		[ownedStrings addObject:name];
 		jobs[jobCnt++] = (unpack_job_t){
-			.data = data, .csize = csize, .usize = usize, .method = method, .mode = mode,
+			.data = data, .csize = csize, .usize = usize, .method = method, .crc = crc, .mode = mode,
 			.outPath = out.fileSystemRepresentation, .entryName = name.UTF8String,
 		};
 	}
@@ -424,7 +438,7 @@ static long zip_extract(NSString *path, NSString *dest)
 							errWhy = "a file that cannot be written";
 							atomic_store(&failed, 1);
 						} else {
-							int r = unpack_data(z + jb.data, jb.csize, jb.usize, jb.method, o);
+							int r = unpack_data(z + jb.data, jb.csize, jb.usize, jb.method, jb.crc, o);
 							mode_t perm = (jb.mode & 0111) ? 0755 : 0644;
 							fchmod(o, perm);
 							close(o);

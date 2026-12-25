@@ -1134,6 +1134,26 @@ sub('\tret = ath12k_hif_get_user_msi_vector(ab, \"DP\",\n',
     '\t  if (m43 >= 0 && (m43 & 0x200)) { ring_params->msi_addr = 0; ring_params->msi_data = 0; return; } }\n'
     '\tret = ath12k_hif_get_user_msi_vector(ab, \"DP\",\n')$PY_TAIL"
 
+# 44. Clamp HT NSS, vendor VHT MCS 10/11, and HE 4096-QAM MCS 12/13 (from chashaochang/nx789j ath12k-w2-mcs-clamp)
+#     so 4096-QAM / vendor VHT frames are retained rather than dropped or triggering rx/tx rate warn spam.
+edit ath12k-src/dp_rx.c "$PY_HEAD
+sub('\tcase RX_MSDU_START_PKT_TYPE_11N:\n\t\trx_status->encoding = RX_ENC_HT;\n\t\tif (rate_mcs > ATH12K_HT_MCS_MAX) {\n\t\t\tath12k_warn(dp->ab,\n\t\t\t\t    \"Received with invalid mcs in HT mode %d\\\\n\",\n\t\t\t\t     rate_mcs);\n\t\t\tbreak;\n\t\t}',
+    '\tcase RX_MSDU_START_PKT_TYPE_11N:\n\t\trx_status->encoding = RX_ENC_HT;\n\t\tif (!nss || nss > 4)\n\t\t\tnss = 1;\n\t\tif (rate_mcs > ATH12K_HT_MCS_MAX) {\n\t\t\tath12k_warn(dp->ab,\n\t\t\t\t    \"Received with invalid mcs in HT mode %d\\\\n\",\n\t\t\t\t     rate_mcs);\n\t\t\trate_mcs = ATH12K_HT_MCS_MAX;\n\t\t}')
+sub('\tcase RX_MSDU_START_PKT_TYPE_11AC:\n\t\trx_status->encoding = RX_ENC_VHT;\n\t\trx_status->rate_idx = rate_mcs;\n\t\tif (rate_mcs > ATH12K_VHT_MCS_MAX) {\n\t\t\tath12k_warn(dp->ab,\n\t\t\t\t    \"Received with invalid mcs in VHT mode %d\\\\n\",\n\t\t\t\t     rate_mcs);\n\t\t\tbreak;\n\t\t}\n\t\trx_status->nss = nss;',
+    '\tcase RX_MSDU_START_PKT_TYPE_11AC:\n\t\trx_status->encoding = RX_ENC_VHT;\n\t\tif (rate_mcs > 11) {\n\t\t\tath12k_warn(dp->ab,\n\t\t\t\t    \"Received with invalid mcs in VHT mode %d\\\\n\",\n\t\t\t\t     rate_mcs);\n\t\t\trate_mcs = 11;\n\t\t}\n\t\trx_status->rate_idx = rate_mcs;\n\t\trx_status->nss = (nss && nss <= 8) ? nss : 1;')
+sub('\tcase RX_MSDU_START_PKT_TYPE_11AX:\n\t\trx_status->rate_idx = rate_mcs;\n\t\tif (rate_mcs > ATH12K_HE_MCS_MAX) {\n\t\t\tath12k_warn(dp->ab,\n\t\t\t\t    \"Received with invalid mcs in HE mode %d\\\\n\",\n\t\t\t\t    rate_mcs);\n\t\t\tbreak;\n\t\t}\n\t\trx_status->encoding = RX_ENC_HE;\n\t\trx_status->nss = nss;',
+    '\tcase RX_MSDU_START_PKT_TYPE_11AX:\n\t\tif (rate_mcs > 13) {\n\t\t\tath12k_warn(dp->ab,\n\t\t\t\t    \"Received with invalid mcs in HE mode %d\\\\n\",\n\t\t\t\t    rate_mcs);\n\t\t\trate_mcs = 13;\n\t\t}\n\t\trx_status->rate_idx = rate_mcs;\n\t\trx_status->encoding = RX_ENC_HE;\n\t\trx_status->nss = (nss && nss <= 8) ? nss : 1;')$PY_TAIL"
+
+edit ath12k-src/dp_htt.c "$PY_HEAD
+sub('\tif (flags == WMI_RATE_PREAMBLE_HE && mcs > ATH12K_HE_MCS_MAX) {\n\t\tath12k_warn(ab, \"Invalid HE mcs %d peer stats\",  mcs);\n\t\treturn;\n\t}\n\n\tif (flags == WMI_RATE_PREAMBLE_VHT && mcs > ATH12K_VHT_MCS_MAX) {\n\t\tath12k_warn(ab, \"Invalid VHT mcs %d peer stats\",  mcs);\n\t\treturn;\n\t}',
+    '\tif (flags == WMI_RATE_PREAMBLE_HE) {\n\t\tif (mcs > 13) {\n\t\t\tath12k_warn(ab, \"Invalid HE mcs %d peer stats\",  mcs);\n\t\t\treturn;\n\t\t}\n\t\tif (mcs > ATH12K_HE_MCS_MAX)\n\t\t\tmcs = ATH12K_HE_MCS_MAX;\n\t}\n\n\tif (flags == WMI_RATE_PREAMBLE_VHT) {\n\t\tif (mcs > 11) {\n\t\t\tath12k_warn(ab, \"Invalid VHT mcs %d peer stats\",  mcs);\n\t\t\treturn;\n\t\t}\n\t\tif (mcs > ATH12K_VHT_MCS_MAX)\n\t\t\tmcs = ATH12K_VHT_MCS_MAX;\n\t}')$PY_TAIL"
+
+edit ath12k-src/wifi7/dp_tx.c "$PY_HEAD
+sub('\tcase HAL_TX_RATE_STATS_PKT_TYPE_11AC:\n\t\tif (ts->mcs > ATH12K_VHT_MCS_MAX) {\n\t\t\tath12k_warn(dp->ab, \"Invalid VHT mcs index %d\\\\n\", ts->mcs);\n\t\t\treturn;\n\t\t}\n\n\t\ttxrate.mcs = ts->mcs;',
+    '\tcase HAL_TX_RATE_STATS_PKT_TYPE_11AC:\n\t\tif (ts->mcs > 11) {\n\t\t\tath12k_warn(dp->ab, \"Invalid VHT mcs index %d\\\\n\", ts->mcs);\n\t\t\treturn;\n\t\t}\n\n\t\ttxrate.mcs = ts->mcs > ATH12K_VHT_MCS_MAX ? ATH12K_VHT_MCS_MAX : ts->mcs;')
+sub('\tcase HAL_TX_RATE_STATS_PKT_TYPE_11AX:\n\t\tif (ts->mcs > ATH12K_HE_MCS_MAX) {\n\t\t\tath12k_warn(dp->ab, \"Invalid HE mcs index %d\\\\n\", ts->mcs);\n\t\t\treturn;\n\t\t}\n\n\t\ttxrate.mcs = ts->mcs;',
+    '\tcase HAL_TX_RATE_STATS_PKT_TYPE_11AX:\n\t\tif (ts->mcs > 13) {\n\t\t\tath12k_warn(dp->ab, \"Invalid HE mcs index %d\\\\n\", ts->mcs);\n\t\t\treturn;\n\t\t}\n\n\t\ttxrate.mcs = ts->mcs > ATH12K_HE_MCS_MAX ? ATH12K_HE_MCS_MAX : ts->mcs;')$PY_TAIL"
+
 # --- compile
 SOURCES="src/nw_crypto src/nw_debug src/nw_mac80211 src/nw_mhi src/nw_net src/nw_pci src/nw_qrtr src/nw_qrtr_mhi src/nw_sta
 	src/nw_wifi shim/src/lx_rt shim/src/mhi_hook"
