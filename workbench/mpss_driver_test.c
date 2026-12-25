@@ -861,6 +861,8 @@ modem_dies(void)
 	modem_state(DSP_READY | DSP_FATAL);
 	WAIT_FOR(modem_dead, 5000);
 	CHECK(modem_dead, "the crash is seen");
+	/* (modem_dead is set a moment before the restart begins: "none runs" is no end until it has begun, or was refused) */
+	WAIT_FOR(modem_restart_limit == 0 || restart_runs || modem_restarts != 0 || logged("NOT DONE"), 5000);
 }
 
 /* how many ports of ours are open: none may be lost over a restart */
