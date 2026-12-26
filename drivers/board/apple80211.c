@@ -1122,6 +1122,7 @@ set(const struct apple80211req *request, char *said, size_t said_size)
 	case 20:
 		return set_join(request, said, said_size);
 	case 22:                                /* leave the network */
+	case 29:                                /* DEAUTH: wifid says it before it changes networks (lakemonth/ios-hyper f984e3f) */
 		leave_who(request);
 		return hakios_sta_ask_leave();
 	case 19: {                              /* the radio's power */
