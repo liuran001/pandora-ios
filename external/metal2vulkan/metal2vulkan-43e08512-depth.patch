@@ -1,0 +1,158 @@
+Of ios-hyper (df9c3c5, 2026-12-26, https://github.com/melvincarroz/ios-hyper: its metal2vulkan-13d88d6e.patch), over metal2vulkan at 43e08512 with
+the patches before this one (the same licence as metal2vulkan; tests left out): a pass takes a D32_SFLOAT depth and an S8_UINT stencil of two
+textures, which our Turnip renders as one D32_SFLOAT_S8_UINT view (pipelines are told that format); a draw that samples the depth attachment
+its pass writes reads it as memory holds it from before the pass. (The records of older compilers that version reads itself.)
+
+diff --git a/crates/metal2vulkan-runtime/src/driver_bugs.rs b/crates/metal2vulkan-runtime/src/driver_bugs.rs
+index a5d2562a9..f31c92168 100644
+--- a/crates/metal2vulkan-runtime/src/driver_bugs.rs
++++ b/crates/metal2vulkan-runtime/src/driver_bugs.rs
+@@ -357,5 +357,10 @@ pub(crate) fn applying(
+     properties: &vk::PhysicalDeviceProperties,
+     vulkan12: &vk::PhysicalDeviceVulkan12Properties<'_>,
+ ) -> Vec<DriverBug> {
++    // Turnip as ios-hyper builds it for iOS renders a D32_SFLOAT and an S8_UINT view of two
++    // images as one pass's depth and stencil (`crate::pass::separate_depth_stencil`).
++    if cfg!(target_os = "ios") && vulkan12.driver_id == vk::DriverId::MESA_TURNIP {
++        crate::pass::allow_separate_depth_stencil();
++    }
+     applying_to(vulkan12.driver_id, properties.driver_version)
+ }
+diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
+index f06982e78..72b092680 100644
+--- a/crates/metal2vulkan-runtime/src/pass.rs
++++ b/crates/metal2vulkan-runtime/src/pass.rs
+@@ -271,7 +271,8 @@ pub struct RenderPassColorAttachmentDescriptor {
+ /// the Vulkan format the translator's format table chooses by the device's format query; draws
+ /// test and write it as their depth-stencil state says. With a stencil attachment beside it,
+ /// both are one texture's same level and slice, a format of depth and stencil, as Vulkan's
+-/// rendering takes them; two others are refused, [`Gap::RenderPass`] of
++/// rendering takes them, or a 32-bit float depth and an 8-bit stencil of two textures without a
++/// resolve where the driver takes those; others are refused, [`Gap::RenderPass`] of
+ /// [`RenderPassKind::DepthStencilViews`]. A `Clear` load's depth lies in `[0, 1]`; another is
+ /// refused, [`RenderPassKind::ClearDepth`].
+ ///
+@@ -1194,6 +1195,48 @@ impl Default for Pass {
+     }
+ }
+ 
++/// Whether the device's driver takes a pass whose depth and stencil attachments are views of two
++/// images, which Vulkan does not (VUID-VkRenderingInfo-pDepthAttachment-06085) and Metal does.
++static SEPARATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
++/// Says the driver takes them ([`separate_depth_stencil`]).
++pub(crate) fn allow_separate_depth_stencil() {
++    SEPARATE.store(true, std::sync::atomic::Ordering::Relaxed);
++}
++
++/// Whether a pass renders a depth attachment of `depth` and a stencil attachment of `stencil`,
++/// two images' formats: 32-bit float depth beside 8-bit stencil, the two planes the hardware keeps
++/// a combined image as, where the driver takes them.
++pub(crate) fn separate_depth_stencil(depth: vk::Format, stencil: vk::Format) -> bool {
++    depth == vk::Format::D32_SFLOAT
++        && stencil == vk::Format::S8_UINT
++        && SEPARATE.load(std::sync::atomic::Ordering::Relaxed)
++}
++
++/// Whether a draw may sample an attachment of `format`, a depth or stencil one, while its pass
++/// renders it: the driver that takes separate attachments keeps every image in the general layout
++/// and samples memory, which holds what the pass loaded, whichever way it renders the pass.
++pub(crate) fn reads_depth_in_memory(format: vk::Format) -> bool {
++    matches!(
++        format,
++        vk::Format::D16_UNORM
++            | vk::Format::D32_SFLOAT
++            | vk::Format::S8_UINT
++            | vk::Format::D24_UNORM_S8_UINT
++            | vk::Format::D32_SFLOAT_S8_UINT
++    ) && SEPARATE.load(std::sync::atomic::Ordering::Relaxed)
++}
++
++/// The depth and stencil formats Vulkan is told of attachments of `depth` and `stencil`: the
++/// combined format for both where they are two images' ([`separate_depth_stencil`]).
++pub(crate) fn told_formats(depth: vk::Format, stencil: vk::Format) -> [vk::Format; 2] {
++    if separate_depth_stencil(depth, stencil) {
++        [vk::Format::D32_SFLOAT_S8_UINT; 2]
++    } else {
++        [depth, stencil]
++    }
++}
++
+ #[cfg(test)]
+ thread_local! {
+     /// The walks of a pass's resolves ([`Pass::resolves`]) on this thread, which a test reads.
+@@ -1312,12 +1355,13 @@ impl Pass {
+             .chain(stencil)
+     }
+ 
+-    /// Every attachment's image once, colors first: the stencil attachment's only where there is
+-    /// no depth attachment, whose image it otherwise is.
++    /// Every attachment's image once, colors first: the stencil attachment's only where it is not
++    /// the depth attachment's ([`separate_depth_stencil`]).
+     pub(crate) fn targets(&self) -> impl Iterator<Item = &Target> {
+         #[cfg(test)]
+         TARGET_WALKS.with(|walks| walks.set(walks.get() + 1));
+-        let stencil = self.stencil.as_ref().filter(|_| self.depth.is_none());
++        let depth = self.depth.as_ref().map(|t| t.attachment.view);
++        let stencil = (self.stencil.as_ref()).filter(|t| depth != Some(t.attachment.view));
+         (self.colors.iter().flatten())
+             .chain(&self.planes)
+             .chain(&self.depth)
+@@ -2002,7 +2046,11 @@ impl Pass {
+             None => None,
+         };
+         if let (Some(depth), Some(stencil)) = (&self.depth, &self.stencil) {
+-            if depth.attachment.view != stencil.attachment.view {
++            if depth.attachment.view != stencil.attachment.view
++                && (depth.resolve.is_some()
++                    || stencil.resolve.is_some()
++                    || !separate_depth_stencil(depth.attachment.format, stencil.attachment.format))
++            {
+                 return Err(gap(RenderPassKind::DepthStencilViews));
+             }
+             // One view's two aspects resolve as the device pairs them
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 0a5fe9636..6cf3212ea 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -2758,6 +2758,10 @@ fn unbuilt(
+     let separate = matches!(
+         (g.depth_format, g.stencil_format),
+         (Some(depth), Some(stencil)) if depth != stencil
++            && !crate::pass::separate_depth_stencil(
++                vk::Format::from_raw(depth.as_raw()),
++                vk::Format::from_raw(stencil.as_raw()),
++            )
+     );
+     Some(if separate {
+         RenderPipelineKind::DepthStencilFormats
+@@ -4353,10 +4357,11 @@ impl RenderCompiled {
+             .chain(line_width.then_some(vk::DynamicState::LINE_WIDTH))
+             .collect();
+         let dynamic_states = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&states);
++        let [depth, stencil] = crate::pass::told_formats(fixed.depth, fixed.stencil);
+         let mut rendering = vk::PipelineRenderingCreateInfo::default()
+             .color_attachment_formats(&fixed.colors)
+-            .depth_attachment_format(fixed.depth)
+-            .stencil_attachment_format(fixed.stencil);
++            .depth_attachment_format(depth)
++            .stencil_attachment_format(stencil);
+         let mut info = vk::GraphicsPipelineCreateInfo::default();
+         // Against the render pass object of its formats where the device renders through them, else
+         // for dynamic rendering of its formats.
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index b8572bec2..6f893a439 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -8182,6 +8182,11 @@ impl RenderCommandEncoder {
+             // aspect read-only, which every draw that writes neither lets it.
+             if let Some(aspect) = texture.depth_stencil_read() {
+                 if self.written_aspects().intersects(aspect) {
++                    // The pass writes it too: where the driver allows it the draw reads what
++                    // memory holds from before the pass, at home, as Metal's tile GPUs do.
++                    if !access.writes() && crate::pass::reads_depth_in_memory(a.format) {
++                        continue;
++                    }
+                     return Err(attachment_read(AttachmentReadCause::DepthStencil));
+                 }
+                 found.still |= aspect;
