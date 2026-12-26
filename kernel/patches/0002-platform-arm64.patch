@@ -2445,7 +2445,7 @@ diff --git a/pexpert/arm/pe_bootargs.c b/pexpert/arm/pe_bootargs.c
 +	 * and change least, "new" all of them. With the day's own: set=main,calm (Documentation/switches-2026-12-24.md)
 +	 */
 +	{ "pandora", "calm", false, "ls_keep=1" },
-+	{ "pandora", "new", false, "ls_keep=1 m2v_memoryless=1 m2v_ordered=1 motion_fusion=1" },
++	{ "pandora", "new", false, "ls_keep=1 m2v_memoryless=1 motion_fusion=1" },     /* (m2v_ordered=1 is out, 12-26: half icons are laid to it) */
 +	/* (the same day's second half; without usb= and iris_enc=, which wake hardware nobody has woken yet) */
 +	{ "pandora", "next", false, "tap_wake=1" },
 +	{ "popsicle", NULL, false,

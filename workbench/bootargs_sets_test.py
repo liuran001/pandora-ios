@@ -93,10 +93,12 @@ class Sets(unittest.TestCase):
         self.assertIn("voice_rx=1", quiet)
 
     def test_the_line_wins(self):
-        seen, quiet = self.line("set=main,new irq_ipcc=0 m2v_ordered=0")
+        seen, quiet = self.line("set=main,new irq_ipcc=0 m2v_memoryless=0")
         self.assertIn("irq_ipcc=0", seen)
         self.assertNotIn("irq_ipcc=1", quiet)
-        self.assertNotIn("m2v_ordered=1", seen)
+        self.assertNotIn("m2v_memoryless=1", seen)
+        # (12-26: the Home Screen's icons were half drawn, which is laid to it: only by its own word)
+        self.assertNotIn("m2v_ordered=1", self.line("set=main,new,next,day")[0])
 
     def test_the_longest(self):
         self.line("set=main,new,next " + "a" * 470 + "=1")
