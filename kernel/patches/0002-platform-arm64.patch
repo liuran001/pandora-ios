@@ -2401,7 +2401,7 @@ diff --git a/osfmk/prng/prng_random.c b/osfmk/prng/prng_random.c
 diff --git a/pexpert/arm/pe_bootargs.c b/pexpert/arm/pe_bootargs.c
 --- a/pexpert/arm/pe_bootargs.c
 +++ b/pexpert/arm/pe_bootargs.c
-@@ -3,10 +3,187 @@
+@@ -3,10 +3,193 @@
   */
  #include <pexpert/pexpert.h>
  #include <pexpert/boot.h>
@@ -2427,7 +2427,7 @@ diff --git a/pexpert/arm/pe_bootargs.c b/pexpert/arm/pe_bootargs.c
 + * would look absent at once.
 + */
 +#define HAKIOS_BOOTARGS_QUIET "kernel_only=1"   /* (also in sysctl_sysctl_bootargs) */
-+#define HAKIOS_BOOTARGS_MAX 1536        /* (also in bsd/kern/kern_sysctl.c, sysctl_sysctl_bootargs) */
++#define HAKIOS_BOOTARGS_MAX 1792        /* (also in bsd/kern/kern_sysctl.c, sysctl_sysctl_bootargs) */
 +
 +__attribute__((used)) static const char hakios_bootargs_marker[] = "hakios: boot-arg defaults v1 (pe_bootargs.c)";
 +
@@ -2465,6 +2465,12 @@ diff --git a/pexpert/arm/pe_bootargs.c b/pexpert/arm/pe_bootargs.c
 +	  "irq_ipcc=1 wifi_evfilter=1 delay_spin_us=12 fb_frameinfo=1 mic_prm_awake=1 wi_tg_release=1 vm_ungobble=1 "
 +	  "fb_swapwait=1 wifi_irq=1 wifi_scan_fast=1 wifi_ioc_more=1 audio_receiver=1 touch_hold=1 batt_intel=2" },
 +	{ "pandora", "next", true, "prime_rest=1 ddr_follow=2 vote_census=1 bt_irq=1 wifi_sae=1" },
++	/*
++	 * (2026-12-26) what is left of 12-23 and 12-25 that the kernel alone reads: on the line, in front of kernel_only=1, these words left
++	 * user space no room (its 1024 bytes). What user space reads as well stays with the line: cam_cached, clock_still, lockdown_nofp.
++	 */
++	{ "pandora", "day", true,
++	  "wl_hint=1 memstat_idle_warn=1 vm_free_hot=1 dyld_rw_const=1 bl_smooth=1 gpu_tlbva=1 llcc8=1" },
 +	{ "pandora", "main", true,
 +	  "haptic_brake=0 voice_rx=1 soccp=2 gauge=1 th_gclear=770 cx_idle=1 idle_scan=1 promotion=1 cpu_ease=1 gpu8_ease=1 "
 +	  "spk_nap=1 cam8_lazy=1 fb_comp=1 shutdown_guard=1 ipa_v55_fix=1 necp_signid=1 batt_intel=1 user-ssbs=1" },

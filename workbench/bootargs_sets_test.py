@@ -78,6 +78,20 @@ class Sets(unittest.TestCase):
         for key in ("usb=1", "iris_enc=1"):
             self.assertNotIn(key, seen + quiet)
 
+    def test_day(self):
+        seen, quiet = self.line("set=main,day")
+        for key in ("wl_hint=1", "bl_smooth=1", "gpu_tlbva=1", "llcc8=1"):
+            self.assertIn(key, quiet)
+        # (everything at once: the longest line there is, with what the loader puts in front of it)
+        seen, quiet = self.line("debug=0x8 serial=3 lowdma=0xffffffff lowdma_mb=128 rd=md0 hv_wdt_pet=1 ufs_shared_pa=0x0000000000000000 "
+                                "loader_return_after=0 sb_delay=8 bootcpu=1 cpus=7 torch=3 island=2622 buttons=1 identity=0123456789abcdef ufs=2 "
+                                "ufs_write=1 untethered=1 spk_gain=20 ims_nas2e_off=1 cam=5 store_owned=1 store_account=1 voice_rec=3 m2v_aegir=1 "
+                                "gpu8_ifpc=1 iris=2 ccidx=1 clock_still=1 cam_cached=1 lockdown_nofp=1 set=main,new,next,day tu_gen8=255 iris_enc=1 "
+                                "usb=1 charge=3 store_session=1 apple_auth=1 apple_nac_local=1 apple_ne_vpn=1")
+        self.assertIn("apple_nac_local=1", seen)
+        self.assertIn("gpu=1", seen)
+        self.assertIn("voice_rx=1", quiet)
+
     def test_the_line_wins(self):
         seen, quiet = self.line("set=main,new irq_ipcc=0 m2v_ordered=0")
         self.assertIn("irq_ipcc=0", seen)

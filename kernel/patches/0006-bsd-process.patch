@@ -2165,7 +2165,7 @@ diff --git a/bsd/kern/kern_sysctl.c b/bsd/kern/kern_sysctl.c
  {
  	int error;
 -	char buf[BOOT_LINE_LENGTH];
-+	char buf[1536];  /* (hakios 12-08: the line with the board's defaults, pexpert/arm/pe_bootargs.c HAKIOS_BOOTARGS_MAX) */
++	char buf[1792];  /* (hakios 12-08: the line with the board's defaults, pexpert/arm/pe_bootargs.c HAKIOS_BOOTARGS_MAX) */
  
 -	strlcpy(buf, PE_boot_args(), BOOT_LINE_LENGTH);
 -	error = sysctl_io_string(req, buf, BOOT_LINE_LENGTH, 0, NULL);
