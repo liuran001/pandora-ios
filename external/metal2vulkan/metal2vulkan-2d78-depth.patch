@@ -1,0 +1,374 @@
+Of ios-hyper (df9c3c5, 2026-12-26, https://github.com/melvincarroz/ios-hyper: its metal2vulkan-13d88d6e.patch), over metal2vulkan at 2d78d33a with
+the patches before this one (the same licence as metal2vulkan; tests left out): a pass takes a D32_SFLOAT depth and an S8_UINT stencil of two
+textures, which our Turnip renders as one D32_SFLOAT_S8_UINT view (pipelines are told that format); a draw that samples the depth attachment
+its pass writes reads it as memory holds it from before the pass; alloca, store, atomicrmw, atomic loads and GEPs of older compilers, whose
+pointers are typed, are read.
+
+diff --git a/crates/metal2vulkan-air/src/bitcode/codes.rs b/crates/metal2vulkan-air/src/bitcode/codes.rs
+index 5d84fa5c0..5b9e5e2a8 100644
+--- a/crates/metal2vulkan-air/src/bitcode/codes.rs
++++ b/crates/metal2vulkan-air/src/bitcode/codes.rs
+@@ -178,6 +178,13 @@ pub(crate) const FUNC_VSELECT: u32 = 29;
+ /// `INST_INBOUNDS_GEP_OLD: [n x operands]`: an inbounds GEP whose source element type is its
+ /// base pointer's pointee (pre-3.7 writers).
+ pub(crate) const FUNC_INBOUNDS_GEP_OLD: u32 = 30;
++/// `INST_GEP_OLD: [n x operands]`: as `INBOUNDS_GEP_OLD`, not inbounds.
++pub(crate) const FUNC_GEP_OLD: u32 = 4;
++/// `INST_STORE_OLD: [ptrty, ptr, val, align, vol]`: the value typed by the pointee.
++pub(crate) const FUNC_STORE_OLD: u32 = 24;
++/// `INST_ATOMICRMW_OLD: [ptrty, ptr, val, op, vol, ordering, ssid, align?]`: the value typed by
++/// the pointee.
++pub(crate) const FUNC_ATOMICRMW_OLD: u32 = 38;
+ pub(crate) const FUNC_DEBUG_LOC_AGAIN: u32 = 33;
+ pub(crate) const FUNC_CALL: u32 = 34;
+ pub(crate) const FUNC_DEBUG_LOC: u32 = 35;
+@@ -191,12 +198,12 @@ pub(crate) const FUNC_UNOP: u32 = 56;
+ pub(crate) const FUNC_FREEZE: u32 = 58;
+ pub(crate) const FUNC_ATOMICRMW: u32 = 59;
+ pub(crate) const FUNC_BLOCKADDR_USERS: u32 = 60;
+-/// Instruction codes LLVM defines outside the closed instruction set: GEP_OLD, SELECT (the
+-/// pre-`VSELECT` spelling), INVOKE, VAARG, STORE_OLD, INDIRECTBR, CMPXCHG_OLD, ATOMICRMW_OLD,
++/// Instruction codes LLVM defines outside the closed instruction set: SELECT (the
++/// pre-`VSELECT` spelling), INVOKE, VAARG, INDIRECTBR, CMPXCHG_OLD,
+ /// RESUME, LANDINGPAD_OLD, STOREATOMIC_OLD, LANDINGPAD, CLEANUPRET, CATCHRET, CATCHPAD,
+ /// CLEANUPPAD, CATCHSWITCH, OPERAND_BUNDLE, CALLBR.
+ pub(crate) const FUNC_UNSUPPORTED: &[u32] = &[
+-    4, 5, 13, 23, 24, 31, 37, 38, 39, 40, 42, 47, 48, 49, 50, 51, 52, 55, 57,
++    5, 13, 23, 31, 37, 39, 40, 42, 47, 48, 49, 50, 51, 52, 55, 57,
+ ];
+ /// Debug records (`DEBUG_RECORD_VALUE` … `DEBUG_RECORD_LABEL`, LLVM 19+): debug info, which the IR
+ /// does not keep, like `DEBUG_LOC`.
+diff --git a/crates/metal2vulkan-air/src/bitcode/function.rs b/crates/metal2vulkan-air/src/bitcode/function.rs
+index 1ddf1dea4..448397d72 100644
+--- a/crates/metal2vulkan-air/src/bitcode/function.rs
++++ b/crates/metal2vulkan-air/src/bitcode/function.rs
+@@ -33,14 +33,14 @@
+ //! bit is malformed. A call's calling convention is checked (C or fast) and not stored: the
+ //! callee's is.
+ //!
+-//! The typed-pointer spellings without an explicit type (pre-3.7 writers) of `load`, `call` and
+-//! `getelementptr inbounds` (`INBOUNDS_GEP_OLD`) take the type from their pointer operand, as
++//! The typed-pointer spellings without an explicit type (pre-3.7 writers) of `load`, `call`,
++//! `alloca`, `getelementptr` (`GEP_OLD`, `INBOUNDS_GEP_OLD`), `store` (`STORE_OLD`) and
++//! `atomicrmw` (`ATOMICRMW_OLD`) take the type from their pointer operand (`alloca`'s own), as
+ //! LLVM's reader does: every value carries LLVM's type id (`types::TypeIds`), its arguments'
+ //! from the function type, a constant's from its `SETTYPE`, a global's or function's a pointer
+ //! to the object it addresses, an instruction's as the reader's `ResTypeID` gives it
+ //! (`llvm/lib/Bitcode/Reader/BitcodeReader.cpp` at `llvmorg-23.1.2`), and the record's type is
+-//! that id's contained type. The same spellings of `alloca` and `load atomic`, and the older
+-//! `STORE_OLD` and `GEP_OLD` (a GEP that is not inbounds), stay refused.
++//! that id's contained type. `CMPXCHG_OLD` stays refused.
+ //!
+ //! # Calls
+ //!
+@@ -1140,9 +1140,7 @@ impl FnDecoder {
+                 let opty = bc_ty(s, cx, r.next(s)?)?;
+                 let count = self.absolute(s, cx, r.next(s)?, opty)?;
+                 let rec = r.next(s)?;
+-                if rec & (ALLOCA_INALLOCA | ALLOCA_SWIFTERROR) != 0
+-                    || rec & ALLOCA_EXPLICIT_TYPE == 0
+-                {
++                if rec & (ALLOCA_INALLOCA | ALLOCA_SWIFTERROR) != 0 {
+                     return Err(s.unsupported(Feature::Instruction { code }));
+                 }
+                 let upper = rec >> ALLOCA_ALIGN_UPPER_SHIFT;
+@@ -1150,6 +1148,21 @@ impl FnDecoder {
+                     return Err(bad());
+                 }
+                 let align = align((rec & ALLOCA_ALIGN_LOWER) | (upper << 5)).ok_or_else(bad)?;
++                if rec & ALLOCA_EXPLICIT_TYPE == 0 {
++                    // The typed-pointer spelling (pre-3.7 writers) names the result's pointer
++                    // type, whose contained type is allocated.
++                    r.end(s)?;
++                    let tid = table_id(s, cx, ty_raw)?;
++                    let ptr = bc_ty(s, cx, ty_raw)?;
++                    if !matches!(cx.types.get(ptr), Some(Type::Ptr { .. })) {
++                        return Err(bad());
++                    }
++                    let ty = (cx.type_ids)
++                        .ty(cx.bc_types, Self::contained(cx, tid, 0))
++                        .ok_or_else(|| s.err(BitcodeError::BadType))?;
++                    let kind = InstKind::Alloca { ty, count, align };
++                    return self.push(s, cx, code, (ptr, tid), kind, m);
++                }
+                 let ty = bc_ty(s, cx, ty_raw)?;
+                 let raw_space = match r.opt() {
+                     Some(sp) => u32::try_from(sp).map_err(|_| bad())?,
+@@ -1168,7 +1181,7 @@ impl FnDecoder {
+                 let fixed = if code == FUNC_LOAD { 2 } else { 4 };
+                 let tid = if r.left() == fixed + 1 {
+                     table_id(s, cx, r.next(s)?)?
+-                } else if r.left() == fixed && code == FUNC_LOAD {
++                } else if r.left() == fixed {
+                     // The typed-pointer spelling without an explicit type (pre-3.7 writers): the
+                     // pointer operand's contained type, as LLVM's reader takes it
+                     // (`BitcodeReader.cpp:6418-6436` at `llvmorg-23.1.2`).
+@@ -1176,9 +1189,6 @@ impl FnDecoder {
+                         return Err(bad());
+                     }
+                     Self::contained(cx, ptr_tid, 0)
+-                } else if r.left() == fixed {
+-                    // The same spelling of `load atomic`, which this file's writers never use.
+-                    return Err(s.unsupported(Feature::Instruction { code }));
+                 } else {
+                     return Err(bad());
+                 };
+@@ -1203,10 +1213,16 @@ impl FnDecoder {
+                 };
+                 self.push(s, cx, code, (ty, tid), kind, m)
+             }
+-            FUNC_STORE | FUNC_STOREATOMIC => {
+-                let (ptr, _) = self.pair(s, cx, &mut r, m)?;
+-                let (val, _) = self.pair(s, cx, &mut r, m)?;
+-                let fixed = if code == FUNC_STORE { 2 } else { 4 };
++            FUNC_STORE | FUNC_STOREATOMIC | FUNC_STORE_OLD => {
++                let (ptr, ptr_ty, ptr_tid) = self.pair_id(s, cx, &mut r, m)?;
++                let val = if code == FUNC_STORE_OLD {
++                    // The value is typed by the pointee.
++                    let (ty, _) = pointee(s, cx, ptr_ty, Self::contained(cx, ptr_tid, 0))?;
++                    self.typed(s, cx, &mut r, ty, m)?
++                } else {
++                    self.pair(s, cx, &mut r, m)?.0
++                };
++                let fixed = if code == FUNC_STOREATOMIC { 4 } else { 2 };
+                 if r.left() != fixed {
+                     return Err(bad());
+                 }
+@@ -1231,9 +1247,15 @@ impl FnDecoder {
+                 r.end(s)?;
+                 self.push(s, cx, code, (void, NO_TYPE_ID), InstKind::Fence(a), m)
+             }
+-            FUNC_ATOMICRMW => {
+-                let (ptr, _) = self.pair(s, cx, &mut r, m)?;
+-                let (val, ty, tid) = self.pair_id(s, cx, &mut r, m)?;
++            FUNC_ATOMICRMW | FUNC_ATOMICRMW_OLD => {
++                let (ptr, ptr_ty, ptr_tid) = self.pair_id(s, cx, &mut r, m)?;
++                let (val, ty, tid) = if code == FUNC_ATOMICRMW_OLD {
++                    // The value is typed by the pointee.
++                    let (ty, tid) = pointee(s, cx, ptr_ty, Self::contained(cx, ptr_tid, 0))?;
++                    (self.typed(s, cx, &mut r, ty, m)?, ty, tid)
++                } else {
++                    self.pair_id(s, cx, &mut r, m)?
++                };
+                 if !(4..=5).contains(&r.left()) {
+                     return Err(bad());
+                 }
+@@ -1302,7 +1324,7 @@ impl FnDecoder {
+                     .id(cx.bc_types, res, &[cmp_tid, NO_TYPE_ID], m)?;
+                 self.push(s, cx, code, (res, tid), kind, m)
+             }
+-            FUNC_GEP | FUNC_INBOUNDS_GEP_OLD => {
++            FUNC_GEP | FUNC_INBOUNDS_GEP_OLD | FUNC_GEP_OLD => {
+                 // `GEP: [flags, ty, base, indices...]`, and the typed-pointer spelling without
+                 // the flags and the type (pre-3.7 writers): `INBOUNDS_GEP_OLD: [base,
+                 // indices...]`, inbounds, its source element type the base pointer's contained
+@@ -1321,7 +1343,10 @@ impl FnDecoder {
+                 let (flags, src_tid) = match explicit {
+                     Some(e) => e,
+                     // A vector of pointers (a vector GEP) is refused below.
+-                    None => (1, Self::contained(cx, base_tid, 0)),
++                    None => (
++                        u64::from(code == FUNC_INBOUNDS_GEP_OLD),
++                        Self::contained(cx, base_tid, 0),
++                    ),
+                 };
+                 let mut idx = Vec::new();
+                 m.reserve(&mut idx, r.left())?;
+@@ -1895,6 +1920,16 @@ fn table_id(s: &Stream<'_>, cx: &FnCx<'_>, idx: u64) -> Result<u32, Error> {
+     u32::try_from(idx).map_err(|_| s.err(BitcodeError::BadType))
+ }
+ 
++/// The type a pointer of type `ptr` holds, by its contained type id `tid`, and that id: what the
++/// typed-pointer spellings of pre-3.7 writers leave unsaid.
++fn pointee(s: &Stream<'_>, cx: &FnCx<'_>, ptr: TypeId, tid: u32) -> Result<(TypeId, u32), Error> {
++    if !matches!(cx.types.get(ptr), Some(Type::Ptr { .. })) {
++        return Err(s.err(BitcodeError::BadType));
++    }
++    let ty = (cx.type_ids.ty(cx.bc_types, tid)).ok_or_else(|| s.err(BitcodeError::BadType))?;
++    Ok((ty, tid))
++}
++
+ /// The erased IR type of bitcode type `idx`.
+ fn bc_ty(s: &Stream<'_>, cx: &FnCx<'_>, idx: u64) -> Result<TypeId, Error> {
+     cx.bc_types
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index d197636d9..40171146a 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -1443,6 +1443,11 @@ impl Device {
+         };
+         let driver = vulkan12.driver_id;
+         let qualcomm = driver == vk::DriverId::QUALCOMM_PROPRIETARY;
++        // Turnip as ios-hyper builds it for iOS renders a D32_SFLOAT and an S8_UINT view of two
++        // images as one pass's depth and stencil (`crate::pass::separate_depth_stencil`).
++        if cfg!(target_os = "ios") && driver == vk::DriverId::MESA_TURNIP {
++            crate::pass::allow_separate_depth_stencil();
++        }
+         let arm_proprietary = driver == vk::DriverId::ARM_PROPRIETARY;
+         let rebinds_arrays = qualcomm;
+         let adreno_drain_compute_bda = qualcomm;
+diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
+index 1eeebb4a5..6aa8b41d8 100644
+--- a/crates/metal2vulkan-runtime/src/pass.rs
++++ b/crates/metal2vulkan-runtime/src/pass.rs
+@@ -292,7 +292,8 @@ pub struct RenderPassColorAttachmentDescriptor {
+ /// the Vulkan format the translator's format table chooses by the device's format query; draws
+ /// test and write it as their depth-stencil state says. With a stencil attachment beside it,
+ /// both are one texture's same level and slice, a format of depth and stencil, as Vulkan's
+-/// rendering takes them; two others are refused, [`Gap::RenderPass`] of
++/// rendering takes them, or a 32-bit float depth and an 8-bit stencil of two textures without a
++/// resolve where the driver takes those; others are refused, [`Gap::RenderPass`] of
+ /// [`RenderPassKind::DepthStencilViews`]. A `Clear` load's depth lies in `[0, 1]`; another is
+ /// refused, [`RenderPassKind::ClearDepth`].
+ ///
+@@ -1298,6 +1299,48 @@ impl Default for Pass {
+     }
+ }
+ 
++/// Whether the device's driver takes a pass whose depth and stencil attachments are views of two
++/// images, which Vulkan does not (VUID-VkRenderingInfo-pDepthAttachment-06085) and Metal does.
++static SEPARATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
++/// Says the driver takes them ([`separate_depth_stencil`]).
++pub(crate) fn allow_separate_depth_stencil() {
++    SEPARATE.store(true, std::sync::atomic::Ordering::Relaxed);
++}
++
++/// Whether a pass renders a depth attachment of `depth` and a stencil attachment of `stencil`,
++/// two images' formats: 32-bit float depth beside 8-bit stencil, the two planes the hardware keeps
++/// a combined image as, where the driver takes them.
++pub(crate) fn separate_depth_stencil(depth: vk::Format, stencil: vk::Format) -> bool {
++    depth == vk::Format::D32_SFLOAT
++        && stencil == vk::Format::S8_UINT
++        && SEPARATE.load(std::sync::atomic::Ordering::Relaxed)
++}
++
++/// Whether a draw may sample an attachment of `format`, a depth or stencil one, while its pass
++/// renders it: the driver that takes separate attachments keeps every image in the general layout
++/// and samples memory, which holds what the pass loaded, whichever way it renders the pass.
++pub(crate) fn reads_depth_in_memory(format: vk::Format) -> bool {
++    matches!(
++        format,
++        vk::Format::D16_UNORM
++            | vk::Format::D32_SFLOAT
++            | vk::Format::S8_UINT
++            | vk::Format::D24_UNORM_S8_UINT
++            | vk::Format::D32_SFLOAT_S8_UINT
++    ) && SEPARATE.load(std::sync::atomic::Ordering::Relaxed)
++}
++
++/// The depth and stencil formats Vulkan is told of attachments of `depth` and `stencil`: the
++/// combined format for both where they are two images' ([`separate_depth_stencil`]).
++pub(crate) fn told_formats(depth: vk::Format, stencil: vk::Format) -> [vk::Format; 2] {
++    if separate_depth_stencil(depth, stencil) {
++        [vk::Format::D32_SFLOAT_S8_UINT; 2]
++    } else {
++        [depth, stencil]
++    }
++}
++
+ #[cfg(test)]
+ thread_local! {
+     /// The walks of a pass's resolves ([`Pass::resolves`]) on this thread, which a test reads.
+@@ -1352,12 +1395,13 @@ impl Pass {
+             .chain(stencil)
+     }
+ 
+-    /// Every attachment's image once, colors first: the stencil attachment's only where there is
+-    /// no depth attachment, whose image it otherwise is.
++    /// Every attachment's image once, colors first: the stencil attachment's only where it is not
++    /// the depth attachment's ([`separate_depth_stencil`]).
+     pub(crate) fn targets(&self) -> impl Iterator<Item = &Target> {
+         #[cfg(test)]
+         TARGET_WALKS.with(|walks| walks.set(walks.get() + 1));
+-        let stencil = self.stencil.as_ref().filter(|_| self.depth.is_none());
++        let depth = self.depth.as_ref().map(|t| t.attachment.view);
++        let stencil = (self.stencil.as_ref()).filter(|t| depth != Some(t.attachment.view));
+         (self.colors.iter().flatten())
+             .chain(&self.planes)
+             .chain(&self.depth)
+@@ -1548,20 +1592,16 @@ impl Pass {
+     /// Inheritance rendering info for recording a deferred secondary command buffer on dynamic
+     /// rendering (`Core::render_pass_inputs` false).
+     pub(crate) fn inheritance_rendering(&self) -> vk::CommandBufferInheritanceRenderingInfo<'_> {
++        let format = |t: &Option<Target>| {
++            (t.as_ref()).map_or(vk::Format::UNDEFINED, |t| t.attachment.format)
++        };
++        let [depth, stencil] = told_formats(format(&self.depth), format(&self.stencil));
+         vk::CommandBufferInheritanceRenderingInfo::default()
+             .flags(vk::RenderingFlags::empty())
+             .view_mask(0)
+             .color_attachment_formats(self.formats.as_slice())
+-            .depth_attachment_format(
+-                self.depth
+-                    .as_ref()
+-                    .map_or(vk::Format::UNDEFINED, |t| t.attachment.format),
+-            )
+-            .stencil_attachment_format(
+-                self.stencil
+-                    .as_ref()
+-                    .map_or(vk::Format::UNDEFINED, |t| t.attachment.format),
+-            )
++            .depth_attachment_format(depth)
++            .stencil_attachment_format(stencil)
+             .rasterization_samples(self.samples)
+     }
+ 
+@@ -2094,7 +2134,11 @@ impl Pass {
+             None => None,
+         };
+         if let (Some(depth), Some(stencil)) = (&self.depth, &self.stencil) {
+-            if depth.attachment.view != stencil.attachment.view {
++            if depth.attachment.view != stencil.attachment.view
++                && (depth.resolve.is_some()
++                    || stencil.resolve.is_some()
++                    || !separate_depth_stencil(depth.attachment.format, stencil.attachment.format))
++            {
+                 return Err(gap(RenderPassKind::DepthStencilViews));
+             }
+             // One view's two aspects resolve as the device pairs them
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index ed9387496..0b03a5cbf 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -2627,6 +2627,10 @@ fn unbuilt(
+     let separate = matches!(
+         (g.depth_format, g.stencil_format),
+         (Some(depth), Some(stencil)) if depth != stencil
++            && !crate::pass::separate_depth_stencil(
++                vk::Format::from_raw(depth.as_raw()),
++                vk::Format::from_raw(stencil.as_raw()),
++            )
+     );
+     Some(if separate {
+         RenderPipelineKind::DepthStencilFormats
+@@ -4284,10 +4288,11 @@ impl RenderCompiled {
+             )
+             .collect();
+         let dynamic_states = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&states);
++        let [depth, stencil] = crate::pass::told_formats(fixed.depth, fixed.stencil);
+         let mut rendering = vk::PipelineRenderingCreateInfo::default()
+             .color_attachment_formats(&fixed.colors)
+-            .depth_attachment_format(fixed.depth)
+-            .stencil_attachment_format(fixed.stencil);
++            .depth_attachment_format(depth)
++            .stencil_attachment_format(stencil);
+         let mut info = vk::GraphicsPipelineCreateInfo::default();
+         // Against the render pass object of its formats where the device renders through them, else
+         // for dynamic rendering of its formats.
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 4d27f44ce..0ac661e3b 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -7662,6 +7662,11 @@ impl RenderCommandEncoder {
+             // aspect read-only, which every draw that writes neither lets it.
+             if let Some(aspect) = texture.depth_stencil_read() {
+                 if self.written_aspects().intersects(aspect) {
++                    // The pass writes it too: where the driver allows it the draw reads what
++                    // memory holds from before the pass, at home, as Metal's tile GPUs do.
++                    if !access.writes() && crate::pass::reads_depth_in_memory(a.format) {
++                        continue;
++                    }
+                     return Err(attachment_read(AttachmentReadCause::DepthStencil));
+                 }
+                 found.still |= aspect;

@@ -21,5 +21,15 @@
 	     apps. Sending to NowPlayingApp instead") -->
 	<key>com.apple.mediaremote.send-commands</key>
 	<true/>
+	<!-- (2026-12-26) 3-finger rear screenshot saved straight to Photos via PHPhotoLibrary / assetsd -->
+	<key>com.apple.private.tcc.allow</key>
+	<array>
+		<string>kTCCServicePhotos</string>
+		<string>kTCCServicePhotosAddOnly</string>
+	</array>
+	<key>com.apple.private.assets.accessible-cache</key>
+	<true/>
+	<key>com.apple.private.assets.change-management</key>
+	<true/>
 </dict>
 </plist>

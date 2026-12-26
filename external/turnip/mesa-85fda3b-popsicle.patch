@@ -294,7 +294,7 @@ index 47a2fc6ad..1d330851e 100644
  
  enum r3d_type {
 diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
-index 60ad3a8ef..37d9184ca 100644
+index 60ad3a8ef..231e5c70d 100644
 --- a/src/freedreno/vulkan/tu_cmd_buffer.cc
 +++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
 @@ -4039,6 +4039,72 @@ tu_cmd_render_sysmem(struct tu_cmd_buffer *cmd,
@@ -386,6 +386,153 @@ index 60ad3a8ef..37d9184ca 100644
  }
  
  static void tu_reset_render_pass(struct tu_cmd_buffer *cmd_buffer)
+@@ -4147,6 +4216,11 @@ tu_create_cmd_buffer(struct vk_command_pool *pool,
+    return VK_SUCCESS;
+ }
+ 
++struct tu_separate_zs {
++   struct tu_image image;
++   struct tu_image_view view;
++};
++
+ static void
+ tu_cmd_buffer_destroy(struct vk_command_buffer *vk_cmd_buffer)
+ {
+@@ -4191,6 +4265,10 @@ tu_cmd_buffer_destroy(struct vk_command_buffer *vk_cmd_buffer)
+       tu_destroy_memory(cmd_buffer->device, *mem);
+    }
+    util_dynarray_fini(&cmd_buffer->msrtss_depth_temporaries);
++   util_dynarray_foreach (&cmd_buffer->separate_zs,
++                          struct tu_separate_zs *, zs)
++      vk_free(&cmd_buffer->device->vk.alloc, *zs);
++   util_dynarray_fini(&cmd_buffer->separate_zs);
+ 
+    ralloc_free(cmd_buffer->patchpoints_ctx);
+    ralloc_free(cmd_buffer->pre_chain.patchpoints_ctx);
+@@ -4273,6 +4351,10 @@ tu_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
+       tu_destroy_memory(cmd_buffer->device, *mem);
+    }
+    util_dynarray_clear(&cmd_buffer->msrtss_depth_temporaries);
++   util_dynarray_foreach (&cmd_buffer->separate_zs,
++                          struct tu_separate_zs *, zs)
++      vk_free(&cmd_buffer->device->vk.alloc, *zs);
++   util_dynarray_clear(&cmd_buffer->separate_zs);
+ 
+    u_trace_fini(&cmd_buffer->trace);
+    u_trace_init(&cmd_buffer->trace, &cmd_buffer->device->trace_context);
+@@ -7023,6 +7105,70 @@ tu_CmdBeginRenderPass2(VkCommandBuffer commandBuffer,
+ }
+ TU_GENX(tu_CmdBeginRenderPass2);
+ 
++/* Metal renders depth and stencil of two textures in one pass, which Vulkan
++ * does not take (VUID-VkRenderingInfo-pDepthAttachment-06085). The hardware
++ * does: D32_SFLOAT_S8_UINT is two planes with an address and a pitch each. So
++ * a D32_SFLOAT view beside an S8_UINT view (never UBWC, as the combined
++ * format's stencil plane) becomes one view of the combined format, made of the
++ * depth image with the stencil image as its second plane. The Metal runtime
++ * gives its pipelines the combined format too.
++ */
++static VkResult
++tu_separate_zs_view(struct tu_cmd_buffer *cmd,
++                    const VkRenderingInfo *info,
++                    VkImageView *out)
++{
++   *out = VK_NULL_HANDLE;
++   if (!info->pDepthAttachment || !info->pStencilAttachment)
++      return VK_SUCCESS;
++
++   VK_FROM_HANDLE(tu_image_view, depth, info->pDepthAttachment->imageView);
++   VK_FROM_HANDLE(tu_image_view, stencil, info->pStencilAttachment->imageView);
++   if (!depth || !stencil || depth == stencil ||
++       depth->vk.format != VK_FORMAT_D32_SFLOAT ||
++       stencil->vk.format != VK_FORMAT_S8_UINT)
++      return VK_SUCCESS;
++
++   /* The combined view names the depth image's memory only. */
++   if (!(stencil->image->vk.create_flags &
++         VK_IMAGE_CREATE_SPARSE_BINDING_BIT) &&
++       !stencil->image->mem->bo) {
++      VkResult result = tu_allocate_lazy_memory(cmd->device,
++                                                stencil->image->mem);
++      if (result != VK_SUCCESS)
++         return result;
++   }
++
++   struct tu_separate_zs *zs = (struct tu_separate_zs *)
++      vk_alloc(&cmd->device->vk.alloc, sizeof(*zs), 8,
++               VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
++   if (!zs)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   util_dynarray_append(&cmd->separate_zs, zs);
++
++   memcpy((void *) &zs->image, (const void *) depth->image, sizeof(zs->image));
++   zs->image.vk.format = VK_FORMAT_D32_SFLOAT_S8_UINT;
++   zs->image.vk.aspects =
++      VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
++   zs->image.layout[1] = stencil->image->layout[0];
++
++   memcpy((void *) &zs->view, (const void *) depth, sizeof(zs->view));
++   zs->view.image = &zs->image;
++   zs->view.vk.image = &zs->image.vk;
++   zs->view.vk.format = VK_FORMAT_D32_SFLOAT_S8_UINT;
++   zs->view.vk.view_format = VK_FORMAT_D32_SFLOAT_S8_UINT;
++   zs->view.vk.aspects = zs->image.vk.aspects;
++   zs->view.depth_base_addr = tu_layer_address(&depth->view, 0);
++   zs->view.depth_layer_size = depth->view.layer_size;
++   zs->view.depth_pitch = depth->view.pitch;
++   zs->view.stencil_base_addr = tu_layer_address(&stencil->view, 0);
++   zs->view.stencil_layer_size = stencil->view.layer_size;
++   zs->view.stencil_pitch = stencil->view.pitch;
++
++   *out = tu_image_view_to_handle(&zs->view);
++   return VK_SUCCESS;
++}
++
+ template <chip CHIP>
+ VKAPI_ATTR void VKAPI_CALL
+ tu_CmdBeginRendering(VkCommandBuffer commandBuffer,
+@@ -7030,6 +7176,25 @@ tu_CmdBeginRendering(VkCommandBuffer commandBuffer,
+ {
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+ 
++   VkImageView separate_zs;
++   VkResult zs_result =
++      tu_separate_zs_view(cmd, pRenderingInfo, &separate_zs);
++   if (zs_result != VK_SUCCESS) {
++      vk_command_buffer_set_error(&cmd->vk, zs_result);
++      return;
++   }
++   VkRenderingInfo zs_info;
++   VkRenderingAttachmentInfo zs_depth, zs_stencil;
++   if (separate_zs) {
++      zs_info = *pRenderingInfo;
++      zs_depth = *pRenderingInfo->pDepthAttachment;
++      zs_stencil = *pRenderingInfo->pStencilAttachment;
++      zs_depth.imageView = zs_stencil.imageView = separate_zs;
++      zs_info.pDepthAttachment = &zs_depth;
++      zs_info.pStencilAttachment = &zs_stencil;
++      pRenderingInfo = &zs_info;
++   }
++
+    tu_setup_dynamic_render_pass(cmd, pRenderingInfo);
+    tu_setup_dynamic_framebuffer(cmd, pRenderingInfo);
+ 
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.h b/src/freedreno/vulkan/tu_cmd_buffer.h
+index 17bebebd1..1a499804d 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.h
++++ b/src/freedreno/vulkan/tu_cmd_buffer.h
+@@ -742,6 +742,11 @@ struct tu_cmd_buffer
+    struct util_dynarray msrtss_color_temporaries;
+    struct util_dynarray msrtss_depth_temporaries;
+ 
++   /* struct tu_separate_zs *, the combined views of passes that render depth
++    * and stencil of two images (tu_CmdBeginRendering).
++    */
++   struct util_dynarray separate_zs;
++
+    uint32_t vsc_draw_strm_pitch;
+    uint32_t vsc_prim_strm_pitch;
+    uint32_t vsc_draw_strm_offset, vsc_draw_strm_size_offset;
 diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
 index 82efb07af..e50d15077 100644
 --- a/src/freedreno/vulkan/tu_device.cc

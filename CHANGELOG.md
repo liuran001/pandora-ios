@@ -183,6 +183,14 @@ and HTTP routing; these paths have not run on a phone.
 - OpenGL games run faster: the GPU puts each picture on the screen itself (Minecraft: about 48 to 60 frames a second on a Xiaomi
   17 Pro Max). `gl_direct=0` turns this off.
 - Photos: the helper that converts pictures no longer crashes
+- Rear screen, new (by lakemonth, #34): moving lyrics over the song's cover, a charging page, a focus timer, light and dark as on the front,
+  brightness by the room's light, and a screenshot with a three-finger swipe down. Texts are English, or Chinese on a phone set to Chinese.
+  Lyrics are looked up online (music.163.com gets the artist, album and current line) only if you create
+  /var/mobile/Library/Preferences/com.ioshyper.rear.net-lyrics.
+- Metal: shaders that an app asks for in the background are made on up to four threads instead of the app's own (idea: GIT-LINCC's
+  nx789j-hakios-ios26).
+- Metal: PUBG Mobile, Call of Duty: Mobile and Genshin Impact draw again: depth and stencil in two textures, a pass that reads its own
+  depth, and shaders of older compilers.
 - The Dynamic Island and the status bar sit 2 points higher, closer to the camera (by lakemonth, #33). A height you set yourself now
   applies to the status bar in apps too. Not on the
   Xiaomi 17 Pro, whose camera sits lower: a height you set counts there as well.

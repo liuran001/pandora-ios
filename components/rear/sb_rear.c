@@ -26,6 +26,7 @@
 
 #define REAR_MODULE     "com.ioshyper.controlcenter.rear"
 #define REAR_PREFS      "/var/mobile/Library/Preferences/com.ioshyper.rear.plist"
+#define REAR_STYLE_FILE "/var/mobile/Library/Preferences/com.ioshyper.rear.style"
 #define MSG(ret, ...)   ((ret (*)(__VA_ARGS__))objc_msgSend)
 
 static void
@@ -103,6 +104,67 @@ kernel_has_rear(void)
 	return sysctlbyname("kern.hakios.rear_power", &v, &n, NULL, 0) == 0;
 }
 
+static void
+sync_ui_style(void)
+{
+	static int last_style = -1;
+	long style = 0; /* 0 unspecified, 1 light, 2 dark */
+	SEL resp = sel_registerName("respondsToSelector:");
+	SEL tcSel = sel_registerName("traitCollection");
+	SEL uisSel = sel_registerName("userInterfaceStyle");
+
+	Class appCls = objc_getClass("UIApplication");
+	id app = appCls ? MSG(id, Class, SEL)(appCls, sel_registerName("sharedApplication")) : nil;
+	id scenes = app && MSG(BOOL, id, SEL, SEL)(app, resp, sel_registerName("connectedScenes"))
+	    ? MSG(id, id, SEL)(app, sel_registerName("connectedScenes")) : nil;
+	if (scenes) {
+		id arr = MSG(id, id, SEL)(scenes, sel_registerName("allObjects"));
+		unsigned long n = arr ? MSG(unsigned long, id, SEL)(arr, sel_registerName("count")) : 0;
+		for (unsigned long i = 0; i < n && style == 0; i++) {
+			id sc = MSG(id, id, SEL, unsigned long)(arr, sel_registerName("objectAtIndex:"), i);
+			id wins = sc && MSG(BOOL, id, SEL, SEL)(sc, resp, sel_registerName("windows"))
+			    ? MSG(id, id, SEL)(sc, sel_registerName("windows")) : nil;
+			unsigned long wn = wins ? MSG(unsigned long, id, SEL)(wins, sel_registerName("count")) : 0;
+			for (unsigned long j = 0; j < wn && style == 0; j++) {
+				id w = MSG(id, id, SEL, unsigned long)(wins, sel_registerName("objectAtIndex:"), j);
+				id tc = w && MSG(BOOL, id, SEL, SEL)(w, resp, tcSel) ? MSG(id, id, SEL)(w, tcSel) : nil;
+				if (tc && MSG(BOOL, id, SEL, SEL)(tc, resp, uisSel)) {
+					style = MSG(long, id, SEL)(tc, uisSel);
+				}
+			}
+		}
+	}
+	if (style == 0) {
+		Class scrCls = objc_getClass("UIScreen");
+		id scr = scrCls ? MSG(id, Class, SEL)(scrCls, sel_registerName("mainScreen")) : nil;
+		id tc = scr && MSG(BOOL, id, SEL, SEL)(scr, resp, tcSel) ? MSG(id, id, SEL)(scr, tcSel) : nil;
+		if (tc && MSG(BOOL, id, SEL, SEL)(tc, resp, uisSel)) {
+			style = MSG(long, id, SEL)(tc, uisSel);
+		}
+	}
+	if ((style == 1 || style == 2) && (int)style != last_style) {
+		last_style = (int)style;
+		int fd = open(REAR_STYLE_FILE, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+		if (fd >= 0) {
+			const char *txt = (style == 2) ? "dark\n" : "light\n";
+			write(fd, txt, strlen(txt));
+			close(fd);
+			rc_say("synced UI style -> %s", style == 2 ? "dark" : "light");
+		}
+	}
+}
+
+static void
+start_style_sync(void)
+{
+	static dispatch_source_t t;
+	sync_ui_style();
+	t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+	dispatch_source_set_timer(t, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), 2 * NSEC_PER_SEC, 500 * NSEC_PER_MSEC);
+	dispatch_source_set_event_handler(t, ^{ sync_ui_style(); });
+	dispatch_resume(t);
+}
+
 __attribute__((constructor))
 static void
 hakios_sb_rear_init(void)
@@ -114,6 +176,7 @@ hakios_sb_rear_init(void)
 	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
 		if (kernel_has_rear()) {
 			rear_cc_module();
+			start_style_sync();
 		}
 	});
 }

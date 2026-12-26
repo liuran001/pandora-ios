@@ -23,7 +23,9 @@
 #                 pipeline's reflection is never refused for one argument's type: Weather's background; a pass draws into a
 #                 texture that does not say RenderTarget too: MapKit's snapshots; framebuffer fetch in tile memory only with
 #                 boot-arg m2v_ordered=1) and 2 later corrections of its own runtime (named in the file);
-#                 and metal2vulkan-2d78-release.patch, one more. Tests are left out of all.
+#                 and metal2vulkan-2d78-release.patch, one more. Then metal2vulkan-2d78-depth.patch, of ios-hyper: depth and stencil
+#                 of two textures, depth read by its own pass, older shader records (Call of Duty: Mobile, Genshin Impact, PUBG
+#                 Mobile). Tests are left out of all.
 #                 With M2V_NEW=1 (into $EXT/m2v-new, not run on the phone yet): at 43e08512 (2026-12-26, its newest then) with
 #                 metal2vulkan-43e08512-ours.patch alone: what of ours that version has no answer of its own to; none of iDroid's.
 #                 AdrenoMetal then takes adrenometal-m2v-43e08512.patch too (what that version names otherwise).
@@ -49,7 +51,7 @@ done
 [ -n "$RUSTUP_TOOLCHAIN" ] || ext_die "no Rust $RUST with the iOS target: rustup toolchain install $RUST --target aarch64-apple-ios"
 export RUSTUP_TOOLCHAIN
 M2V_PIN=2d78d33a4aeacb7a25ba39c3d42dea265a008d6a
-M2V_PATCHES=("$HERE/metal2vulkan-2d78-idroid.patch" "$HERE/metal2vulkan-2d78-ours.patch" "$HERE/metal2vulkan-2d78-release.patch")
+M2V_PATCHES=("$HERE/metal2vulkan-2d78-idroid.patch" "$HERE/metal2vulkan-2d78-ours.patch" "$HERE/metal2vulkan-2d78-release.patch" "$HERE/metal2vulkan-2d78-depth.patch")
 B=$EXT/m2v
 if [ "${M2V_NEW:-0}" = 1 ]; then
 	M2V_PIN=43e08512976ea866584c3dce6123c9867f53e64b; M2V_PATCHES=("$HERE/metal2vulkan-43e08512-ours.patch"); B=$EXT/m2v-new
