@@ -135,6 +135,19 @@ bt_answer_here(const uint8_t *c, unsigned n, uint32_t quirks, uint8_t *event, un
 		return 0;
 	}
 	/*
+	 * 0xfdf0, "enhanced profiling statistics": counters this controller does not have, so it says so, Unknown HCI Command.
+	 * The parser (_BCM_EnhancedProfilingStatsEventParser, 24A437's 0x10014cb54) reads dozens of numbers after a status of 0 and
+	 * aborts at the first that is missing: bluetoothd ended every 40 s (run r1226-all, 12-26). After any other status it reads none.
+	 */
+	if (op == 0xfdf0) {
+		unsigned length = bt_command_complete(event, room, op, 0, 0);
+
+		if (length != 0) {
+			event[6] = 0x01;
+		}
+		return length;
+	}
+	/*
 	 * A vendor command: done. Its answer has what the command's parser in bluetoothd reads after the status, zeros:
 	 * 0xfd1b (calibration) 64 bytes, the first 0x51; 0xfce2 (a family) by its sub-command -- 0x15 and 0x36 (antennas) 16,
 	 * 0x0d (profiling statistics, parsed as four 16-bit numbers: bluetoothd aborts with fewer) 8, 0x2d 4, 0x05 and 0x0a 1:

@@ -157,6 +157,8 @@ vendor_commands(void)
 		CHECK(completes(n, cases[i].op, cases[i].data) && zeros, "0x%04x sub 0x%02x: %u bytes", cases[i].op, cases[i].sub, n);
 	}
 	CHECK(bt_answer_here(c, command(c, 0xfce2, NULL, 0), BT_Q_DEFAULT, event, sizeof(event)) == 7, "no sub-command: none");
+	CHECK(bt_answer_here(c, command(c, 0xfdf0, (const uint8_t[]){ 0x11, 1, 0, 0, 0 }, 5), BT_Q_DEFAULT, event, sizeof(event)) == 7 &&
+	    event[2] == 4 && event[4] == 0xf0 && event[5] == 0xfd && event[6] == 0x01, "the profiling statistics: not known, and nothing after it");
 	CHECK(bt_answer_here(c, command(c, 0xfd1b, NULL, 0), BT_Q_DEFAULT & ~BT_Q_VENDOR, event, sizeof(event)) == 0, "without it: sent");
 	CHECK(bt_answer_here(c, command(c, 0xfd1b, NULL, 0), BT_Q_DEFAULT, event, 70) == 0, "no room for the answer: none");
 	CHECK(bt_answer_here(c, command(c, 0xfd1b, NULL, 0), BT_Q_DEFAULT, event, 71) == 71, "room for it to the byte: made");
