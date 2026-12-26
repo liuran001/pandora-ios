@@ -180,6 +180,9 @@ and HTTP routing; these paths have not run on a phone.
 - Camera opens much faster
 - Camera videos play from start to end
 - Photos show the same area as the preview
+- OpenGL games run faster: the GPU puts each picture on the screen itself (Minecraft: about 48 to 60 frames a second on a Xiaomi
+  17 Pro Max). `gl_direct=0` turns this off.
+- Photos: the helper that converts pictures no longer crashes
 
 ## 2026-12-24
 

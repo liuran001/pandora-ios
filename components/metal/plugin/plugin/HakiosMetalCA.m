@@ -2293,7 +2293,9 @@ hm_m2v_missing(const char *class, const char *selector)
 /* (2026-12-23) com.apple.MapKit.SnapshotService: draws the still maps of other programs (Weather's air quality tile), and
  * without a device each asks for ever (run hot1). Not yet seen to draw. metal_not=com.apple.MapKit.SnapshotService undoes. */
 /* (2026-12-26) IntelligentLight: draws the light around the screen while Siri listens (siri_look=1). */
-#define HM_SHOWN        "cameracaptured,PosterBoard,faceunlockd,Preferences,AppStore,Maps,com.apple.WebKit.GPU,MediaRemoteUI,Weather,"        "IntelligentLight,ScreenshotServicesService,MarkupPrivateExtension,com.apple.MapKit.SnapshotService," HM_POSTERS
+/* (2026-12-26) Camera: ended itself when it opened a recording without a device. ImageConversionService (Photos): crashed so. */
+#define HM_SHOWN        "cameracaptured,com.apple.photos.ImageConversionService,PosterBoard,faceunlockd,Preferences,AppStore,Maps,com.apple.WebKit.GPU,MediaRemoteUI,Weather," \
+        "Camera,IntelligentLight,ScreenshotServicesService,MarkupPrivateExtension,com.apple.MapKit.SnapshotService," HM_POSTERS
 
 /*
  * (2026-11-28, wallpaper) The processes whose Metal no-copy buffers (newBufferWithBytesNoCopy) Turnip imports as they are,
@@ -2376,6 +2378,10 @@ hm_shown(const char *name)
 		return false;
 	}
 	if (strstr(args, "metal_all=1") != NULL || hm_listed(HM_SHOWN, name)) {
+		return true;
+	}
+	/* Siri's new look (the light, the orb) is drawn by these; upstream shows them the device always, here only with that look */
+	if (strstr(args, "siri_look=1") != NULL && hm_listed("SpringBoard,Siri,SystemVoiceAssistant", name)) {
 		return true;
 	}
 	if ((at = strstr(args, "metal_procs=")) != NULL && hm_listed(at + 12, name)) {

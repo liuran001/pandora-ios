@@ -1215,6 +1215,10 @@ struct drawable {
 	_Atomic int pending;            /* a picture handed to the main thread and not yet shown there */
 	uint8_t *readback;              /* (12-09) the frame read back, kept (was a new zero-filled CFData every frame) */
 	size_t readback_size;
+	GLuint direct[3];               /* (12-26, gl_direct) each surface's memory as an OpenGL buffer: see direct_frame() */
+	GLsync fences[3];               /* ... and the GPU's work on the frame last put there */
+	unsigned direct_frames;
+	bool direct_off;                /* refused, or a picture that came out different: read back as before */
 };
 
 #define DRAWABLES       16
@@ -2225,6 +2229,194 @@ show(id layer, CFTypeRef image)
 	((void (*)(id, SEL))objc_msgSend)((id)transaction, sel_registerName("commit"));
 }
 
+/*
+ * (12-26) The frame straight into its IOSurface by the GPU. Reading it back cost Minecraft an eighth of its CPU time in copies, and
+ * a wait for the GPU in every frame. The surface's memory is an OpenGL buffer (GL_AMD_pinned_memory; Turnip imports the surface by
+ * its ID once tu_darwin_note_surface has named it) and glReadPixels goes into that buffer, as BGRA, the top row first: Mesa draws
+ * it. Nothing waits here: the kernel marks the surface as being drawn into when the work is submitted, and the display and the window
+ * server come after that. So it has to be submitted by the time the layer has the surface: glFlush, with ZINK_DEBUG=flushsync.
+ * OpenGL ES 3 only (2 has no pixel pack buffers). Frames 1, 60 and 600 are compared with the old way. Boot-arg gl_direct=0: off.
+ */
+static int use_direct = 1;
+
+#define GL_BGRA_EXT_                    0x80e1
+#define GL_EXTERNAL_VIRTUAL_MEMORY_AMD_ 0x9160
+#define GL_PACK_REVERSE_ROW_ORDER_      0x93a4
+#define GL_PACK_SKIP_ROWS_              0x0d03
+#define GL_PACK_SKIP_PIXELS_            0x0d04
+
+static void
+direct_forget(struct drawable *d, unsigned k)
+{
+	if (d->fences[k] != NULL) {
+		glDeleteSync(d->fences[k]);
+		d->fences[k] = NULL;
+	}
+	if (d->direct[k] != 0) {
+		glDeleteBuffers(1, &d->direct[k]);
+		d->direct[k] = 0;
+	}
+}
+
+/* the surface's memory as a buffer of this context; false: refused */
+static bool
+direct_buffer(struct drawable *d, unsigned k)
+{
+	static void (*note)(uint32_t, const void *, uint64_t);
+	IOSurfaceRef surface = d->surfaces[k];
+	size_t bytes = IOSurfaceGetBytesPerRow(surface) * (size_t)d->height;
+	void *base = IOSurfaceGetBaseAddress(surface);
+	GLenum error;
+
+	if (note == NULL) {
+		void *turnip = dlopen("/hakios/lib/libvulkan_freedreno.dylib", RTLD_NOW | RTLD_NOLOAD);
+
+		note = turnip != NULL ? (void (*)(uint32_t, const void *, uint64_t))dlsym(turnip, "tu_darwin_note_surface") : NULL;
+	}
+	if (note == NULL || base == NULL || ((uintptr_t)base & 4095) != 0) {
+		say("a frame straight into its surface: no (%s)\n", note == NULL ? "not on Turnip" : "the surface's address");
+		return false;
+	}
+	note(IOSurfaceGetID(surface), base, IOSurfaceGetAllocSize(surface));
+	glGenBuffers(1, &d->direct[k]);
+	glBindBuffer(GL_EXTERNAL_VIRTUAL_MEMORY_AMD_, d->direct[k]);
+	glBufferData(GL_EXTERNAL_VIRTUAL_MEMORY_AMD_, (GLsizeiptr)bytes, base, 0x88e8 /* GL_DYNAMIC_DRAW */);
+	error = glGetError();
+	glBindBuffer(GL_EXTERNAL_VIRTUAL_MEMORY_AMD_, 0);
+	if (error != 0) {
+		say("a frame straight into its surface: no (error %#x for %zu bytes)\n", error, bytes);
+		direct_forget(d, k);
+		return false;
+	}
+	return true;
+}
+
+/* rows of the surface against the same rows read back the old way (OpenGL's first row is the bottom one); the pack state is set */
+static bool
+direct_same(struct drawable *d, unsigned k)
+{
+	size_t stride = (size_t)d->width * 4, row = IOSurfaceGetBytesPerRow(d->surfaces[k]);
+	uint8_t *was = malloc(stride);
+	unsigned bad = 0;
+
+	if (was == NULL) {
+		return true;
+	}
+	glFinish();
+	IOSurfaceLock(d->surfaces[k], 1 /* kIOSurfaceLockReadOnly */, NULL);
+	for (int i = 1; i < 16; i++) {
+		GLsizei y = d->height * i / 16;
+		const uint8_t *now = (const uint8_t *)IOSurfaceGetBaseAddress(d->surfaces[k]) + (size_t)y * row;
+
+		glReadPixels(0, d->height - 1 - y, d->width, 1, GL_RGBA, GL_UNSIGNED_BYTE, was);
+		for (GLsizei x = 0; x < d->width; x++) {
+			bad += abs(now[4 * x] - was[4 * x + 2]) > 1 || abs(now[4 * x + 1] - was[4 * x + 1]) > 1 ||
+			    abs(now[4 * x + 2] - was[4 * x]) > 1 || (d->opaque && now[4 * x + 3] != 255);
+		}
+	}
+	IOSurfaceUnlock(d->surfaces[k], 1, NULL);
+	free(was);
+	say("frame %u straight into surface %u: %u of %d pixels differ from the old way's\n", d->direct_frames,
+	    IOSurfaceGetID(d->surfaces[k]), bad, d->width * 15);
+	return bad == 0;
+}
+
+/* the frame in d->surfaces[*slot], by the GPU; false: not done, read it back */
+static bool
+direct_frame(struct eagl *e, struct drawable *d, GLint renderbuffer, unsigned *slot)
+{
+	static const GLenum names[] = { GL_PACK_ALIGNMENT, GL_PACK_ROW_LENGTH, GL_PACK_SKIP_ROWS_, GL_PACK_SKIP_PIXELS_,
+		GL_PACK_REVERSE_ROW_ORDER_ };
+	GLint was[5] = { 4, 0, 0, 0, 0 }, pack_buffer = 0, draw = 0, read = 0;
+	unsigned k = d->next_surface % 3, before = (k + 1) % 3;
+	bool good = false;
+
+	if (!use_direct || !use_surface || d->direct_off || e->api < 3) {
+		return false;
+	}
+	keep_errors();
+	if (d->surfaces[k] == NULL || (GLsizei)IOSurfaceGetWidth(d->surfaces[k]) != d->width ||
+	    (GLsizei)IOSurfaceGetHeight(d->surfaces[k]) != d->height) {
+		direct_forget(d, k);
+		if (d->surfaces[k] != NULL) {
+			CFRelease(d->surfaces[k]);
+		}
+		if ((d->surfaces[k] = make_surface(d->width, d->height)) == NULL) {
+			return false;
+		}
+	}
+	/* never more than two frames ahead of the GPU: the one before the last has to be done */
+	for (unsigned i = 0; i < 2; i++) {
+		unsigned n = i == 0 ? before : k;
+
+		if (d->fences[n] != NULL) {
+			glClientWaitSync(d->fences[n], 1 /* GL_SYNC_FLUSH_COMMANDS_BIT */, 250000000ULL);
+			glDeleteSync(d->fences[n]);
+			d->fences[n] = NULL;
+		}
+	}
+	if (d->direct[k] == 0 && !direct_buffer(d, k)) {
+		d->direct_off = true;
+		return false;
+	}
+	glGetIntegerv(GL_FRAMEBUFFER_BINDING, &draw);
+	glGetIntegerv(0x8caa /* GL_READ_FRAMEBUFFER_BINDING */, &read);
+	glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &pack_buffer);
+	for (unsigned i = 0; i < 5; i++) {
+		glGetIntegerv(names[i], &was[i]);
+		glPixelStorei(names[i], i == 0 ? 4 : 0);
+	}
+	if (d->read_framebuffer == 0) {
+		glGenFramebuffers(1, &d->read_framebuffer);
+	}
+	glBindFramebuffer(GL_FRAMEBUFFER, d->read_framebuffer);
+	glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, (GLuint)renderbuffer);
+	if (d->opaque) {                        /* whatever alpha the game left there: 1, as fill_surface() has it */
+		GLfloat colour[4];
+		GLboolean mask[4], scissor = glIsEnabled(0x0c11 /* GL_SCISSOR_TEST */);
+
+		glGetFloatv(0x0c22 /* GL_COLOR_CLEAR_VALUE */, colour);
+		glGetBooleanv(0x0c23 /* GL_COLOR_WRITEMASK */, mask);
+		glDisable(0x0c11);
+		glColorMask(0, 0, 0, 1);
+		glClearColor(0, 0, 0, 1);
+		glClear(GL_COLOR_BUFFER_BIT);
+		glClearColor(colour[0], colour[1], colour[2], colour[3]);
+		glColorMask(mask[0], mask[1], mask[2], mask[3]);
+		if (scissor) {
+			glEnable(0x0c11);
+		}
+	}
+	glPixelStorei(GL_PACK_ROW_LENGTH, (GLint)(IOSurfaceGetBytesPerRow(d->surfaces[k]) / 4));
+	glPixelStorei(GL_PACK_REVERSE_ROW_ORDER_, 1);
+	glBindBuffer(GL_PIXEL_PACK_BUFFER, d->direct[k]);
+	glReadPixels(0, 0, d->width, d->height, GL_BGRA_EXT_, GL_UNSIGNED_BYTE, NULL);
+	glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+	glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+	glPixelStorei(GL_PACK_REVERSE_ROW_ORDER_, 0);
+	good = glGetError() == 0;
+	d->fences[k] = glFenceSync(0x9117 /* GL_SYNC_GPU_COMMANDS_COMPLETE */, 0);
+	glFlush();
+	d->direct_frames++;
+	if (good && (d->direct_frames == 1 || d->direct_frames == 60 || d->direct_frames == 600)) {
+		good = direct_same(d, k);
+	}
+	for (unsigned i = 0; i < 5; i++) {
+		glPixelStorei(names[i], was[i]);
+	}
+	glBindBuffer(GL_PIXEL_PACK_BUFFER, (GLuint)pack_buffer);
+	glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)draw);
+	glBindFramebuffer(0x8ca8 /* GL_READ_FRAMEBUFFER */, (GLuint)read);
+	if (!good) {
+		say("a frame straight into its surface: not this one; frames are read back again\n");
+		d->direct_off = true;
+		return false;
+	}
+	d->next_surface++;
+	*slot = k;
+	return true;
+}
+
 static BOOL
 my_presentRenderbuffer(id self, SEL selector, unsigned long target)
 {
@@ -2253,6 +2445,16 @@ my_presentRenderbuffer(id self, SEL selector, unsigned long target)
 			say("-presentRenderbuffer: renderbuffer %d has no drawable\n", renderbuffer);
 		}
 		return NO;
+	}
+	{
+		unsigned slot;
+
+		if (direct_frame(e, d, renderbuffer, &slot)) {
+			frame_sum = d->direct_frames;   /* (nobody looks at the pixels: counted as different) */
+			last_presented = (GLuint)renderbuffer;
+			picture = CFRetain(d->surfaces[slot]);
+			goto made;
+		}
 	}
 	stride = (size_t)d->width * 4;
 	if (use_surface) {
@@ -2700,6 +2902,7 @@ install(void)
 	}
 	use_sublayer = strstr(arguments, "gl_sublayer=0") == NULL;
 	use_surface = strstr(arguments, "gl_surface=0") == NULL;
+	use_direct = strstr(arguments, "gl_direct=0") == NULL;
 	if ((at = strstr(arguments, "gl_layers=")) != NULL && (at == arguments || at[-1] == ' ')) {
 		layers_after = atoi(at + 10);
 	}
@@ -2729,6 +2932,10 @@ install(void)
 		 * glReadPixels copy out of it no longer reads uncached memory (work/gpu-1208/patch_tu_cached.py). gl_cached=0: not */
 		if (strstr(arguments, "gl_cached=0") == NULL) {
 			setenv("TU_CACHED_MAP", "1", 0);
+		}
+		/* (12-26) a flush is submitted when it returns, not later by a thread of zink's: direct_frame() */
+		if (use_direct) {
+			setenv("ZINK_DEBUG", "flushsync", 0);
 		}
 		/* Turnip's flags as the window server has them (HakiosMetalCA.m: boot-arg tu_debug=sysmem,nocb) */
 		if ((at = strstr(arguments, "tu_debug=")) != NULL && (at == arguments || at[-1] == ' ')) {
