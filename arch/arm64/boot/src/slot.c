@@ -304,19 +304,22 @@ menu_keep_log(const char *part, const char *text, uint64_t len)
 }
 
 /*
- * (12-12, "Restart to iOS" in HyperOS) a one-time wish for the next start, in the menu's partition at 95 MiB (after the
- * note's 32 KB at 92 MiB; boot_b's AVB hash covers only its first ~3 MB, its footer is in the last 64 bytes): a block
- * starting "IOSHNEXTios" = start iOS without the menu. HyperOS's restart-to-ios.sh writes it; the menu erases it
- * BEFORE using it, so it counts once (a restart of iOS comes back to the menu). 1 = iOS was asked for (and erased).
+ * (12-12, "Restart to iOS" in HyperOS; 12-25, "Switch to HyperOS" in iOS)
+ * A one-time wish for the next start, in the menu's partition at 95 MiB (after the note's 32 KB at 92 MiB;
+ * boot_b's AVB hash covers only its first ~3 MB, its footer is in the last 64 bytes):
+ *   "IOSHNEXTios" (11 B) = start iOS without the menu (written by HyperOS restart-to-ios.sh)
+ *   "IOSHNEXTand" (11 B) = switch straight to HyperOS without the menu (written by iOS kern.hakios.switch_hyperos)
+ * The menu erases it BEFORE using it, so it counts once. Returns 1 = iOS, 2 = HyperOS, 0 = none.
  */
 #define MENU_NEXT_OFFSET        (95ULL << 20)
 
 static int
-menu_next_ios(const char *part)
+menu_next_wish(const char *part)
 {
 	efi_block_io *bio = part != NULL ? partition_named(part) : NULL;
 	static uint8_t blk[4096] __attribute__((aligned(4096)));
 	uint64_t bs;
+	int wish = 0;
 
 	if (bio == NULL || !hc_list_is_uefis()) {
 		return 0;
@@ -325,19 +328,25 @@ menu_next_ios(const char *part)
 	if (bs == 0 || bs > sizeof(blk) || MENU_NEXT_OFFSET % bs || (bio->media->last_block + 1) * bs < MENU_NEXT_OFFSET + bs) {
 		return 0;
 	}
-	if (EFI_ERROR(bio->read_blocks(bio, bio->media->media_id, MENU_NEXT_OFFSET / bs, bs, blk)) ||
-	    memcmp(blk, "IOSHNEXTios", 11) != 0) {
+	if (EFI_ERROR(bio->read_blocks(bio, bio->media->media_id, MENU_NEXT_OFFSET / bs, bs, blk))) {
+		return 0;
+	}
+	if (memcmp(blk, "IOSHNEXTios", 11) == 0) {
+		wish = 1;
+	} else if (memcmp(blk, "IOSHNEXTand", 11) == 0) {
+		wish = 2;
+	} else {
 		return 0;
 	}
 	memset(blk, 0, bs);
 	if (EFI_ERROR(bio->write_blocks(bio, bio->media->media_id, MENU_NEXT_OFFSET / bs, bs, blk))) {
-		print("ios-hyper: next start = iOS, but the wish could not be erased: the menu instead\n");
+		print("ios-hyper: next start wish=%d, but the wish could not be erased: the menu instead\n", (uint64_t)wish);
 		return 0;
 	}
 	if (bio->flush_blocks != NULL) {
 		bio->flush_blocks(bio);
 	}
-	return 1;
+	return wish;
 }
 
 /*

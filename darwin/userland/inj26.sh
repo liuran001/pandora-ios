@@ -87,6 +87,10 @@ $DYN -dynamiclib -install_name /hakios/lib/libhakios-sileotrace.dylib -o "$O/lib
 $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-installer.dylib -framework Foundation -framework UIKit -framework QuartzCore -lz -lobjc -o "$O/libhakios-installer.dylib" "$RN/../components/installer/sb_installer.m"
 # tweaks' settings panes in Settings: a "Tweaks" row under iOS 27's SwiftUI root list (components/settings/tweak_prefs.m, 11-24)
 $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-tweakprefs.dylib -framework Foundation -framework UIKit -framework CoreGraphics -lobjc -o "$O/libhakios-tweakprefs.dylib" "$RN/../components/settings/tweak_prefs.m" "$RN/../components/power/battery_health.m"
+# iOS 27's Apple Intelligence look around today's Siri, off unless siri_look=1 (components/siri/siri_look.m, siri_look_settings.m). The
+# second one names two functions that only Settings has, so they are looked up when it loads
+$DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-sirilook.dylib -framework Foundation -lobjc -o "$O/libhakios-sirilook.dylib" "$RN/../components/siri/siri_look.m"
+$DYN -fobjc-arc -dynamiclib -Wl,-undefined,dynamic_lookup -install_name /hakios/lib/libhakios-sirilook-settings.dylib -framework Foundation -lobjc -o "$O/libhakios-sirilook-settings.dylib" "$RN/../components/siri/siri_look_settings.m"
 # the device passcode, built in (components/passcode/passcode.m, 11-24 -- was the tweak Enable Passcode 1.5): iOS 27's
 # LocalAuthentication passcode path answered from /var/mobile/Library/Preferences/com.hakios.passcode.plist
 $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-passcode.dylib -framework Foundation -lobjc -o "$O/libhakios-passcode.dylib" "$RN/../components/passcode/passcode.m"
@@ -165,7 +169,7 @@ $DYN -dynamiclib -install_name /hakios/lib/libhakios-backlight.dylib -framework 
 # /dev/hakios-camera (components/camera/src/inject_capture.c; the capture device and its picture processor are 16.5's,
 # components/camera/src/camera_device.c and camera_isp.c, with the iPhone 11's formats: HAKIOS_IOS27)
 # (2026-12-01) + gpu_isp.c: the preview made on the GPU (its kernel's metallib in gisp_metallib.h, work/gpuisp/mk-kernel.sh)
-$DYN -O2 -DHAKIOS_IOS27 -I"$RN/../components/camera/src" -I"$RN/.." -dynamiclib -install_name /hakios/lib/libhakios-capture.dylib -framework CoreFoundation \
+$DYN -O2 -DHAKIOS_IOS27 -I"$RN/../components/camera/src" -I"$RN/.." -dynamiclib -install_name /hakios/lib/libhakios-capture.dylib -framework CoreFoundation -framework CoreGraphics \
 	-framework CoreMedia -framework CoreVideo -framework IOSurface -framework Metal -lobjc -o "$O/libhakios-capture.dylib" \
 	"$RN/../components/camera/src/inject_capture.c" "$RN/../components/camera/src/camera_device.c" "$RN/../components/camera/src/camera_isp.c" \
 	"$RN/../components/camera/src/gpu_isp.c"
@@ -210,7 +214,7 @@ $DYN -I"$OBJ/files-gen" -fno-exceptions -fno-rtti -fobjc-weak -dynamiclib -insta
 # (2026-11-28, DIAGNOSTIC) Files' Recently Deleted: every trash / remove call and its end, in Files and fileproviderd
 $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-trashprobe.dylib -framework Foundation -lobjc -o "$O/libhakios-trashprobe.dylib" "$RN/../components/files/inject_trashprobe.m"
 # (ios-hyper) the libraries added after the first generation, with the options they are built with on the phone
-$DYN -dynamiclib -install_name /hakios/lib/libhakios-assistantd.dylib -o "$O/libhakios-assistantd.dylib" "$RN/../components/siri/inject_assistantd.c"
+bash "$RN/userland/siri.sh"
 # (ios-hyper) the speaker chains: Apple's N104 files from YOUR unpacked IPSW, edited by mktune.py (never in the repository)
 mkdir -p "$OBJ/audiotune-gen"
 python3 -I "$RN/../components/audiotune/mktune.py" "$IOS/rootfs/Library/Audio/Tunings/N104/VAD" "$OBJ/audiotune-gen/audiotune_files.h"
@@ -244,7 +248,20 @@ FULLFSYNC_TMP=$(mktemp -d)
 xnu-clang -target arm64-apple-ios16.0 -isysroot "$SDK" --ld-path="$DARWIN_LD" -O2 -dynamiclib -install_name /hakios/lib/libhakios-fullfsync.dylib \
 	-o "$FULLFSYNC_TMP/libhakios-fullfsync.dylib" "$RN/../components/store/fullfsync.c"
 $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-storeget.dylib -framework Foundation -framework UIKit -framework QuartzCore \
-	-framework CoreGraphics -lobjc -o "$O/libhakios-storeget.dylib" "$RN/../components/store/hakios_get.m" "$RN/../components/store/hakios_account.m" "$RN/../components/store/appstore_corner_fix.c"
+	-framework CoreGraphics -lobjc -o "$O/libhakios-storeget.dylib" "$RN/../components/store/hakios_get.m" "$RN/../components/store/hakios_account.m" "$RN/../components/store/hakios_key.m" "$RN/../components/store/appstore_corner_fix.c"
+# lockdownd pairing & USB service routing fix (for Apple USB Mode 1 / iTunes / 3uTools)
+$DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-lockdown.dylib -I"$RN/../components/usb" \
+	-framework Foundation -framework CoreFoundation -framework Security -lobjc \
+	-Wl,-undefined,dynamic_lookup \
+	-o "$O/libhakios-lockdown.dylib" "$RN/../components/usb/inject_lockdown.m"
+# ScreenTimeAgent DMFConnection reconnect storm fix & UsageTrackingAgent activity fix
+$DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-screentime.dylib \
+	-framework Foundation -lobjc \
+	-o "$O/libhakios-screentime.dylib" "$RN/../components/screentime/inject_screentime.m"
+# sirittsd: the voice of the system image instead of Apple's online ones, a valid audio session
+$DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-sirittsd.dylib \
+	-framework Foundation -framework CoreFoundation -framework AVFoundation -lobjc \
+	-o "$O/libhakios-sirittsd.dylib" "$RN/../components/siri/inject_sirittsd.m"
 for f in "$O"/*.dylib "$O/HakiosAudio"; do
 	# (ios-hyper) not ours to strip here: the plain arm64 fullfsync of an earlier run (made again below) and Turnip, which
 	# external/turnip/build.sh puts in $OBJ finished -- a second run of this script found them here

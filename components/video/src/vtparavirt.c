@@ -948,7 +948,12 @@ worker_main(void *argument)
 			}
 			drop_pending(s, s->hw != NULL ? HW_BEHIND : 8);
 		} else {
-			/* dfin: every frame given so far out, the decoder ready for more, then the answer */
+			/*
+			 * dfin: every frame given so far out, the hardware decoder ready for more, then the answer. Our FFmpeg gives each
+			 * picture out at once, so nothing is left inside it to drain. (2026-12-26: it was drained and flushed here, which
+			 * forgets the pictures the next ones are made from: a player asks this after the first picture, and showed nothing
+			 * more until the next key frame.)
+			 */
 			if (s->hw != NULL && s->npending != 0) {
 				const char *wrong = hw_finish(s);
 
@@ -957,9 +962,7 @@ worker_main(void *argument)
 				}
 			}
 			if (s->hw == NULL) {
-				avcodec_send_packet(s->ctx, NULL);
 				receive_pictures(s);
-				avcodec_flush_buffers(s->ctx);
 			}
 			drop_pending(s, 0);
 			struct header h = { .type = CC('d', 'f', 'i', 'n'), .request = it->request };
@@ -1276,7 +1279,12 @@ emit_encoded(struct session *s, const struct item *f, const uint8_t *data, uint3
 		cmtime_little(f->duration, duration);
 		a_leaf(&a, CC('o', 'p', 't', 's'), pts, 24);
 		memcpy(timing, duration, 24);
-		memcpy(timing + 24, pts, 24);   /* the decode time: invalid (no reordering) */
+		memcpy(timing + 24, pts, 24);
+		/*
+		 * The decode time: the same, nothing is reordered. (2026-12-26: it was left invalid. Screen recording does not mind;
+		 * Camera's movie writer orders by it, never saw the end of the pictures and went on writing sound until the app closed.)
+		 */
+		memcpy(timing + 48, pts, 24);
 		a_leaf(&a, CC('s', 't', 'i', 'a'), timing, 72);
 		a_leaf(&a, CC('s', 'd', 'a', 't'), data, size);
 		a_leaf(&a, CC('n', 's', 'm', 'p'), &one, 4);

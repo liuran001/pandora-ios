@@ -750,11 +750,16 @@ autoboot(struct payload_info *pi)
 		}
 
 		int chosen = 0;
+		int next_wish = menu_next_wish(menu_slot_part);
 
-		if (menu_next_ios(menu_slot_part)) {
+		if (next_wish == 1) {
 			print("ios-hyper: Restart to iOS (asked for in HyperOS): no menu\n");
 			menu_screen_boot();
 			chosen = 1;
+		} else if (next_wish == 2) {
+			print("ios-hyper: Switch to HyperOS (asked for in iOS): no menu\n");
+			menu_to_hyperos("Switch to HyperOS (asked for in iOS)");
+			return 0;
 		}
 		while (!chosen) {
 			switch (menu_wait(menu_seconds)) {

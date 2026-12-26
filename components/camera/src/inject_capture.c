@@ -36,6 +36,7 @@
  * userland/userland/src/inject_media.c.)
  */
 #include <CoreFoundation/CoreFoundation.h>
+#include <CoreGraphics/CoreGraphics.h>
 #include <CoreMedia/CoreMedia.h>
 #include <CoreVideo/CoreVideo.h>
 #include <dlfcn.h>
@@ -453,6 +454,48 @@ gnr_render(id self, __unused SEL selector, void *sample_buffer, __unused id inpu
 	}
 }
 
+/*
+ * A photograph comes from our camera with the zoom already in it, and the graph crops it by the zoom once more: at the app's 1x
+ * (ZoomFactor 2) the photograph was the middle half of what the preview showed. The crop is the metadata's FinalCropRect, which
+ * the photograph's scaler takes: made as large as it goes here, its shape kept (a square or 16:9 photograph's is not the whole).
+ */
+static void (*original_scaler_render)(id, SEL, void *, id);
+
+static void
+photo_scaler_render(id self, SEL sel, void *sample_buffer, id input)
+{
+	CFStringRef *md = dlsym(RTLD_DEFAULT, "kFigCaptureSampleBufferAttachmentKey_MetadataDictionary");
+	CFStringRef *key = dlsym(RTLD_DEFAULT, "kFigCaptureSampleBufferMetadata_FinalCropRect");
+	CFTypeRef m = sample_buffer != NULL && md != NULL ? CMGetAttachment(sample_buffer, *md, NULL) : NULL;
+	CGRect r;
+
+	if (m != NULL && key != NULL && CFGetTypeID(m) == CFDictionaryGetTypeID()) {
+		CFTypeRef was = CFDictionaryGetValue(m, *key);
+
+		if (was != NULL && CFGetTypeID(was) == CFDictionaryGetTypeID() && CGRectMakeWithDictionaryRepresentation(was, &r) &&
+		    r.size.width > 0 && r.size.height > 0 && r.size.width <= 1 && r.size.height <= 1) {
+			double k = 1 / (r.size.width > r.size.height ? r.size.width : r.size.height);
+			double w = r.size.width * k, h = r.size.height * k;
+			CFDictionaryRef now = CGRectCreateDictionaryRepresentation(CGRectMake((1 - w) / 2, (1 - h) / 2, w, h));
+			CFMutableDictionaryRef copy = CFDictionaryCreateMutableCopy(NULL, 0, m);
+
+			say("hakios: cameracaptured: timing: photograph crop %.3f %.3f %.3f x %.3f -> %.3f x %.3f\n", r.origin.x, r.origin.y,
+			    r.size.width, r.size.height, w, h);
+			if (now != NULL && copy != NULL) {
+				CFDictionarySetValue(copy, *key, now);
+				CMSetAttachment(sample_buffer, *md, copy, kCMAttachmentMode_ShouldPropagate);
+			}
+			if (now != NULL) {
+				CFRelease(now);
+			}
+			if (copy != NULL) {
+				CFRelease(copy);
+			}
+		}
+	}
+	original_scaler_render(self, sel, sample_buffer, input);
+}
+
 /* No sample buffer at all (the silent audio source's) is not passed on: nodes take it into arrays and abort */
 typedef void (*emit_fn)(id, SEL, void *);
 static emit_fn original_emit;
@@ -519,6 +562,128 @@ replace_class_method(const char *class_name, const char *selector, const char *t
 	return true;
 }
 
+/*
+ * (2026-12-26) A video's encoder. Camera asks for HEVC, which here is Apple's software encoder (below, meant for photographs): at
+ * 1920x1080 its first picture came 7.6 s after the recording began, the graph gave up on it 10 s after the stop, and the video was
+ * lost with cameracaptured. Videos are H.264 instead, by the encoder screen recording has (components/video/src/vtparavirt.c),
+ * where that library is loaded. The settings are AVFoundation's, by name; photographs do not come this way.
+ * The file /private/var/tmp/camera-hevc leaves them as they were asked for.
+ */
+typedef id (*compressor_init_fn)(id, SEL, CFDictionaryRef, bool, bool, double, bool, int, id);
+static compressor_init_fn original_compressor_init;
+
+static CFDictionaryRef
+h264_settings(CFDictionaryRef asked)
+{
+	CFTypeRef codec = CFDictionaryGetValue(asked, CFSTR("AVVideoCodecKey")), inner;
+
+	if (codec == NULL || !CFEqual(codec, CFSTR("hvc1")) || access("/private/var/tmp/camera-hevc", F_OK) == 0) {
+		return NULL;
+	}
+	bool (*in_guest)(void) = (bool (*)(void))dlsym(RTLD_DEFAULT, "VTParavirtualizationIsRunningInGuest");
+
+	if (in_guest == NULL || !in_guest()) {
+		say("hakios: cameracaptured: no paravirtual encoder here: a video stays HEVC\n");
+		return NULL;
+	}
+	CFMutableDictionaryRef settings = CFDictionaryCreateMutableCopy(NULL, 0, asked);
+
+	CFDictionarySetValue(settings, CFSTR("AVVideoCodecKey"), CFSTR("avc1"));
+	inner = CFDictionaryGetValue(asked, CFSTR("AVVideoCompressionPropertiesKey"));
+	if (inner != NULL && CFGetTypeID(inner) == CFDictionaryGetTypeID()) {
+		CFMutableDictionaryRef properties = CFDictionaryCreateMutableCopy(NULL, 0, inner);
+		CFTypeRef rate = CFDictionaryGetValue(properties, CFSTR("AverageBitRate"));
+		double bits;
+
+		/* (HEVC's profile is none of H.264's; and H.264 wants more bits for the same picture) */
+		if (CFDictionaryContainsKey(properties, CFSTR("ProfileLevel"))) {
+			CFDictionarySetValue(properties, CFSTR("ProfileLevel"), CFSTR("H264_High_AutoLevel"));
+		}
+		CFDictionarySetValue(properties, CFSTR("AllowFrameReordering"), kCFBooleanFalse);
+		if (rate != NULL && CFGetTypeID(rate) == CFNumberGetTypeID() && CFNumberGetValue(rate, kCFNumberDoubleType, &bits)) {
+			CFNumberRef more;
+
+			CFTypeRef w = CFDictionaryGetValue(settings, CFSTR("AVVideoWidthKey")), h = CFDictionaryGetValue(settings, CFSTR("AVVideoHeightKey"));
+			double width = 0, height = 0;
+
+			/* (no less than 8 bits a pixel and second: 17 Mb/s at 1920x1080, the iPhone's own for H.264 at 30 a second) */
+			bits *= 1.8;
+			if (w != NULL && h != NULL && CFGetTypeID(w) == CFNumberGetTypeID() && CFGetTypeID(h) == CFNumberGetTypeID() &&
+			    CFNumberGetValue(w, kCFNumberDoubleType, &width) && CFNumberGetValue(h, kCFNumberDoubleType, &height) &&
+			    bits < width * height * 8) {
+				bits = width * height * 8;
+			}
+			more = CFNumberCreate(NULL, kCFNumberDoubleType, &bits);
+			CFDictionarySetValue(properties, CFSTR("AverageBitRate"), more);
+			CFRelease(more);
+		}
+		CFDictionarySetValue(settings, CFSTR("AVVideoCompressionPropertiesKey"), properties);
+		CFRelease(properties);
+	}
+	return settings;
+}
+
+static id
+compressor_init(id self, SEL sel, CFDictionaryRef asked, bool over_capture, bool stereo, double rate, bool delayed, int lossy, id cameras)
+{
+	CFDictionaryRef settings = asked != NULL && CFGetTypeID(asked) == CFDictionaryGetTypeID() ? h264_settings(asked) : NULL;
+	id made = original_compressor_init(self, sel, settings != NULL ? settings : asked, over_capture, stereo, rate, delayed, lossy, cameras);
+
+	if (settings != NULL) {
+		say("hakios: cameracaptured: a video as H.264 (the paravirtual encoder), not HEVC\n");
+		CFRelease(settings);
+	}
+	return made;
+}
+
+/*
+ * The start of a recording brings its own settings, attached to its first picture ("RecordingVideoSettings"), and where they are
+ * not the node's they take their place: so those too, before the node sees them. (-_createCompressionSession itself is called
+ * directly, not by message: it cannot be replaced.) The others in there, by name, are its companion tracks' settings.
+ */
+static void (*original_compressor_render)(id, SEL, void *, id);
+
+static void
+compressor_render(id self, SEL sel, void *sample_buffer, id input)
+{
+	CFTypeRef asked = sample_buffer != NULL ? CMGetAttachment(sample_buffer, CFSTR("RecordingVideoSettings"), NULL) : NULL;
+
+	if (asked != NULL && CFGetTypeID(asked) == CFDictionaryGetTypeID()) {
+		CFDictionaryRef settings = h264_settings(asked);
+
+		if (settings != NULL) {
+			CMSetAttachment(sample_buffer, CFSTR("RecordingVideoSettings"), settings, kCMAttachmentMode_ShouldPropagate);
+			CFRelease(settings);
+			say("hakios: cameracaptured: a recording's video encoder is H.264\n");
+		}
+	}
+	original_compressor_render(self, sel, sample_buffer, input);
+}
+
+/* the frame rate is a float or a double in d0: passed on untouched as a double, it is right either way */
+static void
+video_encoder(void)
+{
+	static const char name[] = "initWithCompressionSettings:overCaptureEnabled:stereoVideoCompressionEnabled:maxVideoFrameRate:"
+	    "delayedCompressorCleanupEnabled:maxLossyCompressionLevel:cameraInfoByPortType:";
+	static const char *const known[] = { "@@:@BBfBi@", "@@:@BBdBi@", "@@:@BBfBI@", "@@:@BBdBI@" };
+	Class cls = objc_getClass("BWVideoCompressorNode");
+	Method m = cls ? class_getInstanceMethod(cls, sel_registerName(name)) : NULL;
+	IMP was;
+
+	if (replace("BWVideoCompressorNode", "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)compressor_render, &was)) {
+		original_compressor_render = (void (*)(id, SEL, void *, id))was;
+	}
+	for (size_t i = 0; i < sizeof(known) / sizeof(known[0]); i++) {
+		if (types_are(m, known[i])) {
+			original_compressor_init = (compressor_init_fn)method_getImplementation(m);
+			method_setImplementation(m, (IMP)compressor_init);
+			return;
+		}
+	}
+	say("hakios: cameracaptured: the video compressor's init is %s: videos stay HEVC\n", m ? method_getTypeEncoding(m) : "not here");
+}
+
 static void stitcher_render(id self, SEL selector, void *sample_buffer, id input);
 
 static void
@@ -546,6 +711,9 @@ camera_init(void)
 	replace("FigCaptureSourceVideoFormat", "usesPacked10BitFirmwareStillImageOutputPixelFormat", "B@:",
 	    (IMP)no_packed_stills, NULL);
 	replace("FigCaptureSourceVideoFormat", "isHDRSupported", "B@:", (IMP)no_hdr, NULL);
+	if (replace("BWStillImageScalerNode", "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)photo_scaler_render, &was)) {
+		original_scaler_render = (void (*)(id, SEL, void *, id))was;
+	}
 	replace("BWGNRNode", "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)gnr_render, NULL);
 	/*
 	 * The preview stitcher joins the wide camera's preview with the ultra wide's (the frame's outside); there is
@@ -562,6 +730,7 @@ camera_init(void)
 	    (IMP)no_prewarm, NULL);
 	preview_path();
 	register_hevc_encoder();
+	video_encoder();
 	say("hakios: cameracaptured: the camera is the kernel's (/dev/hakios-camera)\n");
 }
 
@@ -957,10 +1126,12 @@ capture_init(void)
 		return;                 /* neither a flashlight (torch=3) nor a camera (cam=5) in the kernel: Apple's code */
 	}
 	/*
-	 * cam_cached=1: what the GPU made is read back through the processor's cache instead of past it. On a Xiaomi 17 a frame's copy went
-	 * from 13-18 ms to 0.3 (lakemonth/ios-hyper 9d8bb90); not seen on this phone yet. Before the first Metal device: Turnip asks once.
+	 * The picture the GPU makes is copied out of its memory by the processor (gpu_isp.c). Turnip maps that memory uncached unless
+	 * asked, and reading it so was most of the time a preview frame took; cached, with the refresh metal2vulkan does around every
+	 * command buffer, it is quick (lakemonth's find). Read once, at the first mapping, so set before Metal is there.
+	 * The file /private/var/tmp/camera-gpu-wc keeps it as it was, to compare.
 	 */
-	if (camera && boot_arg_is_1("cam_cached")) {
+	if (camera && access("/private/var/tmp/camera-gpu-wc", F_OK) != 0) {
 		setenv("TU_CACHED_MAP", "1", 0);
 	}
 	_dyld_register_func_for_add_image(image_added);

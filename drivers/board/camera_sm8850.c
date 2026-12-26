@@ -334,14 +334,36 @@ level_of(unsigned n)
  */
 static bool i2c_stuck;
 
+/*
+ * (2026-12-26) Inside a transfer a line's level is one write of its configuration, everything else of it as i2c_start() left it.
+ * line() is two writes and a read, each ~1 us or more here, four times a bit: the wide's table took 2.0 s where its clock says 0.4.
+ */
+static uint32_t sda_cfg, scl_cfg;       /* the lines let go (i2c_start()) */
+static bool sda_high;                   /* as last driven: written again only when it changes */
+
+static void
+quick_line(unsigned n, uint32_t released, bool high)
+{
+	wr(pin(n), released | (high ? 0 : CFG_OUTPUT));
+}
+
+static uint32_t
+released_cfg(unsigned n)
+{
+	return CFG_PULL_UP | CFG_DRIVE(2) | (rd(pin(n)) & CFG_EGPIO_PRESENT ? CFG_EGPIO_PRESENT | CFG_EGPIO_ENABLE : 0);
+}
+
 static void
 i2c_start(void)
 {
 	i2c_stuck = false;
 	line(sda_pin, true);
 	line(scl_pin, true);
+	sda_cfg = released_cfg(sda_pin);
+	scl_cfg = released_cfg(scl_pin);
 	half_bit();
 	line(sda_pin, false);
+	sda_high = false;
 	half_bit();
 	line(scl_pin, false);
 	half_bit();
@@ -361,14 +383,17 @@ i2c_stop(void)
 static bool
 i2c_bit(bool out)
 {
-	bool in;
+	bool in = false;
 
 	if (i2c_stuck) {
 		return true;
 	}
-	line(sda_pin, out);
+	if (out != sda_high) {
+		quick_line(sda_pin, sda_cfg, out);
+		sda_high = out;
+	}
 	half_bit();
-	line(scl_pin, true);
+	quick_line(scl_pin, scl_cfg, true);
 	for (unsigned stretched = 0; !level_of(scl_pin); stretched++) {
 		if (stretched == 500) {
 			i2c_stuck = true;
@@ -377,8 +402,10 @@ i2c_bit(bool out)
 		half_bit();
 	}
 	half_bit();
-	in = level_of(sda_pin);
-	line(scl_pin, false);
+	if (out) {              /* (held low by us, it is low) */
+		in = level_of(sda_pin);
+	}
+	quick_line(scl_pin, scl_cfg, false);
 	return in;
 }
 

@@ -4,7 +4,7 @@
 # the phone's power button. Once with HyperOS in slot a and the menu in slot b, once the other way round (GitHub issue
 # 14), held: choosing HyperOS makes the menu's slot unbootable and nothing else, also when the menu's bundle is damaged;
 # choosing iOS marks the menu's slot successful and starts what is in it; a menu sent from memory to a phone without our
-# image changes nothing; left alone, HyperOS starts after the menu's seconds, and one key ends that; and HyperOS's partition and its GPT entry are never written.
+# image changes nothing; a one-time wish (iOS's "HyperOS" row, HyperOS's "Restart to iOS") is carried out once, without a key; left alone, HyperOS starts after the menu's seconds, and one key ends that; and HyperOS's partition and its GPT entry are never written.
 #
 #   workbench/loader_menu_test.sh LOADER.EFI
 #
@@ -116,6 +116,8 @@ def make(path, hyperos, case):
         if case == 'damaged':
             bundle = bytes(4096) + bundle[4096:]
         d[AT[menu] + 8 * MB:AT[menu] + 8 * MB + len(bundle)] = bundle
+        if case.startswith('IOSHNEXT'):
+            d[AT[menu] + 95 * MB:AT[menu] + 95 * MB + len(case)] = case.encode()
         footer(menu, b'avbtool 1.3.0 (ios-hyper)')
     open(path, 'wb').write(d)
 
@@ -134,7 +136,8 @@ def state(path):
     assert said[0] == said[1], 'the two GPTs differ: %s' % said
     for n, a in AT.items():
         print(n, said[0][n], hashlib.sha256(d[a:a + 88 * MB] + d[a + 96 * MB - BS:a + 96 * MB]).hexdigest()[:16],
-              'noted' if d[a + 88 * MB:a + 96 * MB - BS].strip(b'\0') else 'clean')
+              'noted' if d[a + 88 * MB:a + 96 * MB - BS].strip(b'\0') else 'clean',
+              'wish' if d[a + 95 * MB:a + 95 * MB + 8] == b'IOSHNEXT' else 'no-wish')
 
 if sys.argv[1] == 'make':
     make(*sys.argv[2:])
@@ -197,6 +200,14 @@ held() {
 		echo "FAIL $name: wanted $want"; echo "$after"; grep -a 'ios-hyper\|slot:\|autoboot' "$W/log" | tail -25; failed=1
 	fi
 }
+# wish_gone LINE: the loader said LINE, and neither partition holds a wish any more
+wish_gone() {
+	if grep -aqF "$1" "$W/log" && [ "$(python3 "$W/disk.py" state "$W/disk" | grep -c ' no-wish$')" = 2 ]; then
+		echo "ok   and the wish is gone: the next start has the menu"
+	else
+		echo "FAIL the wish was not carried out, or is still there"; tail -20 "$W/log"; failed=1
+	fi
+}
 new() { python3 "$W/disk.py" make "$W/disk" "$hyperos" "$1" && python3 "$W/disk.py" state "$W/disk" > "$W/before"; }
 
 for hyperos in ${HYPEROS_SLOTS:-boot_a boot_b}; do     # (one of them: half the test, to run the two side by side)
@@ -208,6 +219,13 @@ for hyperos in ${HYPEROS_SLOTS:-boot_a boot_b}; do     # (one of them: half the 
 	new whole; menu '\033[B\r' 'jumping to'
 	held "the menu in $mine: iOS chosen: $mine successful" AS S noted
 	if grep -aq "jumping to" "$W/log"; then echo "ok   and its kernel started"; else echo "FAIL its kernel did not start"; tail -20 "$W/log"; failed=1; fi
+	# a one-time wish in the menu's partition: carried out without a key, and gone before it is
+	new IOSHNEXTand; menu '' 'NEVER'
+	held "the menu in $mine: iOS asked for HyperOS: no key needed, $mine unbootable, $hyperos as it was" AU S noted
+	wish_gone "Switch to HyperOS (asked for in iOS): no menu"
+	new IOSHNEXTios; menu '' 'jumping to'
+	held "the menu in $mine: HyperOS asked for iOS: no key needed, $mine successful" AS S noted
+	wish_gone "Restart to iOS (asked for in HyperOS): no menu"
 	new memory; menu '\r' 'NEVER'
 	held "the menu from memory, our image in neither: nothing written" - AS clean
 	payload 10

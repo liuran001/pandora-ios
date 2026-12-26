@@ -6,6 +6,7 @@
 #define PEACH_WMI_MEMORY_REQUESTS 16u
 #define PEACH_WMI_REG_RULES 64u
 #define PEACH_WMI_SCAN_CHANNELS 64u
+/* (32 were full at every scan in an apartment building, and the weakest thrown out are mostly 5 GHz: issue #32) */
 #define PEACH_WMI_BSS_ENTRIES 128u
 #define PEACH_WMI_PEERS 8u
 #define PEACH_WMI_MGMT_BYTES 1024u

@@ -135,9 +135,15 @@ efi_main(efi_handle image, efi_system_table *st)
 	 * run, with no host. Not there, Volume Down, or not right: on as before (autoboot.c).
 	 */
 	if (have_payload && pi.autoboot != NULL && autoboot(&pi)) {
-		/* (USB up too when the payload asks for it: a computer plugged in may fetch the log while the kernel runs) */
+		/* (USB up too when the payload asks for it: bring up clocks & PHY via UEFI, then hand DWC3 to XNU) */
 		if (pi.usb_mode && !usb_start()) {
 			print("autoboot: no USB (the run goes on without it)\n");
+		}
+		usb_xnu_owned = !starts_with(PLAT->name, "pandora");  /* (there it is the kernel's only when the line says so: run.c) */
+		for (const char *c = pi.cmdline; c != NULL && *c; c++) {
+			if (starts_with(c, "usb=0") && (c == pi.cmdline || c[-1] == ' ') && (c[5] == ' ' || c[5] == 0)) {
+				usb_xnu_owned = 0;      /* (the kernel leaves USB alone: the log and the commands stay on it) */
+			}
 		}
 		flush_log();
 		print("== XNULOADER run (autoboot) ==\n");
@@ -150,6 +156,7 @@ efi_main(efi_handle image, efi_system_table *st)
 			reboot();
 		}
 		print("autoboot: the kernel was not started\n");
+		usb_xnu_owned = 0;
 		pi.usb_mode = 1;                /* (the payload read is not the loader's own any more: USB, to be looked at) */
 		if (USB != NULL) {              /* (started above: once is enough) */
 			flush_log();

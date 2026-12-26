@@ -537,11 +537,9 @@ finish_delayed(VTVideoDecoderRef ref)
 		d->said++;
 		say("finish delayed frames: %d waiting, %llu pictures so far", d->npending, (unsigned long long)d->decoded);
 	}
-	if (avcodec_send_packet(d->ctx, NULL) >= 0) {
-		receive(d);
-	}
+	/* (not drained and flushed: that forgets the pictures the next ones are made from; see vtparavirt.c's dfin) */
+	receive(d);
 	drop_all_pending(d);
-	avcodec_flush_buffers(d->ctx);
 	pthread_mutex_unlock(&d->lock);
 	return noErr;
 }

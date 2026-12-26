@@ -47,6 +47,7 @@
 #include <sys/conf.h>
 #include <sys/disk.h>
 #include <sys/errno.h>
+#include <sys/kauth.h>
 #include <sys/systm.h>
 #include <sys/proc.h>
 #include <sys/sysctl.h>
@@ -2744,12 +2745,176 @@ ufs_plan_make(const char **why)
 	return true;
 }
 
+/*
+ * One-time next-boot wish block (95 MiB in the menu's 96 MiB boot partition, matching arch/arm64/boot/src/slot.c
+ * MENU_NEXT_OFFSET). Strictly whitelisted as a single 4 KB block via ufshc_windows_set() so iOS can request a direct
+ * reboot to HyperOS ("IOSHNEXTand") without touching HyperOS's own boot slot or any GPT table.
+ */
+#define UFS_WISH_AT             (95ULL << 20)
+static uint32_t ufs_wish_part = BLOCK_MAX_PARTS;
+static uint8_t ufs_wish_lun;
+static uint64_t ufs_wish_lba;
+static bool ufs_wish_ready, ufs_wish_armed;
+
+static bool
+ufs_wish_prepare(struct ufshc_window *w)
+{
+	const char *why = NULL;
+	uint32_t part = ufs_klog_menu_part(&why);
+
+	if (part == BLOCK_MAX_PARTS) {
+		return false;
+	}
+	if (ufs_page->part[part].block_size != 4096 || ufs_part_bytes(part) != UFS_KLOG_PART_BYTES ||
+	    (ufs_page->part[part].flags & (BLOCK_PART_UNIT | BLOCK_PART_DSU)) != 0 ||
+	    UFS_WISH_AT + 4096 > ufs_part_bytes(part)) {
+		return false;
+	}
+	ufs_wish_part = part;
+	ufs_wish_lun = ufs_lun[part];
+	ufs_wish_lba = (ufs_lun_offset[part] + UFS_WISH_AT) / 4096;
+	w->lun = ufs_wish_lun;
+	w->first = ufs_wish_lba;
+	w->blocks = 1;
+	return true;
+}
+
+static uint32_t
+ufs_wish_find_loader_part(void)
+{
+	static const char *const names[] = { "boot_b", "boot_a" };
+	uint8_t *blk;
+
+	if (ufs_page == NULL || ufs_dead) {
+		return BLOCK_MAX_PARTS;
+	}
+	blk = kalloc_data(4096, Z_WAITOK);
+	if (blk == NULL) {
+		return BLOCK_MAX_PARTS;
+	}
+	lck_mtx_lock(&ufs_lock);
+	if (ufshc_list_in()) {
+		lck_mtx_unlock(&ufs_lock);
+		kfree_data(blk, 4096);
+		return BLOCK_MAX_PARTS;
+	}
+	for (unsigned i = 0; i < 2; i++) {
+		uint32_t part = ufs_entry(names[i]);
+
+		if (part == BLOCK_MAX_PARTS || ufs_page->part[part].block_size != 4096 ||
+		    ufs_part_bytes(part) != UFS_KLOG_PART_BYTES ||
+		    (ufs_page->part[part].flags & (BLOCK_PART_UNIT | BLOCK_PART_DSU | BLOCK_PART_RAW_GPT)) != 0) {
+			continue;
+		}
+		if (ufs_request(BLOCK_OP_READ, part, UFS_KLOG_BUNDLE_AT / 4096, 1, blk, NULL) == 0 &&
+		    memcmp(blk, "IOSHBOOT", 8) == 0) {
+			lck_mtx_unlock(&ufs_lock);
+			kfree_data(blk, 4096);
+			return part;
+		}
+	}
+	lck_mtx_unlock(&ufs_lock);
+	kfree_data(blk, 4096);
+	return BLOCK_MAX_PARTS;
+}
+
+static int
+ufs_sysctl_switch_hyperos(struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	bool can_loader = (ufs_page != NULL && !ufs_dead && !ufs_own_on);
+	int val = (!ufs_wish_ready && !can_loader) ? -1 : (ufs_wish_armed ? 1 : 0);
+	int error = sysctl_handle_int(oidp, &val, 0, req);
+	char who[32] = "";
+
+	if (error != 0 || req->newptr == USER_ADDR_NULL) {
+		return error;
+	}
+	proc_selfname(who, sizeof(who));
+	if (suser(kauth_cred_get(), NULL) != 0 && strncmp(who, "hakios-reboot", 13) != 0) {
+		return EPERM;
+	}
+	if (val != 1) {
+		return EINVAL;
+	}
+	uint8_t *blk = kalloc_data(4096, Z_WAITOK | Z_ZERO);
+	uint8_t *rb = kalloc_data(4096, Z_WAITOK | Z_ZERO);
+	if (blk == NULL || rb == NULL) {
+		if (blk != NULL) {
+			kfree_data(blk, 4096);
+		}
+		if (rb != NULL) {
+			kfree_data(rb, 4096);
+		}
+		return ENOMEM;
+	}
+	memcpy(blk, "IOSHNEXTand", 11);
+	if (ufs_wish_ready && ufs_wish_part != BLOCK_MAX_PARTS) {
+		error = ufshc_write(ufs_wish_lun, ufs_wish_lba, blk, 1);
+		if (error == 0) {
+			(void)ufshc_sync(ufs_wish_lun);
+			if (ufs_read_native(ufs_wish_part, UFS_WISH_AT, rb, 4096) != 0 || memcmp(rb, "IOSHNEXTand", 11) != 0) {
+				error = EIO;
+			}
+		}
+		if (error == 0) {
+			ufs_wish_armed = true;
+			printf("ufs: switch: wrote IOSHNEXTand wish to %s (native LUN %u, LBA %llu)\n",
+			    (const char *)ufs_page->part[ufs_wish_part].name, ufs_wish_lun, ufs_wish_lba);
+		}
+	} else if (can_loader) {
+		bool took_out = false;
+		uint32_t part;
+
+		lck_mtx_lock(&ufs_write_mtx);
+		if (!ufs_write_out && (ufs_native_on || ufshc_list_in())) {
+			ufs_write_was_native = ufs_native_on;
+			ufs_write_busy = true;
+			ufs_write_out = true;
+			ufs_native_on = false;
+			ufs_native_out("switch_hyperos");
+			took_out = true;
+		}
+		part = ufs_wish_find_loader_part();
+		if (part == BLOCK_MAX_PARTS) {
+			error = ENXIO;
+		} else {
+			lck_mtx_lock(&ufs_lock);
+			if (ufshc_list_in()) {
+				error = EBUSY;
+			} else {
+				error = ufs_request(BLOCK_OP_WRITE, part, UFS_WISH_AT / 4096, 1, NULL, blk);
+			}
+			lck_mtx_unlock(&ufs_lock);
+			if (error == 0) {
+				ufs_wish_armed = true;
+				printf("ufs: switch: wrote IOSHNEXTand wish to %s (loader mailbox)\n",
+				    (const char *)ufs_page->part[part].name);
+			}
+		}
+		lck_mtx_unlock(&ufs_write_mtx);
+		if (took_out) {
+			ufs_write_restore();
+		}
+	} else {
+		error = ENXIO;
+	}
+	kfree_data(blk, 4096);
+	kfree_data(rb, 4096);
+	if (error != 0) {
+		printf("ufs: switch: failed to write IOSHNEXTand wish (who=%s, error %d)\n", who, error);
+	}
+	return error;
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, switch_hyperos, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    0, 0, ufs_sysctl_switch_hyperos, "I", "Write one-time IOSHNEXTand wish to menu partition (1=arm, -1=unavailable)");
+
 /* after the mapping (this kernel's list in): the modes asked for, each taken or said why not */
 static void
 ufs_stage2_setup(void)
 {
-	struct ufshc_window klog_w = { 0 }, *all;
+	struct ufshc_window klog_w = { 0 }, wish_w = { 0 }, *all;
 	bool var_ok = ufs_write_part >= 0 && (uint32_t)ufs_write_part == ufs_dsu_part && ufs_dsu_native;
+	bool wish_ok = false;
 	uint32_t n = 0;
 
 	if (ufs_nw > 2) {
@@ -2774,20 +2939,40 @@ ufs_stage2_setup(void)
 	if (ufs_klog != 0 && !ufs_klog_prepare(&klog_w)) {
 		ufs_klog = 0;
 	}
-	n = (ufs_nwr ? ufs_plan_n : 0) + (ufs_klog == 1 ? 1 : 0);
+	wish_ok = ufs_own_on && (ufs_nwr != 0 || ufs_klog == 1) && ufs_wish_prepare(&wish_w);
+	n = (ufs_nwr ? ufs_plan_n : 0) + (ufs_klog == 1 ? 1 : 0) + (wish_ok ? 1 : 0);
 	if (n != 0) {
 		all = kalloc_data(n * sizeof(*all), Z_WAITOK);
 		if (all != NULL) {
+			uint32_t idx = 0;
+
 			if (ufs_nwr) {
 				memcpy(all, ufs_plan, ufs_plan_n * sizeof(*all));
+				idx += ufs_plan_n;
 			}
 			if (ufs_klog == 1) {
-				all[n - 1] = klog_w;
+				all[idx++] = klog_w;
+			}
+			if (wish_ok) {
+				all[idx++] = wish_w;
+			}
+			/* sort by (lun, first) as ufshc_windows_set requires */
+			for (uint32_t i = 1; i < n; i++) {
+				struct ufshc_window key = all[i];
+				uint32_t j = i;
+
+				while (j > 0 && (all[j - 1].lun > key.lun ||
+				    (all[j - 1].lun == key.lun && all[j - 1].first > key.first))) {
+					all[j] = all[j - 1];
+					j--;
+				}
+				all[j] = key;
 			}
 		}
-		if (all == NULL || ufshc_windows_set(all, n) != 0) {
+		if (all == NULL || ufshc_windows_check(all, n) != NULL || ufshc_windows_set(all, n) != 0) {
 			printf("ufs: core8: the write windows were not taken: no native write this run\n");
 			ufs_nwr = 0;
+			wish_ok = false;
 			if (ufs_klog == 1) {
 				ufs_klog = 2;           /* (looked at and counted, not written) */
 			}
@@ -2795,6 +2980,7 @@ ufs_stage2_setup(void)
 			ufshc_writes_enable(true);
 			ufs_nwr_on = ufs_nwr != 0;
 			ufs_klog_writing = ufs_klog == 1;
+			ufs_wish_ready = wish_ok;
 		}
 		if (all != NULL) {
 			kfree_data(all, n * sizeof(*all));

@@ -1009,7 +1009,8 @@ set_aside_launchservices(void)
  */
 /*
  * (2026-12-10) ...but only when the boot line changed since the boot that made it (MG_LINE keeps that line, without the
- * words that change at every boot: epoch=). Removed at every boot, the cache came back without mg_extra's answers (the
+ * words that change from boot to boot: epoch=, and the two addresses the loader picks, lowdma= and
+ * ufs_shared_pa=). Removed at every boot, the cache came back without mg_extra's answers (the
  * island, cellular, the gaming tier ...), and mg_extra ended SpringBoard to put the island back: a respring at EVERY
  * boot (kernel.prof3-1210: "SIGTERM to SpringBoard from mg_extra"). The device tree is the loader's from the same line,
  * so the same line is the same tree; a new system build is MobileGestalt's own reason to make it anew.
@@ -1043,7 +1044,8 @@ mg_cache_fresh(void)
 		}
 		for (word = p; *p && *p != ' '; p++) {
 		}
-		if (p > word && strncmp(word, "epoch=", 6) != 0 && used + (size_t)(p - word) + 2 < sizeof(line)) {
+		if (p > word && strncmp(word, "epoch=", 6) != 0 && strncmp(word, "lowdma=", 7) != 0 &&
+		    strncmp(word, "ufs_shared_pa=", 14) != 0 && used + (size_t)(p - word) + 2 < sizeof(line)) {
 			memcpy(line + used, word, (size_t)(p - word));
 			used += (size_t)(p - word);
 			line[used++] = ' ';

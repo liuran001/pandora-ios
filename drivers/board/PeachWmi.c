@@ -1161,8 +1161,9 @@ static int run_scan_pass(PeachWmi *w, const PeachWmiRegDomain *r, unsigned band_
     w->scan_id = 0xa000 | (sequence ? sequence : 1); w->scan_requestor = 0xa001;
     p32(p + 4, w->scan_id); p32(p + 8, w->scan_requestor);
     p32(p + 16, 1); p32(p + 20, 0x7b); /* low priority, channel/start/completion/failures */
-    /* A beacon comes every 102.4 ms; the first scan, which the join after the start is chosen from, stays for two (upstream ca6a179) */
-    unsigned dwell = want_stats ? 220u : band_filter == 2 ? 180u : 130u;
+    /* A beacon comes every 102.4 ms: 220 has room for two, so that one lost does not hide a network (upstream 5470091, its issue #32).
+     * 35 channels are under 8 s, of the 15 the firmware is given below. */
+    const unsigned dwell = 220;
     p32(p + 24, dwell); p32(p + 28, dwell); /* passive dwell in ms */
     p32(p + 48, 25); p32(p + 52, 15000);
     p32(p + 60, 0x21 | (want_stats ? 0x10 : 0));

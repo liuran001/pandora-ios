@@ -950,6 +950,10 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 				if (out->handler != NULL) {
 					CFRelease(out->handler);
 				}
+				/* (the graph writes kCFNull to take its handler away: calling that ended cameracaptured, lakemonth) */
+				if (h != NULL && CFGetTypeID(h) == CFNullGetTypeID()) {
+					h = NULL;
+				}
 				out->handler = h != NULL ? (void *)CFRetain(h) : NULL;
 			}
 		}
@@ -2055,6 +2059,10 @@ worker(void *context)
 		}
 	}
 #endif
+#ifdef HAKIOS_IOS27
+	uint64_t first_frame = 0;       /* (mach time) of this run's first frame */
+
+#endif
 	while (__atomic_load_n(&s->running, __ATOMIC_ACQUIRE) && failures < 5) {
 		ssize_t n;
 
@@ -2189,6 +2197,17 @@ worker(void *context)
 		if (!s->camera->front) {
 			uint32_t want = alt_for_zoom(s->alt, s->zoom);
 
+			/*
+			 * (2026-12-26) Not to the ultra wide in the first second of frames: the app starts at ZoomFactor 1 and sets its
+			 * own (2, the wide) only around the first frame. The ultra wide was started for nothing, then the wide again:
+			 * three sensor starts, ~7 s to a preview.
+			 */
+			if (first_frame == 0) {
+				first_frame = mach_absolute_time();
+			}
+			if (want == SENSOR_ULTRA && s->alt == 0 && ms_since(first_frame) < 1000) {
+				want = 0;
+			}
 			if (s->alt != 0 && f->sensor == s->alt && s->alt_asked != 0) {
 				say("the %s's first frame, %llu ms after it was asked for", alt_name(s->alt),
 				    (unsigned long long)ms_since(s->alt_asked));

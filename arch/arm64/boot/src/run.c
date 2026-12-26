@@ -166,6 +166,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	hc_requested = 0;
 	usb_left_to_kernel = 0;
 	for (const char *c = pi.cmdline; *c; c++) {
+		usb_left_to_kernel |= starts_with(c, "usb_apple=1") && (c == pi.cmdline || c[-1] == ' ') && (c[11] == 0 || c[11] == ' ');
 		usb_left_to_kernel |= starts_with(c, "usb=") && (c == pi.cmdline || c[-1] == ' ') && (c[4] == '1' || c[4] == '2') &&
 		    (c[5] == 0 || c[5] == ' ');
 		if (starts_with(c, "bootcpu=") && (c == pi.cmdline || c[-1] == ' ') && c[8] >= '0' && c[8] <= '7') {

@@ -390,7 +390,7 @@ redeem_image(void)
 	_title.text = _asksCode ? HTEXT(@"双重认证", @"Two-Factor Authentication") : HTEXT(@"登录 Apple 账户", @"Sign In to Apple Account");
 	_subtitle.attributedText = [[NSAttributedString alloc] initWithString:_asksCode
 	    ? HTEXT(@"请输入发送到你其他 Apple 设备的验证码。", @"Enter the verification code sent to your other Apple devices.")
-	    : HTEXT(@"输入你的 Apple 账户和密码以在 App Store 下载应用。", @"Enter your Apple Account and password to download apps from the App Store.") attributes:@{ NSParagraphStyleAttributeName: ps }];
+	    : HTEXT(@"下载应用还需要再登录一次。只需登录这一次。", @"Downloads need one more sign-in. You only have to do this once.") attributes:@{ NSParagraphStyleAttributeName: ps }];
 	_email.hidden = _password.hidden = _asksCode;
 	_line.hidden = _asksCode;
 	_code.hidden = !_asksCode;
@@ -532,7 +532,13 @@ redeem_image(void)
 		if (then != nil) {
 			[self.navigationController dismissViewControllerAnimated:YES completion:then];
 		} else {
-			[self.navigationController popViewControllerAnimated:YES];
+			/* (12-25: it closed without a word, and looked like a failure) */
+			if (self.navigationController.viewControllers.firstObject == self) {
+				[self dismissViewControllerAnimated:YES completion:nil];
+			} else {
+				[self.navigationController popViewControllerAnimated:YES];
+			}
+			hakios_alert(HTEXT(@"已登录", @"Signed In"), HTEXT(@"现在可以下载应用了。", @"You can download apps now."));
 		}
 	} else if ([answer hasPrefix:@"need2fa"]) {
 		_keptEmail = email;

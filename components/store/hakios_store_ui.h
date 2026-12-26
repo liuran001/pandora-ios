@@ -15,3 +15,6 @@ __attribute__((visibility("hidden"))) void hakios_installer_talk(NSString *reque
 /* hakios_account.m; the sign-in page, and THEN (or nil) once the owner has signed in on it */
 __attribute__((visibility("hidden"))) void hakios_account_install(void);
 __attribute__((visibility("hidden"))) void hakios_account_present_signin(void (^then)(void));
+
+/* hakios_key.m: the row for enrollment.snapshot on Apple's own account page */
+__attribute__((visibility("hidden"))) void hakios_key_install(void);

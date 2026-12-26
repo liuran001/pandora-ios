@@ -731,6 +731,34 @@ w_q_init(id self, SEL cmd, id data)
 	return q;
 }
 
+/*
+ * (12-25) The first appstored after a start often never answers the question for app updates ({TRUEPREDICATE}, asked by the
+ * account page before it draws anything: a minute of white, until Apple's own time limit). A second appstored answers in
+ * milliseconds. So the App Store hears "no updates" after 2 s, and an appstored still silent after 4 s is ended once
+ * (KICKSTORE: launchd starts it again, the queries reload by themselves). Never while one of our installs runs.
+ */
+static void
+restart_silent_appstored(void)
+{
+	static int once;
+	BOOL busy;
+
+	@synchronized (running) {
+		busy = running.count != 0;
+	}
+	if (busy || __sync_lock_test_and_set(&once, 1)) {
+		return;
+	}
+	say_get(@"appstored has not answered the updates query for 4 s: restarting it");
+	hakios_installer_talk(@"KICKSTORE", ^(NSString *answer) {
+		say_get(@"updates query: KICKSTORE: %@", answer);
+	}, ^(NSString *unreachable) {
+		if (unreachable != nil) {
+			say_get(@"updates query: KICKSTORE: installerd unreachable: %@", unreachable);
+		}
+	});
+}
+
 static void
 w_q_execute(id self, SEL cmd, id handler)
 {
@@ -750,7 +778,8 @@ w_q_execute(id self, SEL cmd, id handler)
 		void (^orig)(id, id) = handler;
 		id q = self;
 		NSString *text = query_text(q);
-		__block int answered = 0;
+		__block int answered = 0, came = 0;
+		BOOL updates = [text containsString:@"{TRUEPREDICATE}"];
 
 		if ([text containsString:@"storeItemID IN"] || [text containsString:@"bundleID IN"]) {
 			int added = 0;
@@ -769,15 +798,23 @@ w_q_execute(id self, SEL cmd, id handler)
 				return;
 			}
 			m = merge(@[], q, &added);
-			if (added > 0 && !__sync_lock_test_and_set(&answered, 1)) {
+			if ((added > 0 || updates) && !__sync_lock_test_and_set(&answered, 1)) {
 				orig(m, nil);
 			}
 		});
+		if (updates) {
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+				if (!came) {
+					restart_silent_appstored();
+				}
+			});
+		}
 		old_q_execute(self, cmd, ^(id apps, id error) {
 			NSArray *real = [apps isKindOfClass:NSArray.class] ? apps : @[];
 			int added = 0;
 			NSArray *m;
 
+			came = 1;
 			hook_observer(q);
 			objc_setAssociatedObject(q, &real_key, real, OBJC_ASSOCIATION_RETAIN);
 			m = merge(real, q, &added);
@@ -2494,9 +2531,14 @@ hakios_get_install(void)
 	if (!installed) {
 		_dyld_register_func_for_add_image(image_added);
 	}
-	if (apple_auth_active()) {
-		say_get(@"account: apple_auth active, leaving native AppStore Account button & PurchaseHistory untouched");
-	} else {
+	/*
+	 * (12-25, owner) Apple's own account button, page and sign-in, with one row of ours for the key file. Ours (the button's
+	 * cover and the account sheet) only with /hakios/share/own_account_page; the sign-in page of the download tools stays
+	 * for a GET that is answered "needlogin".
+	 */
+	if (access("/hakios/share/own_account_page", F_OK) == 0) {
 		hakios_account_install();
+	} else {
+		hakios_key_install();
 	}
 }

@@ -100,8 +100,8 @@ WARNING: Delta Force suspended my account instantly due to the unusual environme
 
 ## Not yet
 
-- Siri and Apple Intelligence.
-- USB to a computer while iOS runs.
+- Siri and Apple Intelligence. The look can be switched on (`siri_look=1`, off by default), without the features behind it.
+- A USB cable to a computer as with an iPhone: in the build, off, and not yet run on `pandora` (`usb_apple=1`).
 - Pedometer (step counting), NFC reader.
 - CarPlay, Touch ID.
 - Telephoto camera (`S5KJN5`) on Xiaomi 17 Pro (`pandora`).

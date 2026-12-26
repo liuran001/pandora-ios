@@ -134,9 +134,52 @@ and HTTP routing; these paths have not run on a phone.
 
 ## 2026-12-25
 
+- **Siri answers**, by voice, in English and Chinese. By jiuyan660. It needs a new system image (the voices are in it) and
+  `external/redwood/build.sh`. Your requests go to Apple as on an iPhone, and Siri proves itself to Apple's servers with a
+  made-up device: **what Apple makes of that for your Apple Account is not known; leave Siri off if you do not want the risk.**
+- Settings > Apps opens, Screen Time records the use of apps again (on by default, `ENABLE_SCREENTIME=0` leaves it out), and the
+  Maps widget draws its map. Also by jiuyan660.
 - **The call page opens again.** Since the merge of 12-24 it crashed as soon as a call started, and the call could not be ended on
   the screen. Please update if you built `main` since then.
 - **Screenshots have their preview and Markup.** The app that shows them had no access to the GPU and stopped at once.
+- **A computer sees the phone over the cable** (Xiaomi 17 Pro Max), as it does an iPhone: pairing, iTunes, Finder, 3uTools. By
+  jiuyan660. It starts by itself; the boot argument `usb=0` switches it off, and the loader's live log over USB is there only then.
+- The battery's level comes from its own gauge on the Xiaomi 17 Pro Max. By lakemonth.
+- Fast charging and wireless charging readings, off by default (`soccp=2`), also by lakemonth. **It sets charging voltages and
+  currents and has been tried on one phone only: use it at your own risk.** Without it nothing is written to the charger.
+- Settings: tap HyperOS to restart straight into HyperOS, without the boot menu. By jiuyan660.
+- An Android app (source) with a "Switch to iOS" button for HyperOS, also by jiuyan660
+- **Please update if you built `main` on 12-25 after Siri was added:** those builds lack ten parts, among them calls, sound tuning,
+  motion and App Store downloads. The build script had lost their lines; a check now catches that
+- **The App Store has Apple's own account page and sign-in**, with your initials on the button. A new row there, Decryption Key,
+  adds, replaces or resets `enrollment.snapshot` on the phone, without a new build
+- Downloads still use a separate sign-in: the window asks once, and now says why. One sign-in for both is being worked on
+- The App Store's account page no longer stays white for a minute at a normal start, and apps you got before show the cloud icon
+- The phone can make its own sign-in codes: a wrong path kept them from ever being asked for. Please read the warning in the
+  Apple ID guide before signing in
+
+## 2026-12-26
+
+- Camera: each preview picture is copied out of the GPU's memory much faster (11 ms to 1 ms for the self-test's picture on a Xiaomi
+  17 Pro Max): the memory is mapped cached now. The camera service also takes an emptied picture handler from iOS instead of
+  calling it. Both found by lakemonth.
+- Wi-Fi: up to 128 networks of a scan are kept instead of 32. In crowded places the list was full at every scan and the weakest
+  networks, mostly 5 GHz ones, were left out. Each channel is now listened to for two beacons instead of one, so a scan
+  takes a few seconds longer (#32).
+- The Home Screen no longer restarts by itself on some starts: the saved device settings were thrown away whenever the loader had
+  picked another memory address
+- New option, off by default: `siri_look=1` (build with `BOOT_ARGS_EXTRA="siri_look=1"`) gives Siri iOS 27's own Apple Intelligence
+  look: the light around the screen, the new icon in Settings and the new Siri page. **It is the look only.** Siri answers as
+  before; rewriting, summaries and the smarter Siri do not work, because Apple's models are locked and do not open on this phone.
+  Leave the switches on that page alone: they are Apple's own and could start Apple's sign-up with your Apple ID.
+- Wi-Fi: some routers make the Wi-Fi chip announce a block-ack session right after the phone joins. The driver took that notice for
+  an error and Wi-Fi went down. It is accepted now. Found and fixed by lakemonth.
+- Camera: videos are saved again. Camera asked for HEVC, which here is Apple's software encoder: its first picture came seconds
+  after the recording began, and the file was never finished. Videos are now H.264, by the encoder screen recording uses.
+  The file `/private/var/tmp/camera-hevc` turns this off.
+- Camera opens much faster
+- Camera videos play from start to end
+- Photos show the same area as the preview
 
 ## 2026-12-24
 

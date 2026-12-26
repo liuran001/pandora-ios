@@ -1255,6 +1255,57 @@ static int clear_model(void)
 	return 0;
 }
 
+/*
+ * KEYSTATUS / KEYSET BASE64 / KEYRESET (12-25): the key file made on the owner's Mac, from the App Store's account page. A new one, or
+ * none, ends the model made from the old one; the file replaced is kept beside it as enrollment.snapshot.old. Never logged.
+ */
+static void key_request(int s, char *line)
+{
+	NSFileManager *fm = NSFileManager.defaultManager;
+	NSString *old = [ENROLLMENT stringByAppendingString:@".old"];
+	struct stat st;
+
+	if (strcmp(line, "KEYSTATUS") == 0) {
+		if (stat(ENROLLMENT.fileSystemRepresentation, &st) == 0 && st.st_size > 0) dprintf(s, "done present %ld\n", (long)st.st_mtime);
+		else dprintf(s, "done absent\n");
+		return;
+	}
+	NSData *key = nil;
+	if (strncmp(line, "KEYSET ", 7) == 0) {
+		key = [[NSData alloc] initWithBase64EncodedString:@(line + 7) options:0];
+		memset(line, 0, strlen(line));
+		if (key.length < 64) {
+			dprintf(s, "error That is not a key file\n");
+			return;
+		}
+	}
+	(void)mkdir("/var/hakios", 0755);
+	if (stat(ENROLLMENT.fileSystemRepresentation, &st) == 0 && st.st_size > 0 && rename(ENROLLMENT.fileSystemRepresentation, old.fileSystemRepresentation) != 0) {
+		dprintf(s, "error Could not put the old key aside: %s\n", strerror(errno));
+		return;
+	}
+	if (key != nil) {
+		int fd = open(ENROLLMENT.fileSystemRepresentation, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+		BOOL ok = fd >= 0 && write(fd, key.bytes, key.length) == (ssize_t)key.length && fsync(fd) == 0;
+
+		if (fd >= 0) close(fd);
+		if (!ok) {
+			(void)rename(old.fileSystemRepresentation, ENROLLMENT.fileSystemRepresentation);
+			dprintf(s, "error Could not write the key\n");
+			return;
+		}
+	}
+	if (key == nil) {
+		/* (an empty file, not none: a key that came with the image is put in place only where there is no file) */
+		int fd = open(ENROLLMENT.fileSystemRepresentation, O_WRONLY | O_CREAT | O_NOFOLLOW, 0600);
+
+		if (fd >= 0) close(fd);
+	}
+	[fm removeItemAtPath:MODEL_DIR error:nil];
+	say("decryption key %s", key != nil ? "placed" : "reset");
+	dprintf(s, "done\n");
+}
+
 /* run a tool with periodic progress heartbeats so UI never looks frozen; when RESULT (may be nil) appears is said in the log */
 static int run_with_progress(NSArray<NSString *> *args, NSString *logFile, NSString *tmpdir,
     int pStart, int pEnd, const char *label, NSString *result, NSString **output)
@@ -1399,9 +1450,9 @@ static int get_app(NSString *bid, long long size)
 
 	/* 2. the decryption model, the first time (from the Mac's enrollment snapshot and this IPA) */
 	if (!have_model()) {
-		if (![fm fileExistsAtPath:ENROLLMENT]) {
+		if ([[fm attributesOfItemAtPath:ENROLLMENT error:nil] fileSize] == 0) {
 			printf("error %s\n", HTEXTC("尚无解密模型：未找到 Mac 导出的 enrollment.snapshot 凭证文件",
-			    "Cannot decrypt apps yet: enrollment.snapshot, made on a Mac, was not found"));
+			    "Cannot decrypt apps yet: add enrollment.snapshot, made on a Mac, on the App Store's account page"));
 			[fm removeItemAtPath:dir error:nil];
 			return 1;
 		}
@@ -1717,6 +1768,9 @@ static void serve_one(int s, int peer)
 		int k = kick_appstored();
 		say("KICKSTORE: appstored ended (%d)", k);
 		dprintf(s, "done %d\n", k);
+		return;
+	} else if (strcmp(line, "KEYSTATUS") == 0 || strcmp(line, "KEYRESET") == 0 || strncmp(line, "KEYSET ", 7) == 0) {
+		key_request(s, line);
 		return;
 	} else if (strcmp(line, "ACCOUNT") == 0) {
 		argv[1] = "account";

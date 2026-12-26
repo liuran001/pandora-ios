@@ -51,8 +51,11 @@
 #import <dlfcn.h>
 #include <fcntl.h>
 #include <mach/mach.h>
+#include <spawn.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+extern char **environ;
 
 extern kern_return_t bootstrap_look_up(mach_port_t bp, const char *service_name, mach_port_t *sp);
 
@@ -65,6 +68,7 @@ extern kern_return_t bootstrap_look_up(mach_port_t bp, const char *service_name,
 #define CARD_TAG 0x7EA5                                          // holds both rows
 #define CHEVRON_TAG 0x7EA6
 #define PORT_ICON @"/hakios/share/port-icon/github@3x.png"       // (darwin/userland/port-icon)
+#define HYPEROS_ICON  @"/hakios/share/port-icon/hyperos@3x.png"   // the row that restarts into HyperOS (a symbol without it)
 #define PORT_URL  @"https://github.com/liuran001/pandora-ios"
 // a row of Apple's, measured in a screenshot of iOS 27.0's Settings (points)
 #define ICON_X 18
@@ -445,6 +449,7 @@ static __weak UINavigationController *modal_nav;                 // only if no n
 @interface HKTweaksTarget : NSObject
 + (void)open:(UIControl *)sender;
 + (void)openPort:(UIControl *)sender;
++ (void)switchToHyperOS:(UIControl *)sender;
 + (void)present:(UIViewController *)list over:(UIViewController *)host sender:(UIView *)sender;
 + (void)close:(id)sender;
 @end
@@ -500,6 +505,34 @@ static __weak UINavigationController *modal_nav;                 // only if no n
 + (void)openPort:(UIControl *)sender
 {
 	[UIApplication.sharedApplication openURL:[NSURL URLWithString:PORT_URL] options:@{} completionHandler:nil];
+}
+
++ (void)switchToHyperOS:(UIControl *)sender
+{
+	UIViewController *host = owner_of(sender);
+	UIViewController *top = host ?: sender.window.rootViewController;
+	while (top.presentedViewController != nil) {
+		top = top.presentedViewController;
+	}
+	if (top == nil) {
+		return;
+	}
+	BOOL zh = [NSLocale.preferredLanguages.firstObject hasPrefix:@"zh"];
+	UIAlertController *ac = [UIAlertController
+	    alertControllerWithTitle:zh ? @"切换到澎湃 OS？" : @"Switch to HyperOS?"
+	                     message:zh ? @"手机将立即重启并直接进入澎湃 OS。" : @"Your phone will restart now."
+	              preferredStyle:UIAlertControllerStyleAlert];
+	[ac addAction:[UIAlertAction actionWithTitle:zh ? @"取消" : @"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+	[ac addAction:[UIAlertAction actionWithTitle:zh ? @"重新启动" : @"Restart"
+	                                       style:UIAlertActionStyleDestructive
+	                                     handler:^(UIAlertAction *action) {
+		(void)action;
+		pid_t pid = 0;
+		char *argv[] = { "/hakios/bin/hakios-reboot-hyperos", NULL };
+		int rc = posix_spawn(&pid, argv[0], NULL, NULL, argv, environ);
+		say(@"switchToHyperOS: spawn %s rc=%d pid=%d", argv[0], rc, (int)pid);
+	}]];
+	[top presentViewController:ac animated:YES completion:nil];
 }
 
 // the fallback (no stack above the root list, SwiftUI's class unknown, push refused or undone): a sheet with a plain stack
@@ -608,6 +641,7 @@ make_row(NSString *title, UIImage *icon, SEL action)
 	c.contentInsets = NSDirectionalEdgeInsetsMake(10, ICON_X, 10, 40);
 	b.configuration = c;
 	b.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeading;
+	b.tintAdjustmentMode = UIViewTintAdjustmentModeNormal;       // (the titles stay black behind an alert)
 	UIImageView *chev = [[UIImageView alloc] initWithImage:chevron()];
 	chev.tintColor = UIColor.tertiaryLabelColor;
 	chev.userInteractionEnabled = NO;
@@ -617,10 +651,34 @@ make_row(NSString *title, UIImage *icon, SEL action)
 	return b;
 }
 
-// one section of the list, as Apple's: rounded, its rows below each other with a line between them
+static UIImage *
+hyperos_icon(void)
+{
+	UIImage *img = [UIImage imageWithContentsOfFile:HYPEROS_ICON];
+	if (img != nil) {
+		return icon_sized(img);
+	}
+	UIImage *base = [UIImage systemImageNamed:@"arrow.triangle.2.circlepath"];
+	if (base == nil) {
+		base = [UIImage systemImageNamed:@"power"];
+	}
+	return [[[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(ICON_PT, ICON_PT)]
+	    imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+		(void)ctx;
+		[[UIColor systemBlueColor] setFill];
+		[[UIBezierPath bezierPathWithRoundedRect:CGRectMake(0, 0, ICON_PT, ICON_PT) cornerRadius:6.5] fill];
+		if (base != nil) {
+			UIImage *white = [base imageWithTintColor:UIColor.whiteColor renderingMode:UIImageRenderingModeAlwaysOriginal];
+			CGFloat pad = 5.0;
+			[white drawInRect:CGRectMake(pad, pad, ICON_PT - pad * 2, ICON_PT - pad * 2)];
+		}
+	}];
+}
+
+// one section of the list, as Apple's: rounded, its rows below each other with lines between them
 @interface HKRowsCard : UIView
 @property (nonatomic, strong) NSArray<UIButton *> *rows;
-@property (nonatomic, strong) UIView *line;
+@property (nonatomic, strong) NSArray<UIView *> *lines;
 @end
 
 @implementation HKRowsCard
@@ -636,7 +694,9 @@ make_row(NSString *title, UIImage *icon, SEL action)
 		chev.frame = CGRectMake(rtl ? CHEVRON_END - cs.width : w - CHEVRON_END, (h - cs.height) / 2, cs.width, cs.height);
 		y += h;
 	}
-	self.line.frame = CGRectMake(rtl ? LINE_END : TITLE_X, h - 1, w - TITLE_X - LINE_END, 1);
+	for (NSUInteger i = 0; i < self.lines.count; i++) {
+		self.lines[i].frame = CGRectMake(rtl ? LINE_END : TITLE_X, h * (CGFloat)(i + 1) - 1, w - TITLE_X - LINE_END, 1);
+	}
 }
 @end
 
@@ -649,14 +709,23 @@ make_card(void)
 	card.layer.cornerRadius = ROW_RADIUS;
 	card.layer.cornerCurve = @"continuous";                      // (kCACornerCurveContinuous, without QuartzCore)
 	card.clipsToBounds = YES;
-	card.rows = @[ make_row(@"Tweaks", row_icon(), @selector(open:)), make_row(@"GitHub", port_icon(), @selector(openPort:)) ];
+	card.rows = @[
+		make_row(@"Tweaks", row_icon(), @selector(open:)),
+		make_row(@"HyperOS", hyperos_icon(), @selector(switchToHyperOS:)),
+		make_row(@"GitHub", port_icon(), @selector(openPort:)),
+	];
 	for (UIButton *row in card.rows) {
 		[card addSubview:row];
 	}
-	card.line = [UIView new];
-	card.line.backgroundColor = UIColor.separatorColor;
-	card.line.userInteractionEnabled = NO;
-	[card addSubview:card.line];
+	NSMutableArray<UIView *> *lines = [NSMutableArray array];
+	for (NSUInteger i = 1; i < card.rows.count; i++) {
+		UIView *ln = [UIView new];
+		ln.backgroundColor = UIColor.separatorColor;
+		ln.userInteractionEnabled = NO;
+		[card addSubview:ln];
+		[lines addObject:ln];
+	}
+	card.lines = lines;
 	return card;
 }
 

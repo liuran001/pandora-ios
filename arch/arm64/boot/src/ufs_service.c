@@ -420,9 +420,37 @@ block_poll(void)
 				flush_dcache((uint64_t)(uintptr_t)block_buffer, (uint64_t)(uintptr_t)block_buffer + bytes);
 			}
 		} else if (op == BLOCK_OP_WRITE) {
-			if ((block_part_kept[part].flags & BLOCK_PART_RAW_GPT) || block_write_part < 0 ||
-			    part != (uint32_t)block_write_part || lba < BLOCK_WRITE_FIRST) {
-				/* not darwin, or not past what the build writes from the computer: never */
+			/*
+			 * Strictly whitelisted single-block one-time wish ("IOSHNEXTand" at 95 MiB in the menu's
+			 * 96 MiB boot_a/boot_b partition) so iOS can reboot directly to HyperOS without touching
+			 * HyperOS's boot slot or any GPT table.
+			 */
+			int wish_ok = 0;
+			if (!(block_part_kept[part].flags & (BLOCK_PART_RAW_GPT | BLOCK_PART_UNIT | BLOCK_PART_DSU)) &&
+			    block_part_kept[part].block_size == 4096 && count == 1 && bytes == 4096 &&
+			    lba == ((95ULL << 20) / 4096) && block_part_kept[part].blocks == ((96ULL << 20) / 4096)) {
+				static uint8_t hdr_blk[4096] __attribute__((aligned(4096)));
+
+				flush_dcache((uint64_t)(uintptr_t)block_buffer, (uint64_t)(uintptr_t)block_buffer + bytes);
+				if (memcmp(block_buffer, "IOSHNEXTand", 11) == 0) {
+					int zero_tail = 1;
+
+					for (unsigned zi = 11; zi < 4096; zi++) {
+						if (block_buffer[zi] != 0) {
+							zero_tail = 0;
+							break;
+						}
+					}
+					if (zero_tail &&
+					    !EFI_ERROR(bio->read_blocks(bio, bio->media->media_id, (8ULL << 20) / 4096, 4096, hdr_blk)) &&
+					    memcmp(hdr_blk, "IOSHBOOT", 8) == 0) {
+						wish_ok = 1;
+					}
+				}
+			}
+			if (!wish_ok && ((block_part_kept[part].flags & BLOCK_PART_RAW_GPT) || block_write_part < 0 ||
+			    part != (uint32_t)block_write_part || lba < BLOCK_WRITE_FIRST)) {
+				/* not darwin (nor the single 95 MiB menu wish block), or before darwin's writable tail: never */
 				if (block_writes_refused++ < 8) {
 					print("ufs: a write of %d blocks from %d of partition %d: REFUSED\n", count, lba, part);
 				}

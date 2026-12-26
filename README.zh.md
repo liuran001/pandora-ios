@@ -92,8 +92,8 @@ Metal 经由 metal2vulkan，OpenGL ES 经由 zink。以下四款游戏都能以�
 
 ## 尚未支持
 
-- Siri 和 Apple 智能。
-- iOS 运行时通过 USB 连接电脑。
+- Siri 和 Apple 智能。外观可以用 `siri_look=1` 打开（默认关闭），但背后的功能没有。
+- 像 iPhone 那样用 USB 线连接电脑：代码已在构建里，默认关闭，尚未在 `pandora` 上跑过（`usb_apple=1`）。
 - 计步器、NFC 读卡器。
 - CarPlay、触控 ID。
 - 小米 17 Pro（`pandora`）的长焦摄像头（`S5KJN5`）。

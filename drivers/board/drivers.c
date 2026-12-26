@@ -185,6 +185,10 @@ hakios_drivers_init(void)
 	hakios_soccp_battery_init();  /* boot-arg soccp=N: an SM8850's battery and charger as their own processor tells them */
 	hakios_usb_console_init();    /* boot-arg usb=1: the log over the USB cable, to a computer (needs soccp=N) */
 	hakios_idle_probe_init();     /* boot-arg idle_probe=N: what each thing left on costs, measured with the screen off (needs soccp=2 gauge=1) */
+	hakios_usbmux_init();         /* boot-arg usb_apple=1: the SM8850's USB as an iPhone's (0x05AC:0x12A8), /dev/hakios-usbmux */
+	if (hakios_board_named("popsicle")) {
+		hakios_soccp_init();  /* boot-arg soccp=N: popsicle's charger processor (pandora's is soccp_battery.c) */
+	}
 	if (CONFIG_CAMERA_SM7325) {
 		hakios_camera_init();  /* boot-arg cam=N: the cameras */
 	}

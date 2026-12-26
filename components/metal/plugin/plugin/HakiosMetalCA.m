@@ -2292,7 +2292,8 @@ hm_m2v_missing(const char *class, const char *selector)
  * Photos and Files. metal_not=ScreenshotServicesService undoes. */
 /* (2026-12-23) com.apple.MapKit.SnapshotService: draws the still maps of other programs (Weather's air quality tile), and
  * without a device each asks for ever (run hot1). Not yet seen to draw. metal_not=com.apple.MapKit.SnapshotService undoes. */
-#define HM_SHOWN        "cameracaptured,PosterBoard,faceunlockd,Preferences,AppStore,Maps,com.apple.WebKit.GPU,MediaRemoteUI,Weather,"        "ScreenshotServicesService,MarkupPrivateExtension,com.apple.MapKit.SnapshotService," HM_POSTERS
+/* (2026-12-26) IntelligentLight: draws the light around the screen while Siri listens (siri_look=1). */
+#define HM_SHOWN        "cameracaptured,PosterBoard,faceunlockd,Preferences,AppStore,Maps,com.apple.WebKit.GPU,MediaRemoteUI,Weather,"        "IntelligentLight,ScreenshotServicesService,MarkupPrivateExtension,com.apple.MapKit.SnapshotService," HM_POSTERS
 
 /*
  * (2026-11-28, wallpaper) The processes whose Metal no-copy buffers (newBufferWithBytesNoCopy) Turnip imports as they are,
@@ -3323,6 +3324,42 @@ hm_own_cache_dir(const char *dir)
 				}
 				class_replaceMethod(nb, @selector(targetDeviceInfo),
 				    imp_implementationWithBlock(^const struct MTLTargetDeviceArch *(id me) { (void)me; return &target; }), "^v16@0:8");
+				/* (2026-12-26) MapKit.SnapshotService renders offscreen BGRA8Unorm_sRGB map snapshots into textures
+				 * created with MTLTextureUsageShaderRead only; metal2vulkan strictly refuses Refused(AttachmentUsage)
+				 * without MTLTextureUsageRenderTarget, leaving Home Screen Maps widgets black. */
+				if (strcmp(getprogname(), "com.apple.MapKit.SnapshotService") == 0) {
+					MTLTextureDescriptor *(^ensureRT)(MTLTextureDescriptor *) = ^MTLTextureDescriptor *(MTLTextureDescriptor *d) {
+						if (d == nil) return d;
+						NSUInteger fmt = (NSUInteger)d.pixelFormat;
+						BOOL color = (fmt == 70 || fmt == 71 || fmt == 80 || fmt == 81 ||
+							      fmt == 90 || fmt == 92 || fmt == 115 ||
+							      (fmt >= 552 && fmt <= 555));
+						MTLTextureUsage u = d.usage;
+						if (color && u != MTLTextureUsageUnknown && !(u & MTLTextureUsageRenderTarget)) {
+							MTLTextureDescriptor *c = [[d copy] autorelease];
+							c.usage = u | MTLTextureUsageRenderTarget;
+							return c;
+						}
+						return d;
+					};
+					SEL s1 = @selector(newTextureWithDescriptor:);
+					Method m1 = class_getInstanceMethod(nb, s1);
+					if (m1 != NULL) {
+						id (*orig1)(id, SEL, MTLTextureDescriptor *) = (id (*)(id, SEL, MTLTextureDescriptor *))method_getImplementation(m1);
+						method_setImplementation(m1, imp_implementationWithBlock(^id(id me, MTLTextureDescriptor *d) {
+							return orig1(me, s1, ensureRT(d));
+						}));
+					}
+					SEL s2 = @selector(newTextureWithDescriptor:iosurface:plane:);
+					Method m2 = class_getInstanceMethod(nb, s2);
+					if (m2 != NULL) {
+						id (*orig2)(id, SEL, MTLTextureDescriptor *, IOSurfaceRef, NSUInteger) =
+						    (id (*)(id, SEL, MTLTextureDescriptor *, IOSurfaceRef, NSUInteger))method_getImplementation(m2);
+						method_setImplementation(m2, imp_implementationWithBlock(^id(id me, MTLTextureDescriptor *d, IOSurfaceRef surf, NSUInteger plane) {
+							return orig2(me, s2, ensureRT(d), surf, plane);
+						}));
+					}
+				}
 			}
 			/* what it did, every 5 s: commits, passes, draws, refusals; the textures and the surfaces imported */
 			dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
