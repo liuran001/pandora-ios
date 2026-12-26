@@ -123,6 +123,7 @@ and patched there; none of their code is kept here, except our patch files, whic
 | [hackios-xnu-kernel](https://github.com/iola1999/hackios-xnu-kernel) (iola1999, 8df78e8) | APSL-2.0 | `delay_spin_us`; `fs/apfs/apfs_device.h`; `drivers/board/frame_core.h`, `swap_core.h` |
 | [hackios-xnu-userland](https://github.com/iola1999/hackios-xnu-userland) (iola1999, 6467195: tools/mesa/rebase-26/0038) | MIT (Mesa's code) | `external/turnip/mesa-gen8-pvtmem.patch` |
 | [onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos) (yzddmr6: userland/metal/mesa/0010, 0007, 0008) and [iDroid](https://github.com/tiann/iDroid) (tiann, 9e0267c) | MIT (Mesa's code) | `external/turnip/mesa-submit-failures.patch`, `mesa-compositor-passes.patch` |
+| [hackios-xnu-userland](https://github.com/iola1999/hackios-xnu-userland) (iola1999, e221e51: tools/mesa/rebase-26/0041 to 0047 and their test; from onepluspad-2pro-macos) | MIT (Mesa's code) | `external/turnip/mesa-ir3-fixes.patch`, `test/ir3_fixes.c` |
 | UniXNU-wuji (K1ym, 20c579f) | none found | The idea of `gpu_tlbva` (no code): `drivers/board/adreno_gen8.c` |
 | hakios-thyme (printlndarling, 9534cf1) | none found | The idea of `clock_still` (no code): `components/homescreen/sb_homescreen.m` |
 | DannerTomas's port to the Xiaomi 17 Pro Max, "byron" (its patch 0019) | as HakiOS | `bl_smooth`: `drivers/board/backlight_core.h`, `backlight.c` |
