@@ -1,0 +1,2480 @@
+What is ours of metal2vulkan, over 2d78d33a with metal2vulkan-2d78-idroid.patch (tests left out):
+  - what was ours in metal2vulkan-13d88d6e.patch: a pipeline cache file per process, linked pipelines kept, waits with a limit and what a
+    stuck queue waits for, a refused command buffer's place in its queue given back, read-only host memory, the bridge's calls (hakios_*, phase1_*)
+  - a pipeline's reflection never refused for one argument's type; a pass draws into every texture whose image takes an attachment,
+    whatever its usage says (metal2vulkan itself: only into a plain colour texture)
+  - ordered input attachments first only with M2V_ORDERED_INPUT=1 (boot-arg m2v_ordered=1); iDroid takes them always
+  - of metal2vulkan's own later commits (by its author): accb55a93 296dcff39
+
+diff --git a/crates/metal2vulkan-runtime/src/adreno_compat.rs b/crates/metal2vulkan-runtime/src/adreno_compat.rs
+new file mode 100644
+index 000000000..2add748a5
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/adreno_compat.rs
+@@ -0,0 +1,133 @@
++//! AdrenoMetal's bridge API (UniXNU/AdrenoMetal bfb49d4, its `bridge/patches/0001`-`0014`), on this
++//! runtime: the methods its bridge calls, each answering as those patches answer with their
++//! optional work off.
++//!
++//! The patches (observation counters, pass fusion, in-pass feedback, CPU profiler, IOSurface seed
++//! tracking of imported textures, wired memory reclaim, compact descriptor pools) were written
++//! against upstream 0c9db497; this runtime is upstream 13d88d6e with iDroid's series, whose own
++//! render pass, in-place host memory and memory work replaces most of theirs. What is answered:
++//!
++//! - every observation snapshot is empty (`None`, zeros, no rows): the patches gave them only under
++//!   their own diagnostics switches (`SHENG_PHASE1_OBS`, `METAL2VULKAN_CPU_PROF=1`);
++//! - the Turnip hooks are taken and never called: they name entry points of UniXNU's own Turnip,
++//!   which ours does not export;
++//! - a surface seed is taken and not used: an imported IOSurface texture is in place on a
++//!   unified-memory device here (`texture::Laid::HostMemory`), with no upload to skip;
++//! - [`Device::release_kept_memory`] releases nothing, as the patch does without
++//!   `METAL2VULKAN_TRIM_RESERVES=1` (its default).
++
++use std::ffi::c_void;
++
++use crate::{Buffer, CommandBuffer, Counters, Device, Texture};
++
++impl Counters {
++    /// AdrenoMetal's phase-1 observation snapshot: none here.
++    pub fn phase1_snapshot(&self) -> Option<[u64; 63]> {
++        None
++    }
++
++    /// AdrenoMetal's pass fusion snapshot: none here.
++    pub fn phase1_pf_snapshot(&self) -> Option<[u64; 12]> {
++        None
++    }
++
++    /// AdrenoMetal's pass fusion execution counters: all zero (no fusion here).
++    pub fn phase1_pf_exec_snapshot(&self) -> [u64; 10] {
++        [0; 10]
++    }
++
++    /// AdrenoMetal's M4.7 counters: all zero.
++    pub fn phase1_m47_stats(&self) -> [u64; 6] {
++        [0; 6]
++    }
++
++    /// AdrenoMetal's IC3 rows: none.
++    pub fn phase1_ic3_detail(&self) -> Vec<[u64; 18]> {
++        Vec::new()
++    }
++
++    /// AdrenoMetal's imported-memory snapshot: none here.
++    pub fn phase1_im_snapshot(&self) -> Option<[u64; 64]> {
++        None
++    }
++
++    /// AdrenoMetal's imported-memory top rows: none.
++    pub fn phase1_im_top16(&self) -> Vec<[u64; 16]> {
++        Vec::new()
++    }
++
++    /// AdrenoMetal's runtime extras: zero.
++    pub fn phase1_runtime_extras(&self) -> [u64; 2] {
++        [0; 2]
++    }
++
++    /// AdrenoMetal's Darwin submit manifest switch: no manifest here.
++    pub fn set_darwin_submit_manifest(&self, _enabled: bool) {}
++
++    /// AdrenoMetal's Turnip pass tag and submit sequence hooks: taken, never called.
++    ///
++    /// # Safety
++    ///
++    /// None needed here: nothing is called.
++    pub unsafe fn set_phase1_turnip_hooks(
++        &self,
++        _set_pass_tag: Option<unsafe extern "C" fn(*const c_void)>,
++        _set_submit_seq: Option<unsafe extern "C" fn(u64)>,
++    ) {
++    }
++
++    /// AdrenoMetal's Turnip don't-care store hook: taken, never called.
++    ///
++    /// # Safety
++    ///
++    /// None needed here: nothing is called.
++    pub unsafe fn set_turnip_store_dontcare_hook(
++        &self,
++        _hook: Option<unsafe extern "C" fn(*mut c_void, u32, bool, bool)>,
++    ) {
++    }
++
++    /// AdrenoMetal's Turnip surface generation hook: taken, never called.
++    ///
++    /// # Safety
++    ///
++    /// None needed here: nothing is called.
++    pub unsafe fn set_turnip_surface_gen_hook(&self, _hook: Option<unsafe extern "C" fn(u64) -> u64>) {}
++}
++
++impl CommandBuffer {
++    /// AdrenoMetal's per-command-buffer CPU profile: none here.
++    pub fn cpu_prof_snapshot(&self) -> Option<[u64; 24]> {
++        None
++    }
++
++    /// AdrenoMetal's scene and frame tags for its observation: not kept.
++    pub fn set_obs5_context(&self, _scene_id: u32, _frame_id: u32) {}
++}
++
++impl Device {
++    /// AdrenoMetal's wired memory reclaim: nothing released (its patch's default, without
++    /// `METAL2VULKAN_TRIM_RESERVES=1`). Answers the allocations marked for release: 0.
++    pub fn release_kept_memory(&self) -> usize {
++        0
++    }
++}
++
++impl Buffer {
++    /// AdrenoMetal's live IOSurface seed source for an imported buffer: not used here.
++    ///
++    /// # Safety
++    ///
++    /// None needed here: `seed_fn` is never called.
++    pub unsafe fn set_surface_seed_source(
++        &self,
++        _seed_fn: unsafe extern "C" fn(*const c_void) -> u32,
++        _context: *const c_void,
++    ) {
++    }
++}
++
++impl Texture {
++    /// AdrenoMetal's IOSurface seed of a texture over an imported buffer: not used here.
++    pub fn set_surface_seed(&self, _seed: u32) {}
++}
+diff --git a/crates/metal2vulkan-runtime/src/blit.rs b/crates/metal2vulkan-runtime/src/blit.rs
+index aefebda8a..3d1288d38 100644
+--- a/crates/metal2vulkan-runtime/src/blit.rs
++++ b/crates/metal2vulkan-runtime/src/blit.rs
+@@ -296,6 +296,9 @@ impl BlitCommandEncoder {
+             self.building().invalid_resource();
+             return Ok(());
+         }
++        if destination.is_over_read_only_buffer() {
++            return Err(Error::Refused(Refusal::ReadOnlyBuffer));
++        }
+         // A texture buffer's texels are its buffer's bytes: the copy is one of a buffer's bytes.
+         let (source_texels, destination_texels) =
+             (source.texel_buffer(), destination.texel_buffer());
+@@ -876,6 +879,9 @@ impl BlitCommandEncoder {
+         if !source.is_of(core) || !destination.is_of(core) {
+             return Err(Error::Refused(Refusal::OtherDevice));
+         }
++        if destination.is_read_only() {
++            return Err(Error::Refused(Refusal::ReadOnlyBuffer));
++        }
+         // A Managed buffer's GPU side is its device copy, where it has one.
+         let span = |buffer: &Buffer| {
+             let (buffer_of, base) = buffer.device_range();
+@@ -1001,6 +1007,11 @@ impl BlitCommandEncoder {
+             self.building().invalid_resource();
+             return Ok(());
+         }
++        if (!into_image && buffer.is_read_only())
++            || (into_image && texture.is_over_read_only_buffer())
++        {
++            return Err(Error::Refused(Refusal::ReadOnlyBuffer));
++        }
+         // A texture buffer's texels are its buffer's bytes: the copy is one between two buffers.
+         if let Some(texels) = texture.texel_buffer() {
+             return self.texel_copy(texture, texels, (at, size), buffer, layout, way);
+@@ -1260,6 +1271,9 @@ impl BlitCommandEncoder {
+         if !buffer.is_of(&self.core) {
+             return Err(Error::Refused(Refusal::OtherDevice));
+         }
++        if buffer.is_read_only() {
++            return Err(Error::Refused(Refusal::ReadOnlyBuffer));
++        }
+         let (vk_buffer, base) = buffer.device_range();
+         let (offset, end) = fill_range(base, buffer.length(), range)?;
+         let source = crate::fill::zeros_for(&self.core, offset, end)?;
+@@ -1556,6 +1570,9 @@ impl BlitCommandEncoder {
+         if !texture.is_of(core) {
+             return Err(Error::Refused(Refusal::OtherDevice));
+         }
++        if texture.is_over_read_only_buffer() {
++            return Err(Error::Refused(Refusal::ReadOnlyBuffer));
++        }
+         let d = *texture.descriptor();
+         let pixel_format = d.pixel_format;
+         if d.mipmap_level_count < 2 {
+diff --git a/crates/metal2vulkan-runtime/src/buffer.rs b/crates/metal2vulkan-runtime/src/buffer.rs
+index f5b4b9c42..161166e2b 100644
+--- a/crates/metal2vulkan-runtime/src/buffer.rs
++++ b/crates/metal2vulkan-runtime/src/buffer.rs
+@@ -306,6 +306,9 @@ impl Device {
+     ) -> Result<Buffer, Error> {
+         check_length(length)?;
+         let block = self.core().placed(block, offset, length)?;
++        if block.memory.read_only && zero_from.is_some_and(|from| from < length) {
++            return Err(Error::Refused(Refusal::ReadOnlyBuffer));
++        }
+         // A block the host does not map (Private, or an imported dma-buf) is zeroed by a GPU fill.
+         if block.memory.mapping.is_none() && zero_from.is_some_and(|from| from < length) {
+             crate::command::not_in_scheduled_handler()?;
+@@ -521,6 +524,9 @@ impl Device {
+         }
+         let (block, offset) = bytes;
+         let block = self.core().placed(block, offset, length)?;
++        if block.memory.read_only {
++            return Err(Error::Refused(Refusal::ReadOnlyBuffer));
++        }
+         if block.memory.class == MemoryClass::Private {
+             return Err(Error::Refused(Refusal::ManagedBlockPrivate {
+                 block: block.memory.id,
+@@ -602,6 +608,9 @@ impl Device {
+                 length,
+                 block_len,
+             }))?;
++        if block.memory.read_only && length > 0 {
++            return Err(Error::Refused(Refusal::ReadOnlyBuffer));
++        }
+         if block.memory.class != MemoryClass::Private {
+             return Err(Error::Refused(Refusal::ZeroRangeShared {
+                 block: block.memory.id,
+@@ -828,6 +837,9 @@ impl Buffer {
+     /// Err: [`Refusal::ModifiedRange`] for a range that leaves the buffer.
+     pub fn modified_range(&self, start: u64, length: u64) -> Result<ModifiedRange<'_>, Error> {
+         let inner = &self.inner;
++        if inner.block.memory.read_only {
++            return Err(Error::Refused(Refusal::ReadOnlyBuffer));
++        }
+         let end = (start.checked_add(length))
+             .filter(|&end| end <= inner.length)
+             .ok_or(Error::Refused(Refusal::ModifiedRange {
+@@ -866,6 +878,11 @@ impl Buffer {
+         BufferObject::contents(self)
+     }
+ 
++    /// Whether the buffer lies in a read-only imported host-memory block.
++    pub fn is_read_only(&self) -> bool {
++        BufferObject::is_read_only(self)
++    }
++
+     /// No Metal counterpart: the block the buffer is in.
+     pub fn block(&self) -> BlockId {
+         self.inner.block.memory.id
+@@ -997,6 +1014,11 @@ pub(crate) trait BufferObject {
+         crate::coherence::Range::of_block(&inner.block.memory, inner.offset + offset, len, atom)
+     }
+ 
++    /// Whether the buffer lies in a read-only imported host-memory block.
++    fn is_read_only(&self) -> bool {
++        self.object().block.memory.read_only
++    }
++
+     /// Whether shaders reach the buffer in Shared memory, which the host reads.
+     fn is_shared(&self) -> bool {
+         let inner = self.object();
+diff --git a/crates/metal2vulkan-runtime/src/cache.rs b/crates/metal2vulkan-runtime/src/cache.rs
+index 682f83937..b65765d73 100644
+--- a/crates/metal2vulkan-runtime/src/cache.rs
++++ b/crates/metal2vulkan-runtime/src/cache.rs
+@@ -229,6 +229,8 @@ const MIN_WRITE_DELTA: u64 = 256 * 1024;
+ const MIN_WRITE_INTERVAL_NANOS: u64 = 5_000_000_000;
+ /// Coalesce the smaller additions from opening several screens. Only the reaper waits.
+ const IDLE_NANOS: u64 = 10_000_000_000;
++/// (hakios) The longest a creation waits for the seed of the device's blob ([`creation`]).
++const SEED_WAIT: Duration = Duration::from_millis(1000);
+ /// The age past which a blob's or a stage entry's temporary file ([`write_whole`]) is a write's
+ /// that ended before its rename, its process killed or crashed, and the prune of its directory
+ /// removes it ([`prune_blobs`], `crate::stage`'s): a write's file lives only for that write. A
+@@ -299,6 +301,9 @@ pub(crate) const OBSERVES: &[u8] = b"m2v-observes";
+ const TRANSLATIONS: &str = "translations";
+ /// The render contents' records' directory, under a generation.
+ const RENDERS: &str = "renders";
++/// (hakios) The directory of the linked render pipelines ([`Caches::linked_file`]). The store looks a
++/// file up by the names it listed, so each kind it keeps is in [`Store::listed`].
++const LINKED: &str = "linked";
+ /// The first bytes of a render content's record: its layout's name and version.
+ const RECORD: &[u8; 8] = b"m2vrndr2";
+ /// The length of a render content's record ([`record_bytes`]): its first bytes, two versions, the
+@@ -798,7 +803,7 @@ impl Store {
+         #[cfg(test)]
+         self.name_lists.fetch_add(1, Relaxed);
+         let mut files = HashSet::new();
+-        for kind in [TRANSLATIONS, RENDERS] {
++        for kind in [TRANSLATIONS, RENDERS, LINKED] {
+             let entries = match fs::read_dir(self.generation(number).join(kind)) {
+                 Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                 entries => entries.ok()?,
+@@ -956,7 +961,7 @@ impl Store {
+         }
+         let store = Arc::clone(self);
+         let builder = std::thread::Builder::new().name("m2v-store-remove".to_string());
+-        match crate::device::start(builder, &self.counters, move || store.remove()) {
++        match crate::device::start(builder, &self.counters, None, move || store.remove()) {
+             // The thread before it has ended its pass, since `removing` was clear: joined here,
+             // where it at most finishes looking for a dead generation.
+             Ok(started) => {
+@@ -1174,6 +1179,38 @@ pub(crate) fn blob_name(header: &[u8; 32]) -> String {
+     format!("{BLOB}-{}", hex(header))
+ }
+ 
++/// (hakios 2026-12-17) This process's name for its own blob, `<blob_name>~<tag>`: the executable's
++/// file name, letters, digits, `-` and `_` kept, anything else `_`, at most 48 characters. The
++/// phone's daemons of one user share one cache directory (backboardd, cameracaptured, PosterBoard,
++/// WebKit's GPU process, ...); with one blob for all, each wrote its own cache over the others'
++/// (menu95: cameracaptured's 9.4 MB over backboardd's), and what a process compiled after its seed
++/// was lost whenever another wrote last.
++pub(crate) fn process_tag() -> &'static str {
++    static TAG: OnceLock<String> = OnceLock::new();
++    TAG.get_or_init(|| {
++        let name = std::env::args_os()
++            .next()
++            .and_then(|arg| {
++                Path::new(&arg)
++                    .file_name()
++                    .map(|name| name.to_string_lossy().into_owned())
++            })
++            .unwrap_or_default();
++        let tag: String = name
++            .chars()
++            .map(|c| match c.is_ascii_alphanumeric() || c == '-' || c == '_' {
++                true => c,
++                false => '_',
++            })
++            .take(48)
++            .collect();
++        match tag.is_empty() {
++            true => format!("pid{}", std::process::id()),
++            false => tag,
++        }
++    })
++}
++
+ /// Removes the blobs in `dir` past the [`BLOBS_KEPT`] most recently written, the blob named `own`
+ /// counted among the kept whether or not it is there yet, and each blob's temporary file
+ /// ([`write_whole`]) older than [`STALE_TEMP`], which a write cut short before its rename left. A
+@@ -1198,6 +1235,15 @@ pub(crate) fn prune_blobs(dir: &Path, own: &str) {
+             Some((digits, temp)) => (digits, Some(temp)),
+             None => (rest, None),
+         };
++        // (hakios) a process's own blob (`<name>~<process>`, [`process_tag`]) is never pruned for
++        // another's; its stale temporary files are removed as any blob's.
++        let (digits, process) = match digits.split_once('~') {
++            Some((digits, _)) => (digits, true),
++            None => (digits, false),
++        };
++        if process && temp.is_none() {
++            continue;
++        }
+         let blob = digits.len() == 64 && digits.bytes().all(|byte| byte.is_ascii_hexdigit());
+         let Some(time) = (entry.metadata().and_then(|meta| meta.modified()).ok()).filter(|_| blob)
+         else {
+@@ -1581,6 +1627,13 @@ pub(crate) fn keep_record(
+     );
+ }
+ 
++/// (hakios 2026-12-17) Hands a linked render pipeline, the translator's link of a content's lowered
++/// stages, to the reaper under `key` ([`Caches::linked`]).
++pub(crate) fn keep_linked(core: &Core, key: &Hash256, bytes: Vec<u8>) {
++    hk::add(&hk::LINK_WR, 1);
++    keep(core, Caches::linked_file(key), bytes);
++}
++
+ /// Hands `bytes` to the reaper, to write as `file` in the store ([`keep_translation`]).
+ fn keep(core: &Core, file: String, bytes: Vec<u8>) {
+     if core.caches.store.is_none() {
+@@ -1765,6 +1818,23 @@ pub(crate) fn creation(core: &Core) -> Creation<'_> {
+     while !pipelines.made {
+         pipelines = (caches.made.wait(pipelines)).unwrap_or_else(PoisonError::into_inner);
+     }
++    // (hakios 2026-12-17) a creation waits for the seed, at most SEED_WAIT: one through the empty cache is compiled cold
++    // and is not in this run's blob (the empty cache retires), so the first pipelines of every process -- the window
++    // server's at boot, an app's first screen -- compiled cold at every launch. The seed (a read of a few MiB and the
++    // driver's parse) takes tens of milliseconds; one Turnip compile takes about as long.
++    if pipelines.seeding {
++        let deadline = std::time::Instant::now() + SEED_WAIT;
++        while pipelines.seeding {
++            let now = std::time::Instant::now();
++            if now >= deadline {
++                break;
++            }
++            pipelines = match caches.made.wait_timeout(pipelines, deadline - now) {
++                Ok((guard, _)) => guard,
++                Err(poisoned) => poisoned.into_inner().0,
++            };
++        }
++    }
+     if pipelines.seeding {
+         // Through the empty cache: what it compiles is not in this run's blob.
+         core.counters.count(Metric::CreationsBeforeSeed);
+@@ -1828,9 +1898,18 @@ impl Caches {
+     /// A device's caches, in `dir` where there is one, the lowerings at most `cap` bytes; its
+     /// removal thread counts in `counters`' thread gauge.
+     pub(crate) fn new(dir: Option<&Path>, cap: u64, counters: &Counters) -> Caches {
++        let store = dir.map(|dir| Store::open(dir.to_owned(), cap, counters.clone(), Versions::BUILT));
++        hk::set(
++            &hk::STORE,
++            match &store {
++                None => 0,
++                Some(store) if store.writable() => 1,
++                Some(store) if store.state.is_some() => 2,
++                Some(_) => 3,
++            },
++        );
+         Caches {
+-            store: dir
+-                .map(|dir| Store::open(dir.to_owned(), cap, counters.clone(), Versions::BUILT)),
++            store,
+             dir: dir.map(Path::to_owned),
+             blob: OnceLock::new(),
+             header: OnceLock::new(),
+@@ -2024,13 +2103,30 @@ impl Caches {
+         format!("{RENDERS}/{}{form}", hex(content))
+     }
+ 
++    /// (hakios 2026-12-17) The file, under a generation, of the linked render pipeline of key
++    /// `key` (`render::linked_key`).
++    pub(crate) fn linked_file(key: &Hash256) -> String {
++        format!("{LINKED}/{}", hex(key))
++    }
++
++    /// (hakios 2026-12-17) What `decode` makes of the linked render pipeline kept under `key`: the
++    /// old stack's LINK_HELD, every linked render pipeline stored, so a state of a recorded content
++    /// links nothing again at a later launch.
++    pub(crate) fn linked<T>(&self, key: &Hash256, decode: impl FnOnce(&[u8]) -> Option<T>) -> Option<T> {
++        let found = (self.store.as_ref()?).get(&Caches::linked_file(key), decode);
++        hk::add(if found.is_some() { &hk::LINK_HIT } else { &hk::LINK_MISS }, 1);
++        found
++    }
++
+     /// The lowerings the record of the render content of descriptor key digest `content` and form
+     /// `extended` ([`record_file`](Self::record_file)) names,
+     /// where the store holds one that reads as its record ([`read_record`]); bytes that do not are
+     /// removed, a miss.
+     pub(crate) fn record(&self, content: &Hash256, extended: bool) -> Option<Lowerings> {
+         let file = Caches::record_file(content, extended);
+-        (self.store.as_ref()?).get(&file, |bytes| read_record(bytes, content))
++        let found = (self.store.as_ref()?).get(&file, |bytes| read_record(bytes, content));
++        hk::add(if found.is_some() { &hk::REC_HIT } else { &hk::REC_MISS }, 1);
++        found
+     }
+ 
+     /// What `decode` makes of the bytes kept for a lowered kernel of key digest `key`, where they
+@@ -2048,6 +2144,7 @@ impl Caches {
+             marker if refusal(marker) => Some(None),
+             lowering => decode(lowering).map(Some),
+         });
++        hk::add(if kept.is_some() { &hk::TR_HIT } else { &hk::TR_MISS }, 1);
+         kept.flatten()
+     }
+ 
+@@ -2087,6 +2184,10 @@ impl Caches {
+             Change::Write(file, bytes) => {
+                 if store.put(&file, &bytes) {
+                     counters.cache_written(bytes.len() as u64);
++                    hk::add(&hk::FILES, 1);
++                    hk::add(&hk::FILE_BYTES, bytes.len() as u64);
++                } else {
++                    hk::add(&hk::FILE_FAILS, 1);
+                 }
+             }
+         }
+@@ -2161,10 +2262,13 @@ impl Caches {
+             store.list();
+         }
+         if let (Some(dir), Some(header)) = (&self.dir, header) {
+-            let name = blob_name(&header);
+-            prune_blobs(dir, &name);
+-            let path = dir.join(name);
+-            let file = read_whole(&path, None).ok().flatten();
++            // (hakios) this process's own blob ([`process_tag`]); where it has none yet, it seeds
++            // from the shared blob earlier builds wrote, which it never writes.
++            let shared = blob_name(&header);
++            prune_blobs(dir, &shared);
++            let path = dir.join(format!("{shared}~{}", process_tag()));
++            let file = (read_whole(&path, None).ok().flatten())
++                .or_else(|| read_whole(&dir.join(&shared), None).ok().flatten());
+             let data = (file.as_deref())
+                 .and_then(unframe)
+                 .filter(|data| data.starts_with(&header));
+@@ -2173,16 +2277,26 @@ impl Caches {
+             let seeded = data.and_then(|data| unsafe { make_cache(device, data) });
+             match seeded {
+                 // SAFETY: the cache is the device's, and this thread's alone.
+-                Some(seeded) => unsafe { self.take_seeded(device, seeded, counters) },
++                Some(seeded) => {
++                    hk::set(&hk::SEED_BYTES, data.map_or(0, |data| data.len() as u64));
++                    hk::set(&hk::SEED, 1);
++                    // SAFETY: the cache is the device's, and this thread's alone.
++                    unsafe { self.take_seeded(device, seeded, counters) }
++                }
+                 None if file.is_some() => {
++                    hk::set(&hk::SEED, 2);
+                     let _ = fs::remove_file(&path);
+                 }
+-                None => {}
++                None => hk::set(&hk::SEED, 3),
+             }
+             let _ = self.blob.set(path);
++        } else if self.dir.is_some() {
++            hk::set(&hk::SEED, 4);
+         }
+         // Where no blob was taken, the empty cache stays the one creations take.
+         lock(&self.pipelines).seeding = false;
++        // (hakios) the creations waiting for the seed go on ([`creation`])
++        self.made.notify_all();
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+         self.seeded
+             .store(true, std::sync::atomic::Ordering::Release);
+@@ -2206,6 +2320,8 @@ impl Caches {
+         // SAFETY: the cache is the device's, and no creation takes it yet.
+         let written = unsafe { data_size(device, seeded) };
+         lock(&self.pipelines).install_seeded(seeded, written);
++        // (hakios) the creations waiting for the seed take the seeded cache ([`creation`])
++        self.made.notify_all();
+         counters.set(Gauge::PipelineCacheBytes, written);
+         // SAFETY: the caller's contract.
+         unsafe { self.reap(device) };
+@@ -2367,9 +2483,10 @@ impl Caches {
+             }
+             return true;
+         }
+-        if pipelines.idle_used || delta < written / 8 {
+-            return false;
+-        }
++        // (hakios 2026-12-17) every growth is kept at the next idle look (10 s after the last creation), not one idle write
++        // per process for a growth of an eighth: the phone's processes are killed, never dropped (jetsam, app switch, reboot),
++        // so a growth under a quarter that waited for the drop was compiled again at every launch -- the "first time each
++        // action stutters" of menu94. The blob is a few MiB; one rewrite per quiet period costs milliseconds on the reaper.
+         if !idle {
+             self.idle_pending.store(true, Relaxed);
+             return false;
+@@ -2402,6 +2519,60 @@ impl Caches {
+         store.writable().then_some(path.as_path())
+     }
+ 
++    /// On the reaper, publish the cache for a completed worker batch.
++    pub(crate) fn publish(&self, device: &ash::Device, counters: &Counters) -> bool {
++        let Some(path) = self.blob_to_write() else { return false };
++        let Some(alone) = self.alone() else { return false };
++        let Some(current) = lock(&self.pipelines).current.clone() else { return false };
++        let bound = self.bound.load(Relaxed);
++        // SAFETY: this cache belongs to device and is exclusive under alone.
++        if unsafe { data_size(device, current.0) } > bound {
++            return false;
++        }
++        // SAFETY: this cache belongs to device, and no creation holds it under alone.
++        let Ok(data) = (unsafe { device.get_pipeline_cache_data(current.0) }) else { return false };
++        drop(alone);
++        let size = data.len() as u64;
++        if size > bound {
++            return false;
++        }
++        if write_whole(path, &[&frame(&data), &data]).is_err() {
++            hk::add(&hk::BLOB_FAILS, 1);
++            return false;
++        }
++        hk::add(&hk::BLOB_WRITES, 1);
++        hk::set(&hk::BLOB_BYTES, size);
++        counters.cache_written(24 + size);
++        lock(&self.pipelines).record_write(size, host_time());
++        true
++    }
++
++    /// Merge a framed blob from the consumer's qualified, read-only cache layer.
++    pub(crate) fn merge_external(&self, device: &ash::Device, file: &[u8]) -> bool {
++        let Some(header) = self.header.get() else { return false };
++        if file.len() as u64 > self.bound.load(Relaxed).saturating_add(24) {
++            return false;
++        }
++        let Some(data) = unframe(file).filter(|data| data.starts_with(header)) else { return false };
++        // SAFETY: the frame and device header match this driver.
++        let Some(source) = (unsafe { make_cache(device, data) }) else { return false };
++        let merged = self.alone().is_some_and(|_alone| {
++            let pipelines = lock(&self.pipelines);
++            !pipelines.seeding && pipelines.current.as_ref().is_some_and(|current| {
++                // SAFETY: both caches belong to this device and no creation holds them.
++                unsafe { device.merge_pipeline_caches(current.0, &[source]) }.is_ok()
++            })
++        });
++        // SAFETY: the merge is synchronous and no other thread can take source.
++        unsafe { device.destroy_pipeline_cache(source, None) };
++        if merged {
++            hk::add(&hk::MERGES, 1);
++            self.created.store(host_time(), Relaxed);
++            self.grown.store(true, SeqCst);
++        }
++        merged
++    }
++
+     /// Writes `data`, the cache's data the driver gave at size `size`, over the device's blob at
+     /// `path`, where it is within the bound; past it, the write is skipped and counted, and `size`
+     /// kept as the last written, so a later write of the same data (the drop's after the reaper's
+@@ -2413,7 +2584,11 @@ impl Caches {
+             lock(&self.pipelines).written = size;
+             return;
+         }
+-        if write_whole(path, &[&frame(data), data]).is_ok() {
++        if write_whole(path, &[&frame(data), data]).is_err() {
++            hk::add(&hk::BLOB_FAILS, 1);
++        } else {
++            hk::add(&hk::BLOB_WRITES, 1);
++            hk::set(&hk::BLOB_BYTES, len);
+             counters.cache_written(24 + len);
+             lock(&self.pipelines).record_write(size, host_time());
+             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+@@ -2518,6 +2693,81 @@ impl Caches {
+     }
+ }
+ 
++/// (hakios 2026-12-17) What the cache directory did in this process, for the plug-in's summary line and m2v_tele rows: one
++/// device per process there, so process-wide counts are the device's.
++pub(crate) mod hk {
++    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++    pub(crate) static STORE: AtomicU64 = AtomicU64::new(0); // 0 no directory, 1 writable, 2 read-only, 3 no state file
++    pub(crate) static TR_HIT: AtomicU64 = AtomicU64::new(0);
++    pub(crate) static TR_MISS: AtomicU64 = AtomicU64::new(0);
++    pub(crate) static REC_HIT: AtomicU64 = AtomicU64::new(0);
++    pub(crate) static REC_MISS: AtomicU64 = AtomicU64::new(0);
++    pub(crate) static FILES: AtomicU64 = AtomicU64::new(0);
++    pub(crate) static FILE_FAILS: AtomicU64 = AtomicU64::new(0);
++    pub(crate) static FILE_BYTES: AtomicU64 = AtomicU64::new(0);
++    pub(crate) static SEED: AtomicU64 = AtomicU64::new(0); // 0 not yet, 1 taken, 2 refused (removed), 3 no blob, 4 no header
++    pub(crate) static SEED_BYTES: AtomicU64 = AtomicU64::new(0);
++    pub(crate) static BLOB_WRITES: AtomicU64 = AtomicU64::new(0);
++    pub(crate) static BLOB_FAILS: AtomicU64 = AtomicU64::new(0);
++    pub(crate) static BLOB_BYTES: AtomicU64 = AtomicU64::new(0);
++    pub(crate) static MERGES: AtomicU64 = AtomicU64::new(0);
++    pub(crate) static LINK_HIT: AtomicU64 = AtomicU64::new(0);
++    pub(crate) static LINK_MISS: AtomicU64 = AtomicU64::new(0);
++    pub(crate) static LINK_WR: AtomicU64 = AtomicU64::new(0);
++    // vkCreate*Pipelines calls (libraries among them): count, ns, those of SLOW_NS or more (a driver compile, not a
++    // pipeline cache hit) and their ns, the longest
++    pub(crate) static CREATE_N: AtomicU64 = AtomicU64::new(0);
++    pub(crate) static CREATE_NS: AtomicU64 = AtomicU64::new(0);
++    pub(crate) static SLOW_N: AtomicU64 = AtomicU64::new(0);
++    pub(crate) static SLOW_TOTAL_NS: AtomicU64 = AtomicU64::new(0);
++    pub(crate) static CREATE_MAX: AtomicU64 = AtomicU64::new(0);
++    pub(crate) const SLOW_NS: u64 = 3_000_000;
++    pub(crate) fn created(nanos: u64) {
++        CREATE_N.fetch_add(1, Relaxed);
++        CREATE_NS.fetch_add(nanos, Relaxed);
++        CREATE_MAX.fetch_max(nanos, Relaxed);
++        if nanos >= SLOW_NS {
++            SLOW_N.fetch_add(1, Relaxed);
++            SLOW_TOTAL_NS.fetch_add(nanos, Relaxed);
++        }
++    }
++    /// The creation counts: calls, ns, slow calls, their ns, the longest ns; linked render pipelines found, missed,
++    /// kept.
++    pub fn creations() -> [u64; 8] {
++        [&CREATE_N, &CREATE_NS, &SLOW_N, &SLOW_TOTAL_NS, &CREATE_MAX, &LINK_HIT, &LINK_MISS, &LINK_WR]
++            .map(|counter| counter.load(Relaxed))
++    }
++    pub(crate) fn add(counter: &AtomicU64, n: u64) {
++        counter.fetch_add(n, Relaxed);
++    }
++    pub(crate) fn set(counter: &AtomicU64, n: u64) {
++        counter.store(n, Relaxed);
++    }
++    /// The counts, in this order: store state, translation lookups hit/missed, render records hit/missed, files written,
++    /// file write failures, file bytes, seed state, seeded bytes, blob writes, blob write failures, last blob bytes, merges.
++    pub fn counts() -> [u64; 16] {
++        let all = [
++            &STORE, &TR_HIT, &TR_MISS, &REC_HIT, &REC_MISS, &FILES, &FILE_FAILS, &FILE_BYTES, &SEED, &SEED_BYTES,
++            &BLOB_WRITES, &BLOB_FAILS, &BLOB_BYTES, &MERGES,
++        ];
++        let mut out = [0u64; 16];
++        for (slot, counter) in out.iter_mut().zip(all) {
++            *slot = counter.load(Relaxed);
++        }
++        out
++    }
++}
++
++/// (hakios) The process's cache directory counts ([`hk::counts`]).
++pub fn hakios_cache_counts() -> [u64; 16] {
++    hk::counts()
++}
++
++/// (hakios) The process's `vkCreate*Pipelines` counts ([`hk::creations`]).
++pub fn hakios_creation_counts() -> [u64; 8] {
++    hk::creations()
++}
++
+ /// Destroys `caches`.
+ ///
+ /// # Safety
+@@ -2535,8 +2785,11 @@ fn one_idle_checkpoint_keeps_subthreshold_growth() {
+     let c = Caches::new(None, 1000, &Counters::new());
+     lock(&c.pipelines).install_seeded(vk::PipelineCache::null(), 800);
+     assert!(!c.should_write(800, 800, false, 0));
+-    assert!(!c.should_write(899, 800, false, 0));
+     assert_eq!(c.look_in(0), None);
++    // (hakios) any growth under a quarter now asks for an idle look
++    assert!(!c.should_write(801, 800, false, 0));
++    assert_eq!(c.look_in(0), Some(Duration::from_nanos(IDLE_NANOS)));
++    c.idle_pending.store(false, Relaxed);
+     // Warm growth between 1/8 and 1/4 arms the 10 s idle checkpoint.
+     assert!(!c.should_write(900, 800, false, 0));
+     assert_eq!(c.look_in(0), Some(Duration::from_nanos(IDLE_NANOS)));
+@@ -2550,10 +2803,12 @@ fn one_idle_checkpoint_keeps_subthreshold_growth() {
+     assert_eq!(c.look_in(IDLE_NANOS * 2), Some(Duration::ZERO));
+     c.idle_pending.store(false, Relaxed);
+     assert!(c.should_write(999, 800, true, IDLE_NANOS * 2));
+-    // Idle checkpoint is one-shot; further subthreshold growth does not re-arm it.
++    // (hakios) a second idle write is allowed too
+     assert!(!c.should_write(1150, 999, false, IDLE_NANOS * 2));
+-    assert_eq!(c.look_in(IDLE_NANOS * 2), None);
++    assert!(c.should_write(1150, 999, true, IDLE_NANOS * 2));
++    c.idle_pending.store(false, Relaxed);
+     assert!(c.should_write(1250, 1000, false, IDLE_NANOS * 2));
++    assert_eq!(c.look_in(IDLE_NANOS * 2), None);
+ }
+ 
+ #[test]
+@@ -2576,11 +2831,16 @@ fn seeded_cache_persists_two_growth_bursts_across_idle_checkpoint() {
+     lock(&c.pipelines).record_write(burst1_size, idle_write_at);
+     assert_eq!(lock(&c.pipelines).persistence, Persistence::Seeded);
+ 
+-    // With the one-shot idle checkpoint spent, sub-25% growth does not write or re-arm idle.
++    // (hakios) sub-25% growth does not write at once and asks for another idle look, the idle
++    // checkpoint not being one-shot here.
+     let quarter_mark = burst1_size + burst1_size / 4;
+     let past_interval = idle_write_at + MIN_WRITE_INTERVAL_NANOS;
+     assert!(!c.should_write(quarter_mark - 1, burst1_size, false, past_interval));
+-    assert_eq!(c.look_in(past_interval), None);
++    assert_eq!(
++        c.look_in(past_interval),
++        Some(Duration::ZERO)
++    );
++    c.idle_pending.store(false, Relaxed);
+ 
+     // Burst 2: 4.5 MiB -> 6 MiB (+33.3%, below cold's 50% threshold) still qualifies under a
+     // seeded cache's 25% threshold, waiting only for MIN_WRITE_INTERVAL_NANOS without a quiesce.
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index 89937cd5c..af35a9454 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -613,6 +613,7 @@ impl LastDraw {
+ pub(crate) struct Gpu {
+     trace: Option<Box<crate::pass_trace::Trace>>,
+     pub(crate) recorder: Option<Recorder>,
++    pub(crate) native_presentation: bool,
+     pub(crate) segments: Vec<Segment>,
+     /// Each heap's block the commands use (`useHeap:`), once: a block released meanwhile is
+     /// reused only after the command buffer retires.
+@@ -750,6 +751,7 @@ impl Gpu {
+         let Gpu {
+             trace: _,
+             recorder,
++            native_presentation,
+             segments,
+             blocks,
+             read_blocks,
+@@ -782,6 +784,7 @@ impl Gpu {
+         *coherence = None;
+         *invalid_resource = false;
+         *unbound = None;
++        *native_presentation = false;
+         Used {
+             recorder: recorder.take(),
+             ring: std::mem::take(ring),
+@@ -804,6 +807,10 @@ impl Gpu {
+     pub(crate) fn presents(&self) -> bool {
+         (self.segments.last()).is_some_and(|segment| !segment.binary.is_empty())
+     }
++
++    pub(crate) fn schedules_after_submit(&self) -> bool {
++        self.native_presentation || self.presents()
++    }
+ }
+ 
+ /// One submission's part of a command buffer: its waits, its commands and its signals.
+@@ -1001,6 +1008,16 @@ impl CommandBuffer {
+         lock(&self.inner.state)
+     }
+ 
++    /// Delay scheduling until the final native display write has reached the driver.
++    /// The consumer presents outside Vulkan and captures the driver's submitted fence
++    /// from its scheduled handler or after `wait_until_scheduled` returns.
++    pub fn schedule_native_presentation(&self) -> Result<(), Error> {
++        self.building(|building| {
++            building.gpu.native_presentation = true;
++            Ok(())
++        })
++    }
++
+     /// Runs `f` on what is being recorded. Err: [`Refusal::Committed`];
+     /// [`Refusal::EncoderOpen`].
+     fn building<R>(&self, f: impl FnOnce(&mut Building) -> Result<R, Error>) -> Result<R, Error> {
+@@ -1365,6 +1382,24 @@ impl CommandBuffer {
+         Ok(())
+     }
+ 
++    /// No Metal counterpart: the command buffer will not be committed. Where it was
++    /// [enqueued](Self::enqueue) its place in the queue goes back, which its queue's later command
++    /// buffers would wait behind for ever, as the queue keeps an enqueued command buffer whose
++    /// last handle dropped. For a consumer that fails a command buffer by itself (a command it
++    /// refuses), with an encoder of it open or not. Nothing for one not enqueued or committed.
++    pub fn leave_queue(&self) {
++        {
++            let mut state = self.state();
++            if state.status != CommandBufferStatus::Enqueued || state.sealed {
++                return;
++            }
++            state.status = CommandBufferStatus::NotEnqueued;
++        }
++        if let Some(core) = self.inner.queue.core() {
++            core.work.leave(&self.inner);
++        }
++    }
++
+     /// No Metal counterpart: whether a command recorded so far may read memory through something
+     /// other than its bound slots: a dispatch or a draw of a state whose functions may read
+     /// through an argument buffer, an address, a resource ID or an indirect command buffer, or an
+@@ -1656,6 +1691,88 @@ impl CommandBuffer {
+         Ok(())
+     }
+ 
++    /// No Metal counterpart (ios-hyper GPU wait limit): [`wait_until_scheduled`](Self::wait_until_scheduled)
++    /// for at most `timeout`: `Ok(true)` once it is scheduled with its scheduled handlers run (or
++    /// it completed or ended), `Ok(false)` where the time ran out first. A timeout changes nothing
++    /// of the command buffer. The refusals are `wait_until_scheduled`'s.
++    pub fn wait_until_scheduled_within(&self, timeout: std::time::Duration) -> Result<bool, Error> {
++        not_in_scheduled_handler()?;
++        let deadline = std::time::Instant::now() + timeout;
++        let own = self.on_completion_thread();
++        let mut state = self.state();
++        while !(state.scheduled_ran
++            || matches!(
++                state.status,
++                CommandBufferStatus::Completed | CommandBufferStatus::Error
++            ))
++        {
++            if own && state.status != CommandBufferStatus::Scheduled {
++                return Err(Error::Refused(Refusal::WaitOnOwnThread));
++            }
++            let left = deadline.saturating_duration_since(std::time::Instant::now());
++            if left.is_zero() {
++                return Ok(false);
++            }
++            state.schedule_waiters += 1;
++            state = (self.inner.scheduled.wait_timeout(state, left))
++                .unwrap_or_else(PoisonError::into_inner)
++                .0;
++            state.schedule_waiters -= 1;
++        }
++        Ok(true)
++    }
++
++    /// No Metal counterpart (ios-hyper GPU wait limit): [`wait_until_completed`](Self::wait_until_completed)
++    /// for at most `timeout`: `Ok(true)` once it completed or ended and its handlers ran,
++    /// `Ok(false)` where the time ran out first. A timeout changes nothing: the command buffer
++    /// stays pending, and everything it holds stays held, until it completes.
++    pub fn wait_until_completed_within(&self, timeout: std::time::Duration) -> Result<bool, Error> {
++        not_in_scheduled_handler()?;
++        if self.on_completion_thread() {
++            return match self.status() {
++                CommandBufferStatus::Completed | CommandBufferStatus::Error => Ok(true),
++                _ => Err(Error::Refused(Refusal::WaitOnOwnThread)),
++            };
++        }
++        let deadline = std::time::Instant::now() + timeout;
++        self.send();
++        let mut state = self.state();
++        while !state.finished {
++            let left = deadline.saturating_duration_since(std::time::Instant::now());
++            if left.is_zero() {
++                return Ok(false);
++            }
++            state.completion_waiters += 1;
++            state = (self.inner.finished.wait_timeout(state, left))
++                .unwrap_or_else(PoisonError::into_inner)
++                .0;
++            state.completion_waiters -= 1;
++        }
++        Ok(true)
++    }
++
++    /// No Metal counterpart (ios-hyper GPU wait limit): what is known of a command buffer whose
++    /// bounded wait ran out, for a log line. Takes its state's lock only if free (another thread
++    /// may be stuck under it).
++    pub fn stuck_report(&self) -> String {
++        match self.inner.state.try_lock() {
++            Ok(state) => format!(
++                "status {:?}, error {:?}, scheduled handlers ran {}, finished {}, encoding {}, sealed {}, \
++                 waiters {}/{}, ended {:?}",
++                state.status,
++                state.error,
++                state.scheduled_ran,
++                state.finished,
++                state.encoding,
++                state.sealed,
++                state.schedule_waiters,
++                state.completion_waiters,
++                state.ended,
++            ),
++            Err(_) => "its state locked by another thread".to_owned(),
++        }
++    }
++
+     /// Whether this thread is the completion thread of the command buffer's device.
+     fn on_completion_thread(&self) -> bool {
+         (self.inner.queue.core()).is_some_and(|core| crate::device::on_completion_thread(&core))
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 6f85e337e..d197636d9 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -252,6 +252,8 @@ type FormatFeatures = (vk::FormatFeatureFlags2, vk::FormatFeatureFlags2);
+ /// The device itself: what the runtime's threads, every block and every object a command buffer
+ /// keeps hold.
+ pub(crate) struct Core {
++    /// The consumer's [`DeviceOptions::worker_start`], run first on each runtime worker.
++    worker_start: Option<Arc<dyn Fn() + Send + Sync>>,
+     pub(crate) instance: Instance,
+     pub(crate) physical: vk::PhysicalDevice,
+     pub(crate) device: ash::Device,
+@@ -802,6 +804,11 @@ const HALTED_LATE: u8 = 3;
+ #[non_exhaustive]
+ #[derive(Clone, Default)]
+ pub struct DeviceOptions {
++    /// Runs once on each device worker before ready notification or work.
++    /// The process-lifetime callback must be thread-safe, return promptly and
++    /// avoid calling back into this device. `None` keeps host defaults.
++    /// Compiler and cache helper threads retain their own scheduling policy.
++    pub worker_start: Option<Arc<dyn Fn() + Send + Sync>>,
+     /// The consumer's hooks around each allocation of the pool: its map before any of its blocks
+     /// goes out, and its unmap before the allocation is freed. `None` where the consumer keeps no
+     /// mapping of its own.
+@@ -1521,6 +1528,7 @@ impl Device {
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+         let drawless_resolve = drawless_resolve || options.drawless_resolve;
+         let core = Arc::new(Core {
++            worker_start: options.worker_start.clone(),
+             instance,
+             physical: raw,
+             device,
+@@ -1953,6 +1961,32 @@ impl Device {
+         core.kernels.forget_idle(idle, &core.counters)
+     }
+ 
++    /// Flush queued shader records and persist the pipeline cache for a worker batch.
++    pub fn publish_pipeline_cache(&self) -> bool {
++        let core = &self.shared.core;
++        if role(core) != Role::None {
++            return false;
++        }
++        let (send, receive) = mpsc::sync_channel(1);
++        core.reaper.give(Job::PublishCache(send));
++        receive.recv_timeout(Duration::from_secs(15)).unwrap_or(false)
++    }
++
++    /// File name expected in a compatible external pipeline cache directory.
++    pub fn pipeline_cache_blob_name(&self) -> Option<String> {
++        self.shared.core.caches.header().map(|header| cache::blob_name(&header))
++    }
++
++    /// Merge a cache file with a matching driver header while no pipeline creation holds the cache.
++    pub fn merge_external_pipeline_cache(&self, framed_blob: &[u8]) -> bool {
++        let core = &self.shared.core;
++        let merged = core.caches.merge_external(&core.device, framed_blob);
++        if merged {
++            core.reaper.poke();
++        }
++        merged
++    }
++
+     /// What lost the device: the Vulkan call and result of its first loss, a call of the
+     /// runtime's or one the consumer reported ([`Device::report_loss`]), None while it is not
+     /// lost. Metal's counterpart is the code and description of `MTLCommandBuffer.error`
+@@ -2302,10 +2336,12 @@ pub(crate) const COMPILE_STACK: usize = 8 << 20;
+ /// Starts a thread of the runtime's by `builder`, which names it and runs `body` holding a slot of
+ /// the device's [`Gauges::threads`](crate::Gauges::threads) until it ends: every thread the runtime
+ /// starts starts here. It returns once the thread holds its slot, so a reading of the gauge
+-/// counts every thread started before it.
++/// counts every thread started before it. The consumer's `setup` ([`DeviceOptions::worker_start`]),
++/// where given, runs first on the new thread, before it reports itself started and before its body.
+ pub(crate) fn start(
+     builder: thread::Builder,
+     counters: &Counters,
++    setup: Option<Arc<dyn Fn() + Send + Sync>>,
+     body: impl FnOnce() + Send + 'static,
+ ) -> std::io::Result<thread::JoinHandle<()>> {
+     let counters = counters.clone();
+@@ -2313,6 +2349,9 @@ pub(crate) fn start(
+     let (holding, held) = mpsc::channel::<()>();
+     let handle = builder.spawn(move || {
+         let _slot = counters.thread_started();
++        if let Some(setup) = setup {
++            setup();
++        }
+         drop(holding);
+         body();
+     })?;
+@@ -2331,7 +2370,8 @@ fn spawn(name: &str, core: &Arc<Core>, role: Role, body: fn(Arc<Core>)) -> Resul
+     if matches!(role, Role::Submit | Role::Complete) {
+         builder = builder.stack_size(COMPILE_STACK);
+     }
+-    let handle = start(builder, &counters, move || {
++    let setup = core.worker_start.clone();
++    let handle = start(builder, &counters, setup, move || {
+         let _ending = ending;
+         SERVES.set((Arc::as_ptr(&core) as usize, role));
+         body(core);
+diff --git a/crates/metal2vulkan-runtime/src/encoder.rs b/crates/metal2vulkan-runtime/src/encoder.rs
+index 015fb1393..1ece001d3 100644
+--- a/crates/metal2vulkan-runtime/src/encoder.rs
++++ b/crates/metal2vulkan-runtime/src/encoder.rs
+@@ -1177,12 +1177,16 @@ impl ComputeCommandEncoder {
+         resource: Resource<'_>,
+         usage: ResourceUsage,
+     ) -> Result<(), Error> {
++        let writes = usage.access().is_some_and(Access::writes);
+         let building = self.building();
+         let (id, shared, unstored, texture, span, place) = match resource {
+             Resource::Buffer(buffer) => {
+                 if !buffer.is_of(building.device.core()) {
+                     return Err(Error::Refused(Refusal::OtherDevice));
+                 }
++                if writes && buffer.is_read_only() {
++                    return Err(Error::Refused(Refusal::ReadOnlyBuffer));
++                }
+                 building.keep(buffer);
+                 (
+                     [buffer.id(), buffer.tracked_id()],
+@@ -1202,6 +1206,9 @@ impl ComputeCommandEncoder {
+                     building.invalid_resource();
+                     return Ok(());
+                 }
++                if writes && texture.is_over_read_only_buffer() {
++                    return Err(Error::Refused(Refusal::ReadOnlyBuffer));
++                }
+                 // SAFETY: the encoder's declarations hold the borrow, and they end before its
+                 // command buffer commits.
+                 let lent = unsafe { building.lend_texture(texture) };
+diff --git a/crates/metal2vulkan-runtime/src/error.rs b/crates/metal2vulkan-runtime/src/error.rs
+index de05aac4c..c786aac53 100644
+--- a/crates/metal2vulkan-runtime/src/error.rs
++++ b/crates/metal2vulkan-runtime/src/error.rs
+@@ -118,6 +118,11 @@ pub enum Refusal {
+     ///
+     /// Basis: metal-measured (an Apple M3 Max: newBufferWithLength:0 answers nil).
+     EmptyBuffer,
++    /// A write, zero, or writable view requested on a block or buffer imported via
++    /// [`Device::import_read_only_host_memory`](crate::Device::import_read_only_host_memory).
++    ///
++    /// Basis: ours (read-only host pages cannot be written through runtime write paths).
++    ReadOnlyBuffer,
+     /// A buffer longer than [`MAX_BUFFER_LENGTH`](crate::MAX_BUFFER_LENGTH)
+     /// ([`Device::new_buffer`](crate::Device::new_buffer)), `set_bytes` data that is
+     /// ([`ComputeCommandEncoder::set_bytes`](crate::ComputeCommandEncoder::set_bytes) and the render
+@@ -3828,6 +3833,7 @@ impl fmt::Display for Refusal {
+     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+         match self {
+             Refusal::EmptyBuffer => f.write_str("Metal makes no buffer of length 0"),
++            Refusal::ReadOnlyBuffer => f.write_str("cannot write to a read-only host-memory buffer"),
+             Refusal::BufferTooLong { length, max } => {
+                 write!(f, "a buffer of {length} bytes is longer than {max}")
+             }
+diff --git a/crates/metal2vulkan-runtime/src/error/basis.rs b/crates/metal2vulkan-runtime/src/error/basis.rs
+index c8ed848b7..a96ecc5c7 100644
+--- a/crates/metal2vulkan-runtime/src/error/basis.rs
++++ b/crates/metal2vulkan-runtime/src/error/basis.rs
+@@ -9,6 +9,7 @@ impl Refusal {
+     pub fn basis(self) -> RefusalBasis {
+         match self {
+             Refusal::EmptyBuffer => RefusalBasis::MetalMeasured,
++            Refusal::ReadOnlyBuffer => RefusalBasis::Ours,
+             Refusal::BufferTooLong { .. } => RefusalBasis::Ours,
+             Refusal::BufferPastBlock { .. } => RefusalBasis::MetalMeasured,
+             Refusal::PlacedBlock { .. } => RefusalBasis::Ours,
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index 4d021f292..63f391856 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -1840,13 +1840,29 @@ pub struct MemoryTypes {
+ ///
+ /// `physical` is a physical device `instance` enumerated, and `instance` was created with an
+ /// `apiVersion` of [`VERSION`] or later.
++#[allow(dead_code)] // (the instance's devices ask `check_for`, which keeps this answer)
+ pub(crate) unsafe fn check(
+     entry: &ash::Entry,
+     instance: &ash::Instance,
+     physical: vk::PhysicalDevice,
++) -> Result<Capabilities, BelowFloor> {
++    // SAFETY: the caller provides the same physical device and instance contract.
++    unsafe { check_for(entry, instance, physical, true) }
++}
++
++pub(crate) unsafe fn check_for(
++    entry: &ash::Entry,
++    instance: &ash::Instance,
++    physical: vk::PhysicalDevice,
++    presentation: bool,
+ ) -> Result<Capabilities, BelowFloor> {
+     // SAFETY: the caller's contract.
+-    decide(&unsafe { query(entry, instance, physical) })
++    let queried = unsafe { query(entry, instance, physical) };
++    if presentation {
++        decide(&queried)
++    } else {
++        decide_for(&queried, false)
++    }
+ }
+ 
+ /// [`check`], for the device tests: the answer of the device as one that lists none of `without`
+@@ -2137,18 +2153,37 @@ unsafe fn query(
+ 
+ /// Decides from what [`query`] read.
+ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
+-    decide_under(device, small())
++    decide_for(device, true)
++}
++
++/// [`decide`] for a consumer that presents (`presentation`, the swapchain extension required)
++/// or one that presents outside Vulkan (`Instance::without_presentation`).
++pub(crate) fn decide_for(device: &Queried, presentation: bool) -> Result<Capabilities, BelowFloor> {
++    decide_under_for(device, small(), presentation)
+ }
+ 
+ /// [`decide`] under the floor (`small` false) or the small floor ([`small`]).
++#[cfg_attr(not(test), allow(dead_code))]
+ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities, BelowFloor> {
++    decide_under_for(device, small, true)
++}
++
++/// [`decide_under`], for a presenting consumer or not ([`decide_for`]).
++pub(crate) fn decide_under_for(
++    device: &Queried,
++    small: bool,
++    presentation: bool,
++) -> Result<Capabilities, BelowFloor> {
+     if device.version < VERSION {
+         return Err(BelowFloor {
+             missing: vec![Missing::Version(device.version)],
+         });
+     }
+     let mut missing = Vec::new();
+-    for &extension in DEVICE_EXTENSIONS {
++    for &extension in DEVICE_EXTENSIONS
++        .iter()
++        .filter(|&&extension| presentation || extension != ash::khr::swapchain::NAME)
++    {
+         if !device
+             .extensions
+             .iter()
+@@ -2266,7 +2301,10 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+     // feedback-loop dynamic rendering (`Capabilities::render_pass_inputs`) while keeping
+     // `feedback_loop` enabled as a fallback when a pass's planes exceed `IN_PLACE_COLORS` or
+     // cannot take input usage.
+-    let raster_order = !tile_image_color_read
++    // (HakiOS) `M2V_ORDERED_INPUT=1` (boot-arg m2v_ordered=1) asks for that; without it the feedback
++    // loop is taken wherever the device has it, as before.
++    let ordered_first = std::env::var_os("M2V_ORDERED_INPUT").is_some_and(|value| value == "1");
++    let raster_order = !(tile_image_color_read || feedback_loop && !ordered_first)
+         && RASTER_ORDER_EXTENSIONS.iter().all(|&name| listed(name))
+         && (RASTER_ORDER.iter()).all(|feature| *(feature.field)(&mut reported) == vk::TRUE);
+     if raster_order {
+@@ -2356,6 +2394,7 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+         features,
+         extensions: DEVICE_EXTENSIONS
+             .iter()
++            .filter(|&&extension| presentation || extension != ash::khr::swapchain::NAME)
+             .chain(
+                 OPTIONAL_EXTENSIONS
+                     .iter()
+diff --git a/crates/metal2vulkan-runtime/src/import.rs b/crates/metal2vulkan-runtime/src/import.rs
+index 67f469b67..232001824 100644
+--- a/crates/metal2vulkan-runtime/src/import.rs
++++ b/crates/metal2vulkan-runtime/src/import.rs
+@@ -944,7 +944,7 @@ impl Device {
+             bound: Err(unreplayable),
+             vk_mapped: false,
+         };
+-        match unsafe { memory::import(core, &info, length, handle.vk(), None, own) } {
++        match unsafe { memory::import(core, &info, length, handle.vk(), None, false, own) } {
+             Ok(memory) => {
+                 let info = memory.info();
+                 let block = memory::Block::imported(memory, Arc::clone(core), release)
+@@ -1369,6 +1369,40 @@ impl Device {
+         pointer: NonNull<u8>,
+         len: u64,
+         release: Option<Box<dyn FnOnce() + Send>>,
++    ) -> Result<(Block, u32), Error> {
++        // SAFETY: the caller guarantees `pointer` is mapped readable and writable until `release` runs.
++        unsafe { self.import_host_memory_inner(pointer, len, false, release) }
++    }
++
++    /// Like [`Device::import_host_memory`], for host pages that are mapped readable only.
++    ///
++    /// The returned block carries no runtime host mapping (`Buffer::contents` returns `None`),
++    /// and runtime write paths (zeroing, Managed placement, `did_modify_range`, blit writes,
++    /// writable textures over the buffer, visibility result writes, and encoder `WRITE` usage)
++    /// refuse the block with [`Refusal::ReadOnlyBuffer`](crate::Refusal::ReadOnlyBuffer).
++    ///
++    /// # Safety
++    ///
++    /// The `len` bytes at `pointer` are host memory mapped readable (they need not be writable),
++    /// and stay mapped, and not mapped anew, until `release` runs; where the call returns `Err`,
++    /// they are the consumer's again at once. Shaders bound to buffers placed in this block
++    /// must only read from it.
++    pub unsafe fn import_read_only_host_memory(
++        &self,
++        pointer: NonNull<u8>,
++        len: u64,
++        release: Option<Box<dyn FnOnce() + Send>>,
++    ) -> Result<(Block, u32), Error> {
++        // SAFETY: the caller guarantees `pointer` is mapped readable until `release` runs.
++        unsafe { self.import_host_memory_inner(pointer, len, true, release) }
++    }
++
++    unsafe fn import_host_memory_inner(
++        &self,
++        pointer: NonNull<u8>,
++        len: u64,
++        read_only: bool,
++        release: Option<Box<dyn FnOnce() + Send>>,
+     ) -> Result<(Block, u32), Error> {
+         let core = self.core();
+         let handle = ImportHandle::HostMemory;
+@@ -1422,13 +1456,15 @@ impl Device {
+             .push_next(&mut flags);
+         // SAFETY: an import of the caller's memory, at the device's alignment, into a type its
+         // query offered and its buffers can use.
++        let mapping = (!read_only).then(|| Mapping::new(pointer));
+         let memory = unsafe {
+             memory::import(
+                 core,
+                 &info,
+                 len,
+                 handle.vk(),
+-                Some(Mapping::new(pointer)),
++                mapping,
++                read_only,
+                 Own::Import {
+                     handle,
+                     memory_type: index,
+@@ -1498,7 +1534,7 @@ pub(crate) fn surface_import(
+     };
+     // SAFETY: an import of the dma-buf into a type its query offered, its buffers list and its
+     // planes' imports took, of at least the buffer's size.
+-    match unsafe { memory::import(core, &info, len, handle.vk(), None, own) } {
++    match unsafe { memory::import(core, &info, len, handle.vk(), None, false, own) } {
+         Ok(memory) => Ok(memory::Block::new(memory, Arc::clone(core))),
+         Err(ImportFailed::Before(error)) => {
+             // Nothing was imported, so the duplicate is still ours: closed, where it is still
+diff --git a/crates/metal2vulkan-runtime/src/instance.rs b/crates/metal2vulkan-runtime/src/instance.rs
+index f6d86ce07..331a52026 100644
+--- a/crates/metal2vulkan-runtime/src/instance.rs
++++ b/crates/metal2vulkan-runtime/src/instance.rs
+@@ -34,6 +34,9 @@ pub(crate) struct Shared {
+     /// the test at it twice before `vkDestroyInstance`, once parked and once released.
+     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+     pub(crate) park_destroy: std::sync::Mutex<Option<Arc<std::sync::Barrier>>>,
++    /// Whether the consumer presents through Vulkan: false for [`Instance::without_presentation`],
++    /// whose devices neither need nor enable the surface and swapchain extensions.
++    presentation: bool,
+     /// Its devices not yet torn down, which each device's core counts itself among.
+     teardowns: Arc<Teardowns>,
+ }
+@@ -88,6 +91,32 @@ impl Instance {
+         loader: Option<&Path>,
+         extensions: &[&CStr],
+         drivers: &[vk::PFN_vkGetInstanceProcAddr],
++    ) -> Result<Instance, Error> {
++        // SAFETY: the caller provides the loader and driver contracts below.
++        unsafe { Self::create(loader, extensions, drivers, true) }
++    }
++
++    /// Create an instance for a consumer that presents outside Vulkan, such as a native
++    /// display driver importing completed images. Surface and swapchain extensions are
++    /// neither required nor enabled implicitly. All rendering and memory checks remain.
++    ///
++    /// # Safety
++    /// As for [`Instance::with_drivers`]. The consumer must not issue presentation commands
++    /// through the raw handles unless it explicitly enables every extension they require.
++    pub unsafe fn without_presentation(
++        loader: Option<&Path>,
++        extensions: &[&CStr],
++        drivers: &[vk::PFN_vkGetInstanceProcAddr],
++    ) -> Result<Instance, Error> {
++        // SAFETY: the caller's loader and driver contract is unchanged.
++        unsafe { Self::create(loader, extensions, drivers, false) }
++    }
++
++    unsafe fn create(
++        loader: Option<&Path>,
++        extensions: &[&CStr],
++        drivers: &[vk::PFN_vkGetInstanceProcAddr],
++        presentation: bool,
+     ) -> Result<Instance, Error> {
+         // SAFETY: the loader at the caller's path is one, by the caller.
+         let entry = unsafe { load(loader) }.map_err(Error::Loader)?;
+@@ -107,7 +136,11 @@ impl Instance {
+                 own.enumerate_instance_extension_properties(None)
+             })?);
+         }
+-        let names = enabled(&loader, &offered, extensions, !drivers.is_empty())?;
++        let names = if presentation {
++            enabled(&loader, &offered, extensions, !drivers.is_empty())
++        } else {
++            enabled_for(&loader, &offered, extensions, !drivers.is_empty(), false)
++        }?;
+         let pointers: Vec<*const c_char> = names.iter().map(|name| name.as_ptr()).collect();
+         let application = vk::ApplicationInfo::default().api_version(floor::VERSION);
+         // Where the loader offers the listing of portability devices, they are listed too.
+@@ -143,6 +176,7 @@ impl Instance {
+                 extensions: names,
+                 #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+                 park_destroy: std::sync::Mutex::new(None),
++                presentation,
+                 teardowns: Arc::default(),
+             }),
+         })
+@@ -257,8 +291,19 @@ pub(crate) fn enabled(
+     drivers: &[CString],
+     extensions: &[&CStr],
+     direct: bool,
++) -> Result<Vec<CString>, Error> {
++    enabled_for(loader, drivers, extensions, direct, true)
++}
++
++pub(crate) fn enabled_for(
++    loader: &[CString],
++    drivers: &[CString],
++    extensions: &[&CStr],
++    direct: bool,
++    presentation: bool,
+ ) -> Result<Vec<CString>, Error> {
+     let mut names: Vec<CString> = (floor::INSTANCE_EXTENSIONS.iter())
++        .filter(|&&name| presentation || name != ash::khr::surface::NAME)
+         .map(|&name| name.to_owned())
+         .collect();
+     let lists =
+@@ -322,7 +367,7 @@ impl PhysicalDevice {
+     pub fn check(&self) -> Result<floor::Capabilities, floor::BelowFloor> {
+         let (entry, instance) = self.instance.raw();
+         // SAFETY: the instance listed the device, and was created at the floor's version.
+-        unsafe { floor::check(entry, instance, self.raw) }
++        unsafe { floor::check_for(entry, instance, self.raw, self.instance.shared.presentation) }
+     }
+ 
+     /// [`check`](Self::check), for the device tests: the answer of the device as one that lists
+diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
+index 091419ddb..8cf0708ee 100644
+--- a/crates/metal2vulkan-runtime/src/lib.rs
++++ b/crates/metal2vulkan-runtime/src/lib.rs
+@@ -8,6 +8,7 @@
+ 
+ #![warn(missing_docs)]
+ 
++mod adreno_compat;
+ mod alias;
+ mod arena;
+ mod arrays;
+@@ -96,6 +97,8 @@ pub use arrays::{IndexClass, IndexGrant, ResourceId};
+ pub use blit::{BlitCommandEncoder, BlitOption, BufferLayout, TexturePlace};
+ pub use block::Block;
+ pub use buffer::{Buffer, ModifiedRange, MAX_BUFFER_LENGTH, WHOLE_COPY_IN};
++pub use cache::{hakios_cache_counts, hakios_creation_counts};
++pub use record::hakios_idle_pools_most;
+ pub use command::{CommandBuffer, CommandBufferError, CommandBufferStatus, DeviceLoss};
+ pub use command_records::{CommandRecord, CommandRecords, RecordedDraw};
+ pub use counters::{
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index c472fae4a..54dc84e32 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -612,6 +612,7 @@ pub(crate) struct Memory {
+     /// The device address of the block's first byte.
+     pub(crate) address: u64,
+     pub(crate) mapping: Option<Mapping>,
++    pub(crate) read_only: bool,
+     /// Its memory type is device-local.
+     device_local: bool,
+     /// A Private block in another memory type than the Private one, which was out of memory.
+@@ -1196,6 +1197,15 @@ pub(crate) struct Pool {
+     /// The block-maker thread found the device quiet and gave back what it kept ([`QUIET_NANOS`]):
+     /// it makes nothing ahead of need until the next event, which clears this and wakes it.
+     quiet: AtomicBool,
++    /// The block-maker thread sleeps no longer than to the end of the quiet time it read with no
++    /// command buffer in flight, and waits for nothing the end of one changes: at that time it
++    /// reads the last end again, so the last command buffer's end need not wake it
++    /// ([`ended`](Self::ended)). Set under the pool's lock as it goes to sleep, and cleared as a
++    /// pass begins, before the pass reads the command buffers in flight.
++    sleeps_to_quiet: AtomicBool,
++    /// The calls that wait for no command buffer to be in flight
++    /// ([`await_retired`](Self::await_retired)), each counted before it reads whether one is.
++    awaiting_retired: AtomicU64,
+     /// When the last command buffer in flight ended ([`ended`](Self::ended)), on the idle rule's
+     /// clock ([`clock`](Self::clock)): the quiet time runs from it, or from the last event, the
+     /// later.
+@@ -1717,6 +1727,7 @@ impl Carve {
+             buffer: self.buffer,
+             address: self.address,
+             mapping: self.mapping,
++            read_only: false,
+             device_local: self.device_local,
+             spilled: self.spilled,
+             own: None,
+@@ -1799,6 +1810,8 @@ impl Pool {
+             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+             rounds: AtomicU64::new(0),
+             awaiting: AtomicBool::new(false),
++            sleeps_to_quiet: AtomicBool::new(false),
++            awaiting_retired: AtomicU64::new(0),
+             mappings,
+             counters,
+             granule: GRANULE.max(granularity.next_power_of_two()),
+@@ -1908,15 +1921,22 @@ impl Pool {
+     /// A command buffer committed retired, completed or ended; `unbound` as it was committed
+     /// ([`committed`](Self::committed)). Each notes when it ended, before it leaves the count, so
+     /// a thread that reads none in flight reads the last one's end too; the last one in flight
+-    /// wakes the calls waiting for none to be ([`await_retired`](Self::await_retired)) and the
+-    /// block-maker thread, whose quiet time may start from then ([`QUIET_NANOS`]).
++    /// wakes the calls waiting for none to be ([`await_retired`](Self::await_retired)), and the
++    /// block-maker thread, whose quiet time may start from then ([`QUIET_NANOS`]), where it does not
++    /// sleep to such a time already ([`sleeps_to_quiet`](Self::sleeps_to_quiet)). The end leaves the
++    /// count before it reads either, and each is set or cleared before its thread reads the count,
++    /// so the end wakes a thread that read it in flight.
+     pub(crate) fn ended(&self, unbound: bool) {
+         if unbound {
+             self.unbound_in_flight.fetch_sub(1, Ordering::SeqCst);
+         }
+         self.last_end.fetch_max(self.clock(), Ordering::SeqCst);
+         let last = self.in_flight.fetch_sub(1, Ordering::SeqCst) == 1;
+-        if last {
++        let wanted = || {
++            !self.sleeps_to_quiet.load(Ordering::SeqCst)
++                || self.awaiting_retired.load(Ordering::SeqCst) != 0
++        };
++        if last && wanted() {
+             let mut state = self.lock();
+             self.wake(&mut state);
+         }
+@@ -1926,6 +1946,7 @@ impl Pool {
+     /// ([`in_flight`](Self::in_flight)): true once none is, false at the deadline. Woken by the
+     /// last one's end ([`ended`](Self::ended)), which takes the pool's lock to wake it.
+     pub(crate) fn await_retired(&self, deadline: Option<Instant>) -> bool {
++        self.awaiting_retired.fetch_add(1, Ordering::SeqCst);
+         let mut state = self.lock();
+         let retired = loop {
+             if self.in_flight() == 0 {
+@@ -1940,6 +1961,7 @@ impl Pool {
+             };
+         };
+         drop(state);
++        self.awaiting_retired.fetch_sub(1, Ordering::SeqCst);
+         retired
+     }
+ 
+@@ -3797,6 +3819,8 @@ pub(crate) fn run(core: Arc<Core>) {
+         let passes = state.passes_asked;
+         // Awake, the thread weighs every event as it looks: none needs to wake it.
+         pool.due_events.store(u64::MAX, Ordering::SeqCst);
++        // Before the command buffers in flight are read: the end of one read here wakes the thread.
++        pool.sleeps_to_quiet.store(false, Ordering::SeqCst);
+         // The device's events counted, and whether the device is quiet: no command buffer in
+         // flight, and no event for the quiet time since the later of the last event's time and
+         // the last command buffer's end. The time is read after the count, so it is no older than
+@@ -3977,7 +4001,8 @@ pub(crate) fn run(core: Arc<Core>) {
+         }
+         // In use, the device is quiet at `quiet_at` where nothing changes; quiet, the next event
+         // wakes the thread ([`Pool::event`]).
+-        if let Some(at) = quiet_at.filter(|_| !quiet) {
++        let to_quiet = quiet_at.filter(|_| !quiet);
++        if let Some(at) = to_quiet {
+             wake = wake.min(Wake {
+                 at: Some(at),
+                 events: None,
+@@ -4002,6 +4027,10 @@ pub(crate) fn run(core: Arc<Core>) {
+         // read, so a round before that store is seen by that read, and a round after it takes the
+         // lock in `Pool::retired` and wakes the thread, counted.
+         pool.awaiting.store(held, Ordering::SeqCst);
++        // A class whose make the host-memory limit refused is looked at again as the device's work
++        // ends: what the work held may have left the charge.
++        let limited = state.limited.iter().any(Option::is_some);
++        (pool.sleeps_to_quiet).store(to_quiet.is_some() && !limited, Ordering::SeqCst);
+         state.maker = Maker::Asleep(state.wakes);
+         pool.tell(&state);
+         state = match wake.at {
+@@ -4825,6 +4854,7 @@ pub(crate) unsafe fn import(
+     block_len: u64,
+     handle: vk::ExternalMemoryHandleTypeFlags,
+     mapping: Option<Mapping>,
++    read_only: bool,
+     own: Own,
+ ) -> Result<Memory, ImportFailed> {
+     let device = &core.device;
+@@ -4926,6 +4956,7 @@ pub(crate) unsafe fn import(
+         buffer,
+         address,
+         mapping,
++        read_only,
+         device_local: core.device_local & (1 << info.memory_type_index) != 0,
+         spilled: false,
+         own: Some(own),
+@@ -5072,6 +5103,7 @@ pub(crate) fn bound_block(core: &Arc<Core>, parts: SparseParts, release: Option<
+         // SAFETY: the buffer has device-address usage, and it is sparse.
+         address: unsafe { address_of(core, buffer) },
+         mapping: None,
++        read_only: false,
+         device_local: core.device_local & (1 << index) != 0,
+         spilled: false,
+         own: Some(Own::Import {
+@@ -5118,6 +5150,7 @@ pub(crate) fn sparse_block(
+             buffer,
+             address,
+             mapping: None,
++            read_only: false,
+             device_local,
+             spilled: false,
+             own: Some(own),
+@@ -5267,6 +5300,7 @@ pub(crate) unsafe fn export(
+         buffer,
+         address,
+         mapping: None,
++        read_only: false,
+         device_local: core.device_local & (1 << index) != 0,
+         spilled: false,
+         own: Some(Own::Export {
+@@ -5334,6 +5368,7 @@ pub(crate) unsafe fn export_surface(
+         buffer: vk::Buffer::null(),
+         address: 0,
+         mapping: None,
++        read_only: false,
+         device_local: core.device_local & (1 << index) != 0,
+         spilled: false,
+         own: Some(Own::Export { handle, bytes: len }),
+@@ -5419,6 +5454,7 @@ pub(crate) unsafe fn surface_view(
+         buffer,
+         address,
+         mapping: None,
++        read_only: false,
+         device_local: under.memory.device_local,
+         spilled: false,
+         own: Some(Own::Surface {
+diff --git a/crates/metal2vulkan-runtime/src/pipeline.rs b/crates/metal2vulkan-runtime/src/pipeline.rs
+index 671411211..568ef6e06 100644
+--- a/crates/metal2vulkan-runtime/src/pipeline.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline.rs
+@@ -2052,6 +2052,7 @@ pub(crate) fn timed_creation(
+         Err(_) => vk::PipelineCreationFeedbackFlags::empty(),
+     };
+     core.counters.pipeline_creation(nanos, flags);
++    cache::hk::created(nanos);
+     made
+ }
+ 
+diff --git a/crates/metal2vulkan-runtime/src/reaper.rs b/crates/metal2vulkan-runtime/src/reaper.rs
+index 68fcd1221..605572567 100644
+--- a/crates/metal2vulkan-runtime/src/reaper.rs
++++ b/crates/metal2vulkan-runtime/src/reaper.rs
+@@ -55,6 +55,7 @@ struct State {
+ 
+ pub(crate) enum Job {
+     Free(Free),
++    PublishCache(std::sync::mpsc::SyncSender<bool>),
+     /// A released texture's image, of its bytes, which an upload held past the texture: the
+     /// release is looked at under the work lock, which the texture's drop may run under
+     /// ([`Work::release`](crate::submit::Work::release)). Nothing where the image is gone.
+@@ -174,7 +175,7 @@ impl Reaper {
+     /// Queues a job. A free or a released image counts as a release waiting until it is done
+     /// ([`Reaper::done`]). Once the reaper has ended, a free waits for the core's drop.
+     pub(crate) fn give(&self, job: Job) {
+-        if !matches!(job, Job::Teardown(_)) {
++        if !matches!(job, Job::Teardown(_) | Job::PublishCache(_)) {
+             self.counters.rise(Gauge::ReleasesWaiting);
+         }
+         let wake = {
+@@ -237,7 +238,8 @@ impl Reaper {
+                     self.done();
+                 }
+                 Job::Released(..) => self.done(),
+-                Job::Teardown(_) => {}
++                // (a publish's asker stops waiting when its reply's sender drops here)
++                Job::Teardown(_) | Job::PublishCache(_) => {}
+             }
+         }
+     }
+@@ -499,6 +501,12 @@ fn do_job(core: &Arc<Core>, job: Job) {
+             }
+             reaper.done();
+         }
++        Job::PublishCache(reply) => {
++            while let Some(change) = core.caches.next_change() {
++                core.caches.change(change, &core.counters);
++            }
++            let _ = reply.send(core.caches.publish(&core.device, &core.counters));
++        }
+         Job::Teardown(teardown) => teardown(core),
+     }
+ }
+diff --git a/crates/metal2vulkan-runtime/src/record.rs b/crates/metal2vulkan-runtime/src/record.rs
+index 76997a261..f9d724372 100644
+--- a/crates/metal2vulkan-runtime/src/record.rs
++++ b/crates/metal2vulkan-runtime/src/record.rs
+@@ -23,6 +23,26 @@ pub(crate) const IDLE_MAX: usize = 64;
+ /// 28 (Iris Xe), outside the moments a play's work drained; 48 is the most and a third.
+ pub(crate) const WARM: usize = 48;
+ 
++/// (hakios, gpu-perf 2026-11-24, ported 2026-12-17) `METAL2VULKAN_SPARE_COMMAND_POOLS=N` (boot-arg m2v_pools=N): the most
++/// idle pools the device keeps, 8 at least, in place of [`IDLE_MAX`]; past them a pool given back is destroyed, its command
++/// buffers and their Turnip command streams with it. A kept idle pool holds the last (largest) BO of each command stream
++/// of each of its command buffers (Turnip's tu_cs_reset keeps one); the window server held 4106 Turnip BOs of 64 KiB or
++/// less after 40 minutes on the old runtime with every pool kept. The pools that keep their memory at the reset are at
++/// most [`WARM`] and at most this.
++pub fn hakios_idle_pools_most() -> usize {
++    static MOST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
++    *MOST.get_or_init(|| {
++        std::env::var("METAL2VULKAN_SPARE_COMMAND_POOLS")
++            .ok()
++            .and_then(|value| value.trim().parse::<usize>().ok())
++            .map_or(IDLE_MAX, |most| most.max(8))
++    })
++}
++
++fn warm_most() -> usize {
++    WARM.min(hakios_idle_pools_most())
++}
++
+ /// The most command buffers a quiet device's idle recorders keep past the first of each pool,
+ /// over all of them, in the recorders the next takes reach first; the driver's memory behind the
+ /// rest goes back ([`Recorders::cut_idle`]). So the first frame after a quiet second makes none
+@@ -592,7 +612,7 @@ impl Recorders {
+     pub(crate) fn give_back(&self, core: &Core, mut recorder: Recorder) {
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+         (self.resets).fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+-        let warm = lock(&self.idle).warm.len() < WARM;
++        let warm = lock(&self.idle).warm.len() < warm_most();
+         let flags = match warm {
+             true => vk::CommandPoolResetFlags::empty(),
+             false => vk::CommandPoolResetFlags::RELEASE_RESOURCES,
+@@ -632,13 +652,13 @@ impl Recorders {
+     /// `at`; past [`IDLE_MAX`] it goes to the reaper.
+     fn put(&self, core: &Core, recorder: Recorder, warm: bool, at: Option<usize>) {
+         let mut idle = lock(&self.idle);
+-        if idle.warm.len() + idle.cold.len() >= IDLE_MAX {
++        if idle.warm.len() + idle.cold.len() >= hakios_idle_pools_most() {
+             drop(idle);
+             return retire(core, recorder);
+         }
+         // Under the lock, so the take that finds it falls the gauge after this.
+         (core.counters).rise_by(Gauge::IdleRecorderCommandBuffers, recorder.held());
+-        let list = match warm && idle.warm.len() < WARM {
++        let list = match warm && idle.warm.len() < warm_most() {
+             true => &mut idle.warm,
+             false => &mut idle.cold,
+         };
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 2755daa72..ed9387496 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -1852,14 +1852,26 @@ fn render_pipeline_state(
+                 // A content for a pass's 2D arrays or for its draws' bindings has no record of
+                 // its own, nor has one that reads its commands' records, whose name would be that
+                 // of the state's content under the device's other form of executions.
+-                let own = (arrays, words, aliases.any(), chroma.any()) == (0, 0, false, false)
+-                    && !reads_records(core, descriptor);
++                let own = (arrays, words, aliases.any(), chroma.any()) == (0, 0, false, false);
++                let keeps = !reads_records(core, descriptor);
++                let made_for: MadeFor = (arrays, words, aliases.clone(), chroma);
++                // (hakios 2026-12-17) a content made for its pass's 2D arrays or its draws'
++                // bindings keeps a record too, under the descriptor's key and what it was made
++                // for: these are made at a draw, on the encoding thread, so without one every
++                // launch decoded and specialized their functions again at their first draw.
++                let variant;
++                let content = match own {
++                    true => content,
++                    false => {
++                        variant = variant_record_key(content, &made_for);
++                        &variant
++                    }
++                };
+                 let content = (content, chroma.kinds.maps());
+-                let record = match own {
++                let record = match keeps {
+                     true => recorded(core, descriptor, content),
+                     false => None,
+                 };
+-                let made_for: MadeFor = (arrays, words, aliases.clone(), chroma);
+                 // The lowerings a record names, or those made now, which a content of its own
+                 // keeps in its record, its no inputs form's fragment lowering with them where
+                 // it needs one ([`Bare`]).
+@@ -1877,6 +1889,9 @@ fn render_pipeline_state(
+                     }
+                 };
+                 let mut bared = false;
++                if keeps {
++                    LINK_KEY.with(|key| key.set(Some(linked_key(content, &lowerings))));
++                }
+                 let compiled =
+                     RenderCompiled::of(core, &lowered, made_for.clone(), &budget, || {
+                         if let Some(bare) = bare {
+@@ -1895,8 +1910,10 @@ fn render_pipeline_state(
+                             lowered_content(core, bare_base, &made_for, inputs, &budget)?;
+                         (lowerings.bare, bared) = (made.fragment, true);
+                         Ok(bare)
+-                    })?;
+-                if own && (!kept || bared) {
++                    });
++                LINK_KEY.with(|key| key.set(None));
++                let compiled = compiled?;
++                if keeps && (!kept || bared) {
+                     cache::keep_record(core, content, &lowerings);
+                 }
+                 Ok((core.kernels).keep_render(key, Arc::new(compiled), &core.counters))
+@@ -2919,6 +2936,44 @@ fn lowered_content(
+     lowered
+ }
+ 
++thread_local! {
++    /// (hakios 2026-12-17) The key the next [`RenderCompiled::of`] on this thread keeps and reads
++    /// its linked render pipeline under ([`linked_key`]); taken by it, none for other callers.
++    static LINK_KEY: std::cell::Cell<Option<Hash256>> = const { std::cell::Cell::new(None) };
++}
++
++/// (hakios 2026-12-17) The key of the linked render pipeline of the content of record key
++/// `content` lowered as `lowerings` name: the translator's link is a function of the descriptor,
++/// which the record key covers with what it was made for, and of the lowered stages.
++fn linked_key((content, extended): (&Hash256, bool), lowerings: &Lowerings) -> Hash256 {
++    use sha2::Digest;
++    let mut hasher = sha2::Sha256::new();
++    hasher.update(b"hakios-linked-1");
++    hasher.update(content);
++    hasher.update([u8::from(extended)]);
++    for stage in [lowerings.vertex, lowerings.fragment] {
++        match stage {
++            Some(key) => {
++                hasher.update([1u8]);
++                hasher.update(key);
++            }
++            None => hasher.update([0u8]),
++        }
++    }
++    hasher.finalize().into()
++}
++
++/// (hakios 2026-12-17) The record key of a content made for `made_for` beside descriptor key digest
++/// `content`: SHA-256 of a tag, the digest and what it was made for.
++fn variant_record_key(content: &Hash256, made_for: &MadeFor) -> Hash256 {
++    use sha2::Digest;
++    let mut hasher = sha2::Sha256::new();
++    hasher.update(b"hakios-variant-record-1");
++    hasher.update(content);
++    hasher.update(format!("{made_for:?}").as_bytes());
++    hasher.finalize().into()
++}
++
+ /// `descriptor` with each `Function` stage the lowering its content's record names, where the
+ /// cache directory holds the record of `content`, the descriptor's key and whether the content
+ /// holds the map of extended-range textures (`Kinds::maps`), and every lowering it
+@@ -3094,10 +3149,31 @@ impl RenderCompiled {
+     ) -> Result<RenderCompiled, Error> {
+         let translator = &core.translator;
+         let of = TranslatorCall::Render;
+-        let pipeline = translating(core, of, || {
+-            translator.compile_render_pipeline(lowered, budget)
+-        })
+-        .map_err(Error::translation)?;
++        // (hakios 2026-12-17) LINK_HELD again: the link of a recorded content's lowered stages is
++        // kept and read back ([`LINK_KEY`], `Caches::linked`), not linked again at every launch.
++        let link_key = LINK_KEY.with(std::cell::Cell::take);
++        let held = link_key.and_then(|key| {
++            core.caches.linked(&key, |bytes| {
++                <RenderPipeline as metal2vulkan::cache::PipelineArtifact>::from_bytes(bytes, translator).ok()
++            })
++        });
++        let pipeline = match held {
++            Some(pipeline) => pipeline,
++            None => {
++                let pipeline = translating(core, of, || {
++                    translator.compile_render_pipeline(lowered, budget)
++                })
++                .map_err(Error::translation)?;
++                if let Some(key) = link_key {
++                    cache::keep_linked(
++                        core,
++                        &key,
++                        metal2vulkan::cache::PipelineArtifact::to_bytes(&pipeline),
++                    );
++                }
++                pipeline
++            }
++        };
+         let colors = (lowered.color_attachments).map(|color| color.map(|c| c.pixel_format));
+         let inputs = core.use_inputs(lowered.raster_sample_count)
+             && reads_input_attachments(&pipeline.layout.sets);
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 934b27ecf..4d27f44ce 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -1909,6 +1909,17 @@ fn begin(
+     let visibility = match *source {
+         Source::New(descriptor) => {
+             pass.check(core, descriptor)?;
++            // A pass writes its attachments, its resolves and its visibility results: none of them
++            // may lie in a read-only host-memory import (`Device::import_read_only_host_memory`).
++            if descriptor
++                .visibility_result_buffer
++                .as_ref()
++                .is_some_and(|b| b.is_read_only())
++                || pass.targets().any(|t| t.texture.is_over_read_only_buffer())
++                || (pass.resolving && pass.resolves().any(|r| r.texture.is_over_read_only_buffer()))
++            {
++                return Err(Error::Refused(Refusal::ReadOnlyBuffer));
++            }
+             // Make the image of floats before recording commands.
+             pass.floats(&building.device)?;
+             for (c, slot) in descriptor.color_attachments.iter().zip(&pass.colors) {
+@@ -5089,12 +5100,16 @@ impl RenderCommandEncoder {
+         resource: Resource<'_>,
+         usage: ResourceUsage,
+     ) -> Result<(), Error> {
++        let writes = usage.access().is_some_and(Access::writes);
+         let building = self.building();
+         let (id, host, unstored, texture, span, place) = match resource {
+             Resource::Buffer(buffer) => {
+                 if !buffer.is_of(building.device.core()) {
+                     return Err(Error::Refused(Refusal::OtherDevice));
+                 }
++                if writes && buffer.is_read_only() {
++                    return Err(Error::Refused(Refusal::ReadOnlyBuffer));
++                }
+                 building.keep(buffer);
+                 let id = [buffer.id(), buffer.tracked_id()];
+                 let place = BufferObject::object(buffer).placement().cloned();
+@@ -5116,6 +5131,9 @@ impl RenderCommandEncoder {
+                     building.invalid_resource();
+                     return Ok(());
+                 }
++                if writes && texture.is_over_read_only_buffer() {
++                    return Err(Error::Refused(Refusal::ReadOnlyBuffer));
++                }
+                 // SAFETY: the encoder's declarations hold the borrow, and they end before its
+                 // command buffer commits.
+                 let lent = unsafe { building.lend_texture(texture) };
+diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
+index beff05875..7970a8929 100644
+--- a/crates/metal2vulkan-runtime/src/submit.rs
++++ b/crates/metal2vulkan-runtime/src/submit.rs
+@@ -2236,6 +2236,25 @@ impl Work {
+         self.wake();
+     }
+ 
++    /// Gives back the place of `cb`, enqueued and never to be committed, so that its queue's later
++    /// command buffers no longer wait behind it. Nothing where it has none, or is committed.
++    pub(crate) fn leave(&self, cb: &Arc<CbInner>) {
++        let mut state = self.lock();
++        let Some(fifo) = (state.fifos.iter_mut()).find(|fifo| fifo.queue.is(&cb.queue)) else {
++            return;
++        };
++        let place = (fifo.entries.iter())
++            .position(|entry| Arc::ptr_eq(&entry.cb, cb) && entry.pending.is_none());
++        // `cb` is the caller's too, so the entry's reference is not the last one, whose drop
++        // would take locks under this one.
++        if let Some(at) = place {
++            fifo.entries.remove(at);
++            state.dirty = true;
++            drop(state);
++            self.wake();
++        }
++    }
++
+     /// Closes the device to commits and uploads, and tells the submit thread to end.
+     pub(crate) fn stop(&self) {
+         let mut state = self.lock();
+@@ -2738,7 +2757,7 @@ impl WorkState {
+             return;
+         };
+         let empty = pending.gpu.is_empty() && !captured.waits_for(pending.seq);
+-        if entry.error.is_some() || empty || pending.gpu.presents() {
++        if entry.error.is_some() || empty || pending.gpu.schedules_after_submit() {
+             fifo.send_through = fifo.send_through.max(entry.place);
+             return;
+         }
+@@ -3018,7 +3037,8 @@ impl WorkState {
+         else {
+             return Step::Staged;
+         };
+-        if held.is_none() && !pending.gpu.presents() {
++        let native_presentation = pending.gpu.native_presentation;
++        if held.is_none() && !pending.gpu.schedules_after_submit() {
+             let scheduled = std::mem::take(&mut pending.handlers.scheduled);
+             cb.scheduled(now, !scheduled.is_empty());
+             if !scheduled.is_empty() {
+@@ -3032,7 +3052,9 @@ impl WorkState {
+         // A command buffer held for room behind it joins it or, not taken, sends it first: with
+         // room the two would have been staged together.
+         let held_behind = (fifo.entries.front()).is_some_and(|entry| entry.held.is_some());
+-        if signals {
++        // A native display write goes at once, as a signal does: the consumer's display waits on
++        // the fence its submission makes (`CommandBuffer::schedule_native_presentation`).
++        if signals || native_presentation {
+             return Step::Goes(index);
+         }
+         if held_behind || !fifo.goes(stop) {
+@@ -3308,6 +3330,19 @@ impl Fifo {
+         })
+     }
+ 
++    /// Whether its head, with no group held, waits for room or may since have waited for it
++    /// ([`WorkState::waits_for_room`]): committed, no segment of it staged, one that signals an
++    /// event, behind two submissions or more. It asks nothing of the queue's expected run, which the
++    /// completion thread changes at any time: a head found waiting is one of these still at the
++    /// pass's end.
++    fn may_wait(&self) -> bool {
++        self.in_flight.len() >= 2
++            && self.head().is_some_and(|head| {
++                let mut segments = head.gpu.segments.iter();
++                head.next == 0 && segments.any(|segment| !segment.signals.is_empty())
++            })
++    }
++
+     /// The place in the commit order of the first command buffer its group holds: the first that
+     /// finished in it, else its head, whose segments it holds; `u64::MAX` with no group.
+     fn first_committed(&self) -> u64 {
+@@ -3638,16 +3673,12 @@ fn pass<'a>(core: &'a Core, mut state: MutexGuard<'a, WorkState>) -> MutexGuard<
+             state = work.lock();
+         }
+     }
+-    let holds = |fifo: &Fifo| {
+-        fifo.entries
+-            .front()
+-            .is_some_and(|entry| entry.held.is_some())
+-    };
+     // What a queue holds goes once its first submission in flight completes, so completions
+     // short of that one, as a group's members before its last, wake nothing. One during the pass
+-    // saw the mark of 0 and wakes the thread again.
++    // saw the mark of 0 and wakes the thread again. A head that waits for room counts scheduled or
++    // not (`WorkState::hold`): a wait of a later segment of its may be one its own signal answers.
+     let wake_at = (state.fifos.iter())
+-        .filter(|fifo| fifo.group.is_some() || holds(fifo))
++        .filter(|fifo| fifo.group.is_some() || fifo.may_wait())
+         .map(|fifo| (fifo.in_flight.front()).map_or(0, |&(value, _)| value))
+         .min()
+         .unwrap_or(u64::MAX);
+@@ -4367,7 +4398,7 @@ fn submit(
+                     *error = Some(CommandBufferError::OutOfMemory);
+                     core.counters.count(Metric::CommandBuffersOutOfMemory);
+                 }
+-                if error.is_none() && pending.gpu.presents() {
++                if error.is_none() && pending.gpu.schedules_after_submit() {
+                     let scheduled = std::mem::take(&mut pending.handlers.scheduled);
+                     cb.scheduled(called, !scheduled.is_empty());
+                     if !scheduled.is_empty() {
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 1e0f799dc..75c5a94af 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -8864,6 +8864,10 @@ impl Texture {
+         self.view(pixel_format, texture_type, levels, slices, None, index)
+     }
+ 
++    pub(crate) fn is_over_read_only_buffer(&self) -> bool {
++        self.inner.over().is_some_and(|b| b.is_read_only())
++    }
++
+     /// `newTextureViewWithPixelFormat:textureType:levels:slices:swizzle:`: the view
+     /// [`Texture::new_texture_view`] makes, its texels sampled and read through `swizzle`
+     /// combined with this texture's own, as Metal combines them: each channel the view takes from
+@@ -9688,6 +9692,9 @@ impl Texture {
+         bytes_per_image: u64,
+     ) -> Result<(), Error> {
+         crate::command::not_in_scheduled_handler()?;
++        if self.is_over_read_only_buffer() {
++            return Err(Error::Refused(Refusal::ReadOnlyBuffer));
++        }
+         let inner = &self.inner;
+         let len = bytes.len() as u64;
+         let Some(copy) = inner.copy(region, level, slice, len, bytes_per_row, bytes_per_image)?
+@@ -10395,13 +10402,36 @@ pub(crate) trait TextureObject {
+         plane: Option<u32>,
+         layers: u32,
+     ) -> Result<Attachment, Error> {
+-        let d = &self.object().descriptor;
++        let object = self.object();
++        let d = &object.descriptor;
+         if !d.usage.is_empty() && !d.usage.contains(TextureUsage::RENDER_TARGET) {
+             if let Some(cause) = self.unrendered() {
+-                return Err(Error::Refused(Refusal::AttachmentUsage {
+-                    pixel_format: d.pixel_format,
+-                    cause,
+-                }));
++                // (ios-hyper) Apple's GPUs render into a texture of a renderable format whatever
++                // usage it was made with, and MapKit's snapshots do. The runtime draws into a plain
++                // colour texture; here into every one whose image takes an attachment, as a pass
++                // resolves into it (`resolve_attachment`): depth, several samples, a format held as
++                // another.
++                let renders = vk::ImageUsageFlags::COLOR_ATTACHMENT
++                    | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
++                let takes = (object.image_of()).is_some_and(|image| image.usage.intersects(renders));
++                static TOLD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
++                if TOLD.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
++                    eprintln!(
++                        "metal2vulkan: a pass draws into a texture made without RenderTarget: {:?} {}x{} \
++                         usage {:?}: {}",
++                        d.pixel_format,
++                        d.width,
++                        d.height,
++                        d.usage,
++                        if takes { "drawn" } else { "refused, its image takes no attachment" }
++                    );
++                }
++                if !takes {
++                    return Err(Error::Refused(Refusal::AttachmentUsage {
++                        pixel_format: d.pixel_format,
++                        cause,
++                    }));
++                }
+             }
+         }
+         self.attachment_view(level, slice, plane, layers)
+@@ -12440,6 +12470,14 @@ impl Buffer {
+         unplaced: Unplaced,
+         fence: Option<&mut dyn RestoreFence>,
+     ) -> Result<Texture, Error> {
++        // A read-only host-memory import takes no texture that writes its bytes.
++        if self.is_read_only()
++            && descriptor
++                .usage
++                .intersects(TextureUsage::SHADER_WRITE | TextureUsage::RENDER_TARGET)
++        {
++            return Err(Error::Refused(Refusal::ReadOnlyBuffer));
++        }
+         over_format(descriptor)?;
+         let d = self.over_descriptor(descriptor);
+         if d.texture_type == TextureType::TextureBuffer {
+diff --git a/crates/metal2vulkan/src/bind/argument_buffer.rs b/crates/metal2vulkan/src/bind/argument_buffer.rs
+index f38abd561..22acd6bfd 100644
+--- a/crates/metal2vulkan/src/bind/argument_buffer.rs
++++ b/crates/metal2vulkan/src/bind/argument_buffer.rs
+@@ -343,15 +343,13 @@ impl ArgumentBufferLayout {
+ 
+     /// Where argument `index` lands: in the last member whose indices hold it, inside a struct
+     /// member's element as that element's layout says. `None` when no member holds it.
+-    #[cfg(test)]
+-    pub(crate) fn argument(&self, index: u32) -> Option<ArgumentPlace> {
++    pub fn argument(&self, index: u32) -> Option<ArgumentPlace> {
+         self.place(index, 0)
+     }
+ 
+     /// [`argument`](Self::argument) for a layout whose byte 0 is at `base`. A struct element
+     /// that does not hold the index leaves it to the members before; the recursion is as deep as
+     /// the layout's struct nesting, which the build capped.
+-    #[cfg(test)]
+     fn place(&self, index: u32, base: u64) -> Option<ArgumentPlace> {
+         self.members.iter().rev().find_map(|m| {
+             let rel = index.checked_sub(m.id)?;
+@@ -629,10 +627,9 @@ pub(crate) fn entry_layout(
+ }
+ 
+ /// Where one argument index lands ([`ArgumentBufferLayout::argument`]).
+-#[cfg(test)]
+ #[non_exhaustive]
+ #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+-pub(crate) struct ArgumentPlace {
++pub struct ArgumentPlace {
+     pub ty: ArgumentType,
+     /// Byte offset in the argument buffer.
+     pub offset: u64,
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 84f6858fe..4ea531d10 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2532;
++pub const SEMANTICS_VERSION: u32 = 2533;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+@@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 648;
+ /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
+ /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
+ /// keeps no history.
+-pub const RUNTIME_VERSION: u32 = 2716;
++pub const RUNTIME_VERSION: u32 = 2717;
+ 
+ /// Writes a digest as lowercase hex.
+ pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
+diff --git a/crates/metal2vulkan/src/lower/emit.rs b/crates/metal2vulkan/src/lower/emit.rs
+index 91c70cb09..083267738 100644
+--- a/crates/metal2vulkan/src/lower/emit.rs
++++ b/crates/metal2vulkan/src/lower/emit.rs
+@@ -1588,6 +1588,13 @@ impl CodeEmitter for Emitter<'_> {
+         self.cx.operand(fb, v)
+     }
+ 
++    fn case_literal(&self, v: ValueId, l: u64) -> u64 {
++        match self.cx.plan.selectors.get(&v) {
++            Some(form) => crate::lower::select::remapped_literal(form, l),
++            None => l,
++        }
++    }
++
+     fn selector(&mut self, v: ValueId, fb: &mut FunctionBuilder<'_>) -> BResult<SValue> {
+         let Some(form) = self.cx.plan.selectors.get(&v).copied() else {
+             return Err(self.cx.fail(format!("switch selector {v:?} has no form")));
+@@ -1631,6 +1638,47 @@ impl CodeEmitter for Emitter<'_> {
+                 let miss = k(fb, miss)?;
+                 fb.select(fits, low, miss)
+             }
++            SelectorForm::Remap64 {
++                miss,
++                n,
++                wide,
++                alias,
++            } => {
++                let u64_ = fb.module().ty(Type::Int {
++                    width: 64,
++                    signed: false,
++                })?;
++                let wide_k = |fb: &mut FunctionBuilder<'_>, n: u64| -> BResult<SValue> {
++                    let c = fb.module().constant(Constant::Scalar {
++                        ty: u64_,
++                        bits: ConstBits(n),
++                    })?;
++                    fb.module().const_value(c)
++                };
++                let shift = wide_k(fb, 32)?;
++                let high = fb.binary(BinOp::ShiftRightLogical, x, shift)?;
++                let zero = wide_k(fb, 0)?;
++                let fits = fb.binary(BinOp::IEqual, high, zero)?;
++                let low = fb.convert(ConvOp::UConvert, x, u32_)?;
++                let miss_v = k(fb, miss)?;
++                let count = usize::from(n).min(crate::lower::select::REMAP_WIDE);
++                // a fitting value equal to an alias is no literal: miss
++                let mut narrow = low;
++                for &a in &alias[..count] {
++                    let av = k(fb, a)?;
++                    let is_alias = fb.binary(BinOp::IEqual, low, av)?;
++                    narrow = fb.select(is_alias, miss_v, narrow)?;
++                }
++                // a wide value: the alias of the wide literal it equals, else miss
++                let mut far = miss_v;
++                for i in 0..count {
++                    let wv = wide_k(fb, wide[i])?;
++                    let eq = fb.binary(BinOp::IEqual, x, wv)?;
++                    let av = k(fb, alias[i])?;
++                    far = fb.select(eq, av, far)?;
++                }
++                fb.select(fits, narrow, far)
++            }
+         }
+     }
+ 
+diff --git a/crates/metal2vulkan/src/lower/select.rs b/crates/metal2vulkan/src/lower/select.rs
+index fd1d1ff21..3e8ef9568 100644
+--- a/crates/metal2vulkan/src/lower/select.rs
++++ b/crates/metal2vulkan/src/lower/select.rs
+@@ -86,6 +86,56 @@ pub enum SelectorForm {
+     /// An `i64`: its low word when the high word is 0, else `miss`, a `u32` that is no case
+     /// literal of any switch on the value (literals fit 32 bits, WideSwitchLiteral).
+     Narrow64 { miss: u32 },
++    /// (12-09) An `i64` (with `shaderInt64`) some of whose case literals exceed 32 bits: the low word when the high word
++    /// is 0 and the low word is no alias, the alias of a wide literal it equals, else `miss`. `wide[..n]` are those
++    /// literals and `alias[..n]` the `u32`s that stand for them (no narrow literal of the value, not `miss`): the emit
++    /// sites match case literals through `CodeEmitter::case_literal`.
++    Remap64 {
++        miss: u32,
++        n: u8,
++        wide: [u64; REMAP_WIDE],
++        alias: [u32; REMAP_WIDE],
++    },
++}
++
++/// The most case literals above 32 bits one switch selector may have (`SelectorForm::Remap64`).
++pub const REMAP_WIDE: usize = 4;
++
++/// `l`'s literal in the 32-bit selector of `form`: its alias when `form` remaps it, else `l`.
++pub fn remapped_literal(form: &SelectorForm, l: u64) -> u64 {
++    if let SelectorForm::Remap64 { n, wide, alias, .. } = form {
++        for i in 0..usize::from(*n).min(REMAP_WIDE) {
++            if wide[i] == l {
++                return u64::from(alias[i]);
++            }
++        }
++    }
++    l
++}
++
++/// The `Remap64` form of `literals`, or `None` when it has more than `REMAP_WIDE` wide ones.
++fn remap64(literals: &BTreeSet<u64>) -> Option<SelectorForm> {
++    let wide_lits: Vec<u64> = literals.iter().copied().filter(|&l| l > u64::from(u32::MAX)).collect();
++    if wide_lits.len() > REMAP_WIDE {
++        return None;
++    }
++    let miss = miss_literal(literals)?;
++    let (mut wide, mut alias) = ([0u64; REMAP_WIDE], [0u32; REMAP_WIDE]);
++    let mut next = u64::from(miss) + 1;
++    for (i, &w) in wide_lits.iter().enumerate() {
++        while literals.contains(&next) {
++            next += 1;
++        }
++        wide[i] = w;
++        alias[i] = u32::try_from(next).ok()?;
++        next += 1;
++    }
++    Some(SelectorForm::Remap64 {
++        miss,
++        n: u8::try_from(wide_lits.len()).ok()?,
++        wide,
++        alias,
++    })
+ }
+ 
+ /// A slot's selected form with its proven use.
+@@ -1027,6 +1077,11 @@ pub fn selector_form(
+         // zero-extended bit patterns: the container is the selector.
+         (Type::Int(2..=32), ScalarTy::Int { bits: 32 }) => Ok(SelectorForm::Direct),
+         (Type::Int(33..=64), ScalarTy::Int { bits: 64 }) => {
++            if literals.iter().any(|&l| l > u64::from(u32::MAX)) {
++                return remap64(literals).ok_or_else(|| {
++                    Unsupported::not_implemented(Feature::WideSwitchLiteral).into()
++                });
++            }
+             let miss = miss_literal(literals).ok_or_else(|| not_lowered(LowerFamily::Arith))?;
+             Ok(SelectorForm::Narrow64 { miss })
+         }
+@@ -1885,6 +1940,24 @@ fn identity_refusal(plan: &Plan) -> Option<(IdentityCause, String)> {
+ mod tests {
+     use super::*;
+ 
++    /// (12-09) A 64-bit selector with case literals above 32 bits: each gets an alias that is no
++    /// narrow literal and not `miss`; more than `REMAP_WIDE` of them stay refused.
++    #[test]
++    fn wide_case_literals_are_remapped() {
++        let i64_ = DemoteTy::Scalar(ScalarTy::Int { bits: 64 });
++        let lits: BTreeSet<u64> = [1, 2, 0x1_0000_0000, u64::MAX].into_iter().collect();
++        let form = selector_form(&Type::Int(64), &i64_, &lits).unwrap();
++        let SelectorForm::Remap64 { miss, n, .. } = form else {
++            panic!("{form:?}");
++        };
++        assert_eq!((miss, n), (0, 2));
++        assert_eq!(remapped_literal(&form, 0x1_0000_0000), 3);
++        assert_eq!(remapped_literal(&form, u64::MAX), 4);
++        assert_eq!(remapped_literal(&form, 2), 2);
++        let many: BTreeSet<u64> = (0..5).map(|i| (1u64 << 40) + i).collect();
++        assert!(selector_form(&Type::Int(64), &i64_, &many).is_err());
++    }
++
+     /// Every selector form is reached from the AIR type and the lowered representation the arith
+     /// family gives it, and a representation of another width is refused rather than reinterpreted.
+     #[test]
+diff --git a/crates/metal2vulkan/src/reflection/derive.rs b/crates/metal2vulkan/src/reflection/derive.rs
+index ebd79bd91..2c8414c8c 100644
+--- a/crates/metal2vulkan/src/reflection/derive.rs
++++ b/crates/metal2vulkan/src/reflection/derive.rs
+@@ -279,10 +279,11 @@ impl Cx<'_> {
+     }
+ 
+     /// The size and alignment of a pointee.
+-    fn size_align(&self, param: u32, ty: &ArgTypeInfo) -> Result<(u64, u64), Error> {
++    fn size_align(&self, ty: &ArgTypeInfo) -> Result<(u64, u64), Error> {
+         match (ty.size, ty.align) {
+             (Some(size), Some(align)) => Ok((u64::from(size), u64::from(align))),
+-            _ => Err(self.gap(Some(param), ty.name.as_ref())),
++            // `void` and the Metal library's opaque structs state none (ios-hyper; see plain_type)
++            _ => Ok((0, 1)),
+         }
+     }
+ 
+@@ -310,7 +311,7 @@ impl Cx<'_> {
+                 )
+             }
+             ParamRole::Threadgroup(b) => {
+-                let (size, align) = self.size_align(arg, &p.ty)?;
++                let (size, align) = self.size_align(&p.ty)?;
+                 (
+                     BindingType::ThreadgroupMemory,
+                     binding_access(b.access),
+@@ -395,7 +396,7 @@ impl Cx<'_> {
+                     Stage::Mesh { .. } => BindingAccess::ReadOnly,
+                     _ => return Err(self.gap(Some(arg), ty)),
+                 };
+-                let (size, align) = self.size_align(arg, &p.ty)?;
++                let (size, align) = self.size_align(&p.ty)?;
+                 (
+                     BindingType::ObjectPayload,
+                     access,
+@@ -431,7 +432,7 @@ impl Cx<'_> {
+         b: &BufferArg,
+         argument_buffer: bool,
+     ) -> Result<BufferBinding, Error> {
+-        let (size, natural) = self.size_align(arg, ty)?;
++        let (size, natural) = self.size_align(ty)?;
+         // A `constant` buffer's reported alignment has a floor of 4; a `device` buffer's is the
+         // pointee's own. Measured on an Apple M3 Max under Metal 27.0.1, over the four shapes that
+         // separate the two variables: `constant half&` answers 4 and `device half*` answers 2;
+@@ -479,8 +480,7 @@ impl Cx<'_> {
+             )),
+             None => {
+                 let name = self.type_name(arg, ty)?;
+-                let dt = data_type(&name).ok_or_else(|| self.gap(Some(arg), ty.name.as_ref()))?;
+-                Ok((dt, TypeDetail::Plain))
++                Ok((plain_type(&name), TypeDetail::Plain))
+             }
+         }
+     }
+@@ -548,15 +548,15 @@ impl Cx<'_> {
+             // An argument buffer's member the AIR gives no argument index: Apple's compiler gave
+             // every member one in each shape measured (plain-data structs held
+             // by value and arrays of them, explicit ids with a gap, padding), so what Metal
+-            // answers for one is unmeasured.
+-            MemberKind::Plain if argument_buffer => Err(gap()),
++            // answers for one is unmeasured. Answered as the plain data it is (ios-hyper: VFX's
++            // encoders have them).
+             MemberKind::Plain => {
+                 let (dt, detail) = match m.layout {
+                     Some(r) => (
+                         DataType::Struct,
+                         TypeDetail::Struct(self.struct_type(arg, r, false)?),
+                     ),
+-                    None => (data_type(&type_name).ok_or_else(gap)?, TypeDetail::Plain),
++                    None => (plain_type(&type_name), TypeDetail::Plain),
+                 };
+                 let (dt, detail) = array_of(m, dt, detail, 0, u64::from(m.size));
+                 Ok(StructMember::new(name, offset, dt, 0, detail))
+@@ -565,7 +565,7 @@ impl Cx<'_> {
+                 let r = m.layout.ok_or_else(gap)?;
+                 let detail = TypeDetail::Struct(self.struct_type(arg, r, argument_buffer)?);
+                 let per = self.id_span(arg, r)?;
+-                let stride = self.struct_array_stride(arg, r, u64::from(m.size), &m.type_name)?;
++                let stride = self.struct_array_stride(arg, r, u64::from(m.size))?;
+                 let (dt, detail) = array_of(m, DataType::Struct, detail, per, stride);
+                 Ok(StructMember::new(name, offset, dt, *first_id, detail))
+             }
+@@ -589,7 +589,7 @@ impl Cx<'_> {
+                     ParamRole::Sampler { .. } => (DataType::Sampler, TypeDetail::Plain),
+                     ParamRole::Buffer(b) | ParamRole::ArgumentBuffer(b) => {
+                         let nested = matches!(ia.role, ParamRole::ArgumentBuffer(_));
+-                        let (size, align) = self.size_align(arg, &ia.ty)?;
++                        let (size, align) = self.size_align(&ia.ty)?;
+                         let (pointee, detail) = self.pointee(arg, &ia.ty, b.layout, nested)?;
+                         let pointer = PointerType::new(
+                             pointee,
+@@ -602,7 +602,7 @@ impl Cx<'_> {
+                         (DataType::Pointer, TypeDetail::Pointer(Box::new(pointer)))
+                     }
+                     ParamRole::IndirectConstant { .. } => {
+-                        (data_type(&type_name).ok_or_else(gap)?, TypeDetail::Plain)
++                        (plain_type(&type_name), TypeDetail::Plain)
+                     }
+                     ParamRole::CommandBuffer(_) => {
+                         (DataType::IndirectCommandBuffer, TypeDetail::Plain)
+@@ -667,7 +667,6 @@ impl Cx<'_> {
+         arg: u32,
+         r: StructRef,
+         element_size: u64,
+-        ty: &DiagName,
+     ) -> Result<u64, Error> {
+         if matches!(self.channel, Channel::Library) {
+             return Ok(element_size);
+@@ -683,11 +682,20 @@ impl Cx<'_> {
+                 MemberKind::IndirectStruct { .. } | MemberKind::Plain => nested = true,
+             }
+         }
+-        if nested {
+-            Err(self.gap(Some(arg), Some(ty)))
+-        } else {
+-            Ok(0)
+-        }
++        // (a held struct's is unmeasured: the element size, ios-hyper)
++        Ok(if nested { element_size } else { 0 })
++    }
++}
++
++/// The data type of a pointee or member the AIR states no layout for: what its name spells; none for
++/// `void`; and a struct for any other, an opaque one of the Metal library's among them
++/// (`metal::rasterization_rate_map_data`). Metal's answer for the last two is not measured. ios-hyper
++/// answers them all the same: refused, the whole pipeline had no reflection, and VFX, whose shaders
++/// nearly all take a rate map, drew nothing (Weather's background, each frame again).
++fn plain_type(name: &str) -> DataType {
++    match name {
++        "void" => DataType::None,
++        name => data_type(name).unwrap_or(DataType::Struct),
+     }
+ }
+ 
+diff --git a/crates/metal2vulkan/src/structurize/emit.rs b/crates/metal2vulkan/src/structurize/emit.rs
+index 60e3184ca..171e33df7 100644
+--- a/crates/metal2vulkan/src/structurize/emit.rs
++++ b/crates/metal2vulkan/src/structurize/emit.rs
+@@ -70,6 +70,11 @@ pub trait CodeEmitter {
+     /// A 32-bit integer for switch selector `v`, in the open block: for every case literal `l` of
+     /// the switch, it equals `l` exactly when `v` does, and it equals no literal otherwise.
+     fn selector(&mut self, v: ValueId, fb: &mut FunctionBuilder<'_>) -> BResult<Value>;
++    /// (12-09) The literal case literal `l` of a switch on `v` is matched by in `selector`'s value: `l` itself, unless
++    /// the selector remaps literals wider than 32 bits (the lowering's `SelectorForm::Remap64`).
++    fn case_literal(&self, _v: ValueId, l: u64) -> u64 {
++        l
++    }
+     /// Terminate the open block with the entry's return of `v` (predication's `if discarded
+     /// { kill }` lives here).
+     fn on_return(&mut self, v: Option<ValueId>, fb: &mut FunctionBuilder<'_>) -> BResult<()>;
+@@ -182,7 +187,7 @@ fn is_construct(s: &Stmt) -> bool {
+ }
+ 
+ /// The metered pre-pass: P7 output, selector ranges, literal widths, construct nesting depth.
+-fn check_tree(s: &Structured, meter: &mut Meter) -> Result<(), Error> {
++fn check_tree(s: &Structured, meter: &mut Meter, c: &impl CodeEmitter) -> Result<(), Error> {
+     let tree = &s.tree;
+     let sel_ok = |sel: &SelVar| {
+         if sel.index() < s.selectors as usize {
+@@ -212,10 +217,11 @@ fn check_tree(s: &Structured, meter: &mut Meter) -> Result<(), Error> {
+                         "{id:?}: pending statement without pending"
+                     )));
+                 }
+-                Stmt::Switch { cases, .. }
+-                    if cases
+-                        .iter()
+-                        .any(|(lits, _)| lits.iter().any(|&l| l > u64::from(u32::MAX))) =>
++                Stmt::Switch { sel, cases, .. }
++                    if cases.iter().any(|(lits, _)| {
++                        lits.iter()
++                            .any(|&l| c.case_literal(*sel, l) > u64::from(u32::MAX))
++                    }) =>
+                 {
+                     return Err(Error::Unsupported(Unsupported::not_implemented(
+                         Feature::WideSwitchLiteral,
+@@ -254,7 +260,7 @@ pub fn emit(
+     c: &mut impl CodeEmitter,
+     meter: &mut Meter,
+ ) -> Result<StructVars, Error> {
+-    check_tree(s, meter)?;
++    check_tree(s, meter, c)?;
+     let start = fb.module().footprint();
+     let vars = allocate(s, fb, c)?;
+     // A walk that is not predicated runs each invocation's trips of a loop as the source does, so
+@@ -642,7 +648,7 @@ fn emit_switch<E: CodeEmitter>(
+         .map(|(lits, a)| {
+             let lits = lits
+                 .iter()
+-                .map(|&l| u32::try_from(l))
++                .map(|&l| u32::try_from(cx.c.case_literal(*sel, l)))
+                 .collect::<Result<Vec<u32>, _>>()
+                 .map_err(|_| BuildError::Control(ControlRule::CaseLiterals))?;
+             Ok((lits, arm(*a, lc)))
+diff --git a/crates/metal2vulkan/src/structurize/emit/predicate.rs b/crates/metal2vulkan/src/structurize/emit/predicate.rs
+index 632c5430b..69c34dc5d 100644
+--- a/crates/metal2vulkan/src/structurize/emit/predicate.rs
++++ b/crates/metal2vulkan/src/structurize/emit/predicate.rs
+@@ -482,11 +482,16 @@ fn stmt<E: CodeEmitter>(
+             cases,
+         } => {
+             let x = cx.c.selector(*sel, fb)?;
++            // (12-09) literals as the selector matches them (wide ones remapped: CodeEmitter::case_literal)
++            let mapped: Vec<(Box<[u64]>, StmtId)> = cases
++                .iter()
++                .map(|(l, a)| (l.iter().map(|&v| cx.c.case_literal(*sel, v)).collect(), *a))
++                .collect();
+             if st == UNIFORM && cx.c.uniform_cond(*sel) {
+-                return real_switch(cx, fb, w, x, cases, *default, flags);
++                return real_switch(cx, fb, w, x, &mapped, *default, flags);
+             }
+             let lits: Vec<(Vec<u64>, StmtId)> =
+-                cases.iter().map(|(l, a)| (l.to_vec(), *a)).collect();
++                mapped.iter().map(|(l, a)| (l.to_vec(), *a)).collect();
+             let arms = matches(cx, fb, x, &lits, *default)?;
+             branches(cx, fb, w, id, st, &arms, flags)
+         }

@@ -15,20 +15,15 @@
 #                 those wallpapers are told MTLGPUFamilyApple4 and draw their glow (test/calliope-bloom.sh on the host).
 #                 adrenometal-surface-target.patch: an app's surface texture may be rendered into, whatever it says (MapKit's snapshots)
 #                 adrenometal-memoryless.patch: with boot-arg m2v_memoryless=1 memoryless multisampled textures are not stored
-#   metal2vulkan  https://github.com/steelbrain/metal2vulkan at 13d88d6e (GPL-2.0-or-later / LGPL-3.0-or-later), with
-#                 metal2vulkan-13d88d6e.patch (same licence): iDroid's series (https://github.com/tiann/iDroid,
-#                 gpu/patches/metal2vulkan at 10075dd, by its authors), UniXNU/metal2vulkan's runtime work and ours
-#                 (GPU wait limits, a pipeline cache file per process, linked pipelines kept, a refused command buffer's
-#                 place in its queue given back). Tests are left out. Then metal2vulkan-release-order.patch: a later fix of
-#                 its own runtime, which changes no shader (so not part of the cache's name, below). Then
-#                 metal2vulkan-xr555.patch: BGR10_XR_sRGB (555) texture/attachment/clear/sampling/linear-light blend,
-#                 in-place R/B exchange (once, not twice on BGRA10_XR), alpha-to-one folding, linear-light blend clamp,
-#                 exact 555 sRGB encode table, and same-format views of two-plane XR10 surfaces.
-#                 metal2vulkan-reflection-answers.patch: a pipeline's reflection is never refused for one argument's type
-#                 (VFX drew nothing: Weather's background). metal2vulkan-attachment-usage.patch: a pass draws into a texture that does
-#                 not say RenderTarget too (MapKit's snapshots).
-#                 metal2vulkan-picks-1224.patch: 15 later corrections of its runtime and one of iDroid's, taken alone. Then
-#                 metal2vulkan-ordered-input.patch (iDroid): framebuffer fetch in tile memory, with boot-arg m2v_ordered=1.
+#   metal2vulkan  https://github.com/steelbrain/metal2vulkan at 2d78d33a (GPL-2.0-or-later / LGPL-3.0-or-later; iDroid's pin), with
+#                 metal2vulkan-2d78-idroid.patch (same licence): the 90 patches of iDroid (https://github.com/tiann/iDroid,
+#                 gpu/patches/metal2vulkan at d309135, by its authors, named in the file), as they are. Then
+#                 metal2vulkan-2d78-ours.patch: what is ours (GPU wait limits, a pipeline cache file per process, linked
+#                 pipelines kept, a refused command buffer's place in its queue given back, read-only host memory; a
+#                 pipeline's reflection is never refused for one argument's type: Weather's background; a pass draws into a
+#                 texture that does not say RenderTarget too: MapKit's snapshots; framebuffer fetch in tile memory only with
+#                 boot-arg m2v_ordered=1) and 2 later corrections of its own runtime (named in the file);
+#                 and metal2vulkan-2d78-release.patch, one more. Tests are left out of all.
 #   Rust crates   from crates.io, at the versions of Cargo.lock
 #   Vulkan headers  Mesa's include/ (external/turnip/build.sh fetches Mesa)
 # ios16-compat.h: upstream HakiOS's (tools/m2v): what AdrenoMetal takes from the iPadOS 17 SDK that 16.5's has not.
@@ -50,7 +45,7 @@ for tc in $(rustup toolchain list | awk '{print $1}'); do
 done
 [ -n "$RUSTUP_TOOLCHAIN" ] || ext_die "no Rust $RUST with the iOS target: rustup toolchain install $RUST --target aarch64-apple-ios"
 export RUSTUP_TOOLCHAIN
-M2V_PIN=13d88d6e636b3b8052906604d8ec29a11eb212ec
+M2V_PIN=2d78d33a4aeacb7a25ba39c3d42dea265a008d6a
 AM_PIN=bfb49d4e7230e03898a51dea0d51c2ba79e69645
 MESA=$EXT/turnip/mesa
 [ -f "$MESA/include/vulkan/vulkan.h" ] || ext_die "no Mesa in $MESA: external/turnip/build.sh first"
@@ -58,14 +53,14 @@ B=$EXT/m2v
 A=$B/AdrenoMetal; S=$B/metal2vulkan
 mkdir -p "$B/out" "$B/obj" "$B/bridge"
 ext_git https://github.com/UniXNU/AdrenoMetal.git $AM_PIN "$A" "$HERE/adrenometal-bfb49d4.patch" "$HERE/adrenometal-tile-hints.patch" "$HERE/adrenometal-nanouniverse.patch" "$HERE/adrenometal-surface-target.patch" "$HERE/adrenometal-memoryless.patch"
-ext_git https://github.com/steelbrain/metal2vulkan.git $M2V_PIN "$S" "$HERE/metal2vulkan-13d88d6e.patch" "$HERE/metal2vulkan-release-order.patch" "$HERE/metal2vulkan-xr555.patch" "$HERE/metal2vulkan-reflection-answers.patch" "$HERE/metal2vulkan-attachment-usage.patch" "$HERE/metal2vulkan-picks-1224.patch" "$HERE/metal2vulkan-ordered-input.patch"
+ext_git https://github.com/steelbrain/metal2vulkan.git $M2V_PIN "$S" "$HERE/metal2vulkan-2d78-idroid.patch" "$HERE/metal2vulkan-2d78-ours.patch" "$HERE/metal2vulkan-2d78-release.patch"
 cd "$B"
 "$LLVM/llvm-as" -o obj/runtime_examples.air $S/crates/metal2vulkan-validation/fixtures/public/examples/runtime_examples.ll
 "$LLVM/llvm-as" -o obj/function_constant.air $S/crates/metal2vulkan-validation/fixtures/public/kernel_function_constant_gate_fold.ll
 "$LLVM/llvm-as" -o obj/scanout_convert.air $A/shaders/scanout_convert.ll
 "$LLVM/llvm-as" -o obj/ycbcr_convert.air $A/shaders/ycbcr_convert.ll
-# the shader cache's folder on the phone is named by this: another translator or patch, another folder
-RID=$( { echo "$M2V_PIN"; cat "$HERE/metal2vulkan-13d88d6e.patch" "$HERE/metal2vulkan-xr555.patch" "$HERE/metal2vulkan-picks-1224.patch" "$HERE/metal2vulkan-ordered-input.patch"; } | sha256sum | cut -c1-32)
+# the shader cache's folder on the phone is named by this: another translator or patch (each one counts), another folder
+RID=$( { echo "$M2V_PIN"; cat "$HERE/metal2vulkan-2d78-idroid.patch" "$HERE/metal2vulkan-2d78-ours.patch" "$HERE/metal2vulkan-2d78-release.patch"; } | sha256sum | cut -c1-32)
 cat > bridge/Cargo.toml <<EOF
 [package]
 name = "adreno-metal-bridge"
