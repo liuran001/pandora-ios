@@ -163,7 +163,9 @@ anim_install(void)
 		hm_print("anim: CADisplayLink is not as known: nothing slowed down\n");
 		return;
 	}
-	anim_links = [NSHashTable weakObjectsHashTable];
+	/* (kept: this file is built without ARC, and the table given back to the pool took every wallpaper and Weather down in
+	 * -containsObject:, run r1226-all) */
+	anim_links = [[NSHashTable weakObjectsHashTable] retain];
 	/* (the setters first: the others' use them) */
 	anim_orig_range = method_setImplementation(range, (IMP)anim_range);
 	anim_orig_fps = method_setImplementation(fps, (IMP)anim_set_fps);
