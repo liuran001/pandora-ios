@@ -136,14 +136,14 @@ qualcomm_le(void)
 	CHECK(bt_answer_here(c, command(c, 0x2008, NULL, 0), BT_Q_DEFAULT, event, sizeof(event)) == 0, "another LE command: sent");
 }
 
-/* vendor commands: done, with what each parser reads after the status and no more */
+/* vendor commands: done, with what each parser reads after the status, and never less than nine bytes: the first parameter said back, zeros */
 static void
 vendor_commands(void)
 {
 	static const struct { uint16_t op; uint8_t sub; unsigned data; int first; } cases[] = {
-		{ 0xfd1b, 0, 64, 0x51 }, { 0xfce2, 0x15, 16, 0 }, { 0xfce2, 0x36, 16, 0 }, { 0xfce2, 0x0d, 8, 0 }, { 0xfce2, 0x2d, 4, 0 },
-		{ 0xfce2, 0x05, 1, 0 }, { 0xfce2, 0x0a, 1, 0 }, { 0xfce2, 0x01, 0, 0 }, { 0xfd48, 0, 1, 0 }, { 0xfce9, 0, 0, 0 },
-		{ 0xfc01, 0, 0, 0 }, { 0xfc6f, 0, 0, 0 },
+		{ 0xfd1b, 0, 64, 0x51 }, { 0xfce2, 0x15, 16, 0 }, { 0xfce2, 0x36, 16, 0 }, { 0xfce2, 0x0d, 9, 0 }, { 0xfce2, 0x2d, 9, 0 },
+		{ 0xfce2, 0x05, 9, 0 }, { 0xfce2, 0x0a, 9, 0 }, { 0xfce2, 0x01, 9, 0 }, { 0xfd48, 0, 9, 0 }, { 0xfce9, 0, 9, 0 },
+		{ 0xfce9, 0x07, 9, 0x07 }, { 0xfd23, 0x02, 9, 0x02 }, { 0xfc01, 0, 9, 0 }, { 0xfc6f, 0, 9, 0 },
 	};
 	uint8_t c[16];
 
@@ -156,7 +156,7 @@ vendor_commands(void)
 		}
 		CHECK(completes(n, cases[i].op, cases[i].data) && zeros, "0x%04x sub 0x%02x: %u bytes", cases[i].op, cases[i].sub, n);
 	}
-	CHECK(bt_answer_here(c, command(c, 0xfce2, NULL, 0), BT_Q_DEFAULT, event, sizeof(event)) == 7, "no sub-command: none");
+	CHECK(bt_answer_here(c, command(c, 0xfce2, NULL, 0), BT_Q_DEFAULT, event, sizeof(event)) == 7 + 9, "no sub-command: nine zeros");
 	CHECK(bt_answer_here(c, command(c, 0xfdf0, (const uint8_t[]){ 0x11, 1, 0, 0, 0 }, 5), BT_Q_DEFAULT, event, sizeof(event)) == 7 &&
 	    event[2] == 4 && event[4] == 0xf0 && event[5] == 0xfd && event[6] == 0x01, "the profiling statistics: not known, and nothing after it");
 	CHECK(bt_answer_here(c, command(c, 0xfd1b, NULL, 0), BT_Q_DEFAULT & ~BT_Q_VENDOR, event, sizeof(event)) == 0, "without it: sent");

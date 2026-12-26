@@ -14,7 +14,6 @@ darwin_tools_test       # the pruned image keeps Maps here
 init_test               # one message's wording (dark appearance)
 # the drivers' host tests: their stand-ins for the kernel lack what the drivers use now
 bt_uart_test
-bt_hci_test             # the Bluetooth chip's vendor commands
 board_test              # popsicle's buttons
 drivers_list_test
 touch_goodix_wiring_test
