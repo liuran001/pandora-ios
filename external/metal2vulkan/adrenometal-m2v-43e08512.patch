@@ -1,0 +1,127 @@
+AdrenoMetal's bridge over metal2vulkan 43e08512 (external/metal2vulkan/build.sh, M2V_NEW=1): what that version names otherwise: a binding's
+types by value, no layer limit of the device's (every device's is 2048 or more), no feature for sampler reduction (it has none).
+Its structs may point to themselves: the reflection's text goes down six pointers at most.
+
+--- a/bridge/NativeMetalCapabilities.rs
++++ b/bridge/NativeMetalCapabilities.rs
+@@ -167,7 +167,7 @@
+         | "maxPredicatedNestingDepth" => 0,
+         "maxComputeThreadgroupMemoryAlignmentBytes" => 16,
+         "maxTextureWidth2D" | "maxTextureHeight2D" => p.max_texture_dimension_2d as u64,
+-        "maxTextureLayers" => l.max_image_array_layers.min(2048) as u64,
++        "maxTextureLayers" => 2048,
+         "maxTotalComputeThreadsPerThreadgroup" => p.max_total_threads_per_threadgroup as u64,
+         "maxViewportCount" => {
+             let raw = device.raw();
+@@ -200,11 +200,8 @@
+                 .min(l.max_fragment_output_attachments)
+                 >= 8) as u64
+         }
+-        "supportsSamplerReductionMode" => profile
+-            .enabled()
+-            .features
+-            .contains(&metal2vulkan::device::VkFeature::SamplerFilterMinmax)
+-            as u64,
++        // metal2vulkan's samplers read the weighted average whatever the mode says
++        "supportsSamplerReductionMode" => 0,
+         "supportsSIMDGroup" => (p.simd.kernel.cross_lane != OpBits::NONE) as u64,
+         "supportsSIMDReduction" => p.simd.kernel.cross_lane.contains(OpBits::ARITHMETIC) as u64,
+         "supportsSIMDShuffleAndFill" => (p.simd.kernel.cross_lane.contains(OpBits::SHUFFLE)
+--- a/bridge/NativeMetalObjects.rs
++++ b/bridge/NativeMetalObjects.rs
+@@ -2365,9 +2365,14 @@
+         out.push('"');
+     }
+ 
+-    fn structure(out: &mut String, s: &StructType) {
++    /// A struct may point to its own type (a list's node), so the types are a graph and not a tree: below so many pointers, or
++    /// past so many bytes, a pointer's struct is not written out.
++    const POINTERS: u32 = 6;
++    const TYPES_BYTES: usize = 256 << 10;
++
++    fn structure(out: &mut String, s: &StructType, depth: u32) {
+         out.push_str("{\"members\":[");
+-        for (i, m) in s.members().iter().enumerate() {
++        for (i, m) in s.members().enumerate() {
+             if i > 0 {
+                 out.push(',');
+             }
+@@ -2376,15 +2381,15 @@
+             let _ = write!(out, ",\"offset\":{},\"dataType\":{},\"argumentIndex\":{}", m.offset(), m.data_type().as_raw(), m.argument_index());
+             if let Some(t) = m.struct_type() {
+                 out.push_str(",\"struct\":");
+-                structure(out, t);
++                structure(out, &t, depth);
+             }
+             if let Some(t) = m.array_type() {
+                 out.push_str(",\"array\":");
+-                array(out, t);
++                array(out, &t, depth);
+             }
+             if let Some(t) = m.pointer_type() {
+                 out.push_str(",\"pointer\":");
+-                pointer(out, t);
++                pointer(out, &t, depth);
+             }
+             if let Some(t) = m.texture_reference_type() {
+                 out.push_str(",\"texture\":");
+@@ -2395,20 +2400,20 @@
+         out.push_str("]}");
+     }
+ 
+-    fn array(out: &mut String, a: &ArrayType) {
++    fn array(out: &mut String, a: &ArrayType, depth: u32) {
+         let _ = write!(out, "{{\"elementType\":{},\"length\":{},\"stride\":{},\"argumentIndexStride\":{}", a.element_type().as_raw(),
+                        a.array_length(), a.stride(), a.argument_index_stride());
+         if let Some(t) = a.element_struct_type() {
+             out.push_str(",\"struct\":");
+-            structure(out, t);
++            structure(out, &t, depth);
+         }
+         if let Some(t) = a.element_array_type() {
+             out.push_str(",\"array\":");
+-            array(out, t);
++            array(out, &t, depth);
+         }
+         if let Some(t) = a.element_pointer_type() {
+             out.push_str(",\"pointer\":");
+-            pointer(out, t);
++            pointer(out, &t, depth);
+         }
+         if let Some(t) = a.element_texture_reference_type() {
+             out.push_str(",\"texture\":");
+@@ -2417,16 +2422,16 @@
+         out.push('}');
+     }
+ 
+-    fn pointer(out: &mut String, p: &PointerType) {
++    fn pointer(out: &mut String, p: &PointerType, depth: u32) {
+         let _ = write!(out, "{{\"elementType\":{},\"access\":{},\"alignment\":{},\"size\":{},\"argumentBuffer\":{}", p.element_type().as_raw(),
+                        p.access().as_raw(), p.alignment(), p.data_size(), p.element_is_argument_buffer());
+-        if let Some(t) = p.element_struct_type() {
++        if let Some(t) = p.element_struct_type().filter(|_| depth < POINTERS && out.len() < TYPES_BYTES) {
+             out.push_str(",\"struct\":");
+-            structure(out, t);
++            structure(out, &t, depth + 1);
+         }
+         if let Some(t) = p.element_array_type() {
+             out.push_str(",\"array\":");
+-            array(out, t);
++            array(out, &t, depth + 1);
+         }
+         out.push('}');
+     }
+@@ -2446,11 +2451,11 @@
+                            buffer.buffer_data_type().as_raw());
+             if let Some(t) = buffer.buffer_struct_type() {
+                 out.push_str(",\"struct\":");
+-                structure(out, t);
++                structure(out, &t, 0);
+             }
+             if let Some(t) = buffer.buffer_pointer_type() {
+                 out.push_str(",\"pointer\":");
+-                pointer(out, t);
++                pointer(out, &t, 0);
+             }
+             out.push('}');
+         }

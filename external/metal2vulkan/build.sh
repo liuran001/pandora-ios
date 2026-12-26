@@ -24,6 +24,9 @@
 #                 texture that does not say RenderTarget too: MapKit's snapshots; framebuffer fetch in tile memory only with
 #                 boot-arg m2v_ordered=1) and 2 later corrections of its own runtime (named in the file);
 #                 and metal2vulkan-2d78-release.patch, one more. Tests are left out of all.
+#                 With M2V_NEW=1 (into $EXT/m2v-new, not run on the phone yet): at 43e08512 (2026-12-26, its newest then) with
+#                 metal2vulkan-43e08512-ours.patch alone: what of ours that version has no answer of its own to; none of iDroid's.
+#                 AdrenoMetal then takes adrenometal-m2v-43e08512.patch too (what that version names otherwise).
 #   Rust crates   from crates.io, at the versions of Cargo.lock
 #   Vulkan headers  Mesa's include/ (external/turnip/build.sh fetches Mesa)
 # ios16-compat.h: upstream HakiOS's (tools/m2v): what AdrenoMetal takes from the iPadOS 17 SDK that 16.5's has not.
@@ -46,21 +49,26 @@ done
 [ -n "$RUSTUP_TOOLCHAIN" ] || ext_die "no Rust $RUST with the iOS target: rustup toolchain install $RUST --target aarch64-apple-ios"
 export RUSTUP_TOOLCHAIN
 M2V_PIN=2d78d33a4aeacb7a25ba39c3d42dea265a008d6a
+M2V_PATCHES=("$HERE/metal2vulkan-2d78-idroid.patch" "$HERE/metal2vulkan-2d78-ours.patch" "$HERE/metal2vulkan-2d78-release.patch")
+B=$EXT/m2v
+if [ "${M2V_NEW:-0}" = 1 ]; then
+	M2V_PIN=43e08512976ea866584c3dce6123c9867f53e64b; M2V_PATCHES=("$HERE/metal2vulkan-43e08512-ours.patch"); B=$EXT/m2v-new
+	AM_NEW=$HERE/adrenometal-m2v-43e08512.patch
+fi
 AM_PIN=bfb49d4e7230e03898a51dea0d51c2ba79e69645
 MESA=$EXT/turnip/mesa
 [ -f "$MESA/include/vulkan/vulkan.h" ] || ext_die "no Mesa in $MESA: external/turnip/build.sh first"
-B=$EXT/m2v
 A=$B/AdrenoMetal; S=$B/metal2vulkan
 mkdir -p "$B/out" "$B/obj" "$B/bridge"
-ext_git https://github.com/UniXNU/AdrenoMetal.git $AM_PIN "$A" "$HERE/adrenometal-bfb49d4.patch" "$HERE/adrenometal-tile-hints.patch" "$HERE/adrenometal-nanouniverse.patch" "$HERE/adrenometal-surface-target.patch" "$HERE/adrenometal-memoryless.patch"
-ext_git https://github.com/steelbrain/metal2vulkan.git $M2V_PIN "$S" "$HERE/metal2vulkan-2d78-idroid.patch" "$HERE/metal2vulkan-2d78-ours.patch" "$HERE/metal2vulkan-2d78-release.patch"
+ext_git https://github.com/UniXNU/AdrenoMetal.git $AM_PIN "$A" "$HERE/adrenometal-bfb49d4.patch" "$HERE/adrenometal-tile-hints.patch" "$HERE/adrenometal-nanouniverse.patch" "$HERE/adrenometal-surface-target.patch" "$HERE/adrenometal-memoryless.patch" ${AM_NEW:+"$AM_NEW"}
+ext_git https://github.com/steelbrain/metal2vulkan.git $M2V_PIN "$S" "${M2V_PATCHES[@]}"
 cd "$B"
 "$LLVM/llvm-as" -o obj/runtime_examples.air $S/crates/metal2vulkan-validation/fixtures/public/examples/runtime_examples.ll
 "$LLVM/llvm-as" -o obj/function_constant.air $S/crates/metal2vulkan-validation/fixtures/public/kernel_function_constant_gate_fold.ll
 "$LLVM/llvm-as" -o obj/scanout_convert.air $A/shaders/scanout_convert.ll
 "$LLVM/llvm-as" -o obj/ycbcr_convert.air $A/shaders/ycbcr_convert.ll
 # the shader cache's folder on the phone is named by this: another translator or patch (each one counts), another folder
-RID=$( { echo "$M2V_PIN"; cat "$HERE/metal2vulkan-2d78-idroid.patch" "$HERE/metal2vulkan-2d78-ours.patch" "$HERE/metal2vulkan-2d78-release.patch"; } | sha256sum | cut -c1-32)
+RID=$( { echo "$M2V_PIN"; cat "${M2V_PATCHES[@]}"; } | sha256sum | cut -c1-32)
 cat > bridge/Cargo.toml <<EOF
 [package]
 name = "adreno-metal-bridge"

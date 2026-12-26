@@ -15,7 +15,7 @@ export DARWIN_LD=/nonexistent-use-lld
 source "$(dirname "${BASH_SOURCE[0]}")/../../external/lib.sh"
 ext_need llvm sdk ldid bison flex
 M=$IOS_REPO/components/metal/plugin
-V=$EXT/m2v/out
+V=$EXT/m2v/out; [ "${M2V_NEW:-0}" = 1 ] && V=$EXT/m2v-new/out   # (M2V_NEW=1: external/metal2vulkan/build.sh)
 [ -f "$V/frontend.o" ] && [ -f "$V/libadreno_metal_bridge.a" ] || ext_die "no metal2vulkan objects in $V: external/metal2vulkan/build.sh first"
 export IOS_ARCH=arm64
 ext_venv "$EXT/mesa-venv"
