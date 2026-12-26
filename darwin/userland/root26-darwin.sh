@@ -785,6 +785,7 @@ cat >> "$T/etc/inject.conf" <<'CONF'
 /hakios/lib/libhakios-spotlight.dylib spotlightknowledged spotlightknowledged.updater spotlightknowledged.graph
 /hakios/lib/libhakios-audiotune.dylib audiomxd
 /hakios/lib/libhakios-misd.dylib misd
+/hakios/lib/libhakios-findmy.dylib findmydeviced
 CONF
 # (libhakios-oslog in wifid: without its own log wifid dropped the network after 60 s, 12-08; libstdc++.6: the old GNU
 # C++ names PUBG Mobile binds, components/compat/stdcxx)

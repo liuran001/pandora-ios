@@ -70,6 +70,8 @@ $DYN -dynamiclib -install_name /hakios/lib/libhakios-cellular.dylib -framework F
 	-Wl,-U,__CTServerConnectionIsUserIdentityModuleRequired -Wl,-U,__NETRBClientGetGlobalServiceState -Wl,-U,_MGCopyAnswer -Wl,-U,_MGCopyAnswerWithError -Wl,-U,__CTServerConnectionCopyFirmwareVersion -Wl,-U,_MGGetBoolAnswer -o "$O/libhakios-cellular.dylib" "$RN/../components/cellular/cellular.m"
 # Personal Hotspot over the kernel's cellular data, in misd (components/cellular/inject_misd.m, 12-22; nothing without hotspot=1)
 $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-misd.dylib -framework Foundation -lobjc -Wl,-U,_SMJobSetEnabled -Wl,-U,__CTServerConnectionCreateOnTargetQueue -o "$O/libhakios-misd.dylib" "$RN/../components/cellular/inject_misd.m"
+# findmydeviced without the sound its list of AirPods wants (components/location/inject_findmydeviced.m, 12-26)
+$DYN -O2 -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-findmy.dylib -framework Foundation -lobjc -o "$O/libhakios-findmy.dylib" "$RN/../components/location/inject_findmydeviced.m"
 # the volume slider on the right edge in SpringBoard (components/volumeslider/sb_volumeslider.m, built in 11-24 -- the
 # positioning part of the tweak Enable Volume Slider 2.7)
 $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-volume.dylib -framework Foundation -framework UIKit -lobjc -o "$O/libhakios-volume.dylib" "$RN/../components/volumeslider/sb_volumeslider.m"
