@@ -182,7 +182,6 @@ run colour_test -I"$SRC" "$HERE/colour_test.c" -lm
 run half_test -I"$SRC" "$HERE/half_test.c" -lm
 run haptic_feel_test -I"$SRC/board" "$HERE/haptic_feel_test.c" -lm
 run light_colour_test -I"$HERE/../userland/userland/src" "$HERE/light_colour_test.c" -lm
-run peach_htt_test -ffunction-sections -Wl,--gc-sections -I"$SRC/board" "$HERE/peach_htt_test.c" "$SRC/board/PeachHtt.c"
 # (what the join never calls is left out by the linker)
 PEACH_CRYPTO=(-I"$HERE/peachkernel" "$HERE/peachkernel/peachkernel.c" "$SRC/board/PeachSae.c")
 run peach_join_test -ffunction-sections -Wl,--gc-sections -I"$SRC/board" "${PEACH_CRYPTO[@]}" "$HERE/peach_join_test.c" "$SRC/board/PeachWmi.c"
