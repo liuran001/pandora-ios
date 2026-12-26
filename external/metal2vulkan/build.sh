@@ -27,8 +27,9 @@
 #                 of two textures, depth read by its own pass, older shader records (Call of Duty: Mobile, Genshin Impact, PUBG
 #                 Mobile). Tests are left out of all.
 #                 With M2V_NEW=1 (into $EXT/m2v-new, not run on the phone yet): at 43e08512 (2026-12-26, its newest then) with
-#                 metal2vulkan-43e08512-ours.patch: what of ours that version has no answer of its own to; none of iDroid's; and
-#                 metal2vulkan-43e08512-depth.patch, as above.
+#                 metal2vulkan-43e08512-ours.patch: what of ours that version has no answer of its own to;
+#                 metal2vulkan-43e08512-depth.patch, as above; and metal2vulkan-43e08512-idroid.patch: 3 of iDroid's 90 (a colour
+#                 a pass does not load begins at zeros, which Core Animation takes for granted; two-plane XR10 blending).
 #                 AdrenoMetal then takes adrenometal-m2v-43e08512.patch too (what that version names otherwise).
 #   Rust crates   from crates.io, at the versions of Cargo.lock
 #   Vulkan headers  Mesa's include/ (external/turnip/build.sh fetches Mesa)
@@ -55,7 +56,7 @@ M2V_PIN=2d78d33a4aeacb7a25ba39c3d42dea265a008d6a
 M2V_PATCHES=("$HERE/metal2vulkan-2d78-idroid.patch" "$HERE/metal2vulkan-2d78-ours.patch" "$HERE/metal2vulkan-2d78-release.patch" "$HERE/metal2vulkan-2d78-depth.patch")
 B=$EXT/m2v
 if [ "${M2V_NEW:-0}" = 1 ]; then
-	M2V_PIN=43e08512976ea866584c3dce6123c9867f53e64b; M2V_PATCHES=("$HERE/metal2vulkan-43e08512-ours.patch" "$HERE/metal2vulkan-43e08512-depth.patch"); B=$EXT/m2v-new
+	M2V_PIN=43e08512976ea866584c3dce6123c9867f53e64b; M2V_PATCHES=("$HERE/metal2vulkan-43e08512-ours.patch" "$HERE/metal2vulkan-43e08512-depth.patch" "$HERE/metal2vulkan-43e08512-idroid.patch"); B=$EXT/m2v-new
 	AM_NEW=$HERE/adrenometal-m2v-43e08512.patch
 fi
 AM_PIN=bfb49d4e7230e03898a51dea0d51c2ba79e69645
