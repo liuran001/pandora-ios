@@ -9,11 +9,13 @@
 #include <IOKit/IOKitLib.h>
 #include <mach-o/dyld.h>
 #include <fcntl.h>
+#include <notify.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 
 #include "user_boards.h"      /* generated from arch/arm64/boot/dts/NAME/board.dts by tools/boards.py gen */
@@ -314,6 +316,113 @@ ids_unblock_hooks(void)
 
 /* (the StatusKitUI providers may come with a framework loaded after this library: looked for again as images arrive) */
 static bool layout_on, icons_on;
+static bool sb_y_done[2];
+static const char *const sb_y_classes[2] = { "STUIStatusBar", "_UIStatusBar" };
+typedef struct { double a, b, c, d, tx, ty; } sb_xform_t;
+#define SB_DEFAULT_Y_SHIFT (-2.0)
+
+/* The settings file is out of reach of an app's sandbox, so SpringBoard, which reads it, leaves the points as this
+ * notification's state for the apps to take: hundredths of a point, from SB_Y_ZERO (state 0: nobody said). */
+#define SB_Y_STATE  "com.ioshyper.statusbar.y"
+#define SB_Y_ZERO   1000000.0
+
+static double
+statusbar_y_shared(double points)
+{
+	static int token = -1;     /* kept: the state lives as long as a registration does */
+	const char *name = getprogname();
+	uint64_t state = 0;
+
+	if (token == -1 && notify_register_check(SB_Y_STATE, &token) != NOTIFY_STATUS_OK) {
+		token = -1;
+		return points;
+	}
+	if (name != NULL && strcmp(name, "SpringBoard") == 0) {
+		if (points > -100 && points < 100) {
+			notify_set_state(token, (uint64_t)(SB_Y_ZERO + points * 100.0 + 0.5));
+		}
+	} else if (notify_get_state(token, &state) == NOTIFY_STATUS_OK && state != 0) {
+		points = ((double)state - SB_Y_ZERO) / 100.0;
+	}
+	return points;
+}
+
+static double
+statusbar_y_shift(void)
+{
+	static bool looked;
+	static double cached = SB_DEFAULT_Y_SHIFT;
+	if (!looked) {
+		char args[2048] = "";
+		size_t size = sizeof(args) - 1;
+
+		looked = true;
+		/* popsicle's camera sits higher, pandora's does not (island=2622: a 17 Pro's screen); the user's own height counts on both */
+		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "island=2622") != NULL) {
+			cached = 0;
+		}
+		CFStringRef path = CFSTR("/var/mobile/Library/Preferences/com.ioshyper.island.plist");
+		CFURLRef url = CFURLCreateWithFileSystemPath(kCFAllocatorDefault, path, kCFURLPOSIXPathStyle, false);
+		if (url) {
+			CFReadStreamRef st = CFReadStreamCreateWithFile(kCFAllocatorDefault, url);
+			if (st && CFReadStreamOpen(st)) {
+				CFPropertyListRef pl = CFPropertyListCreateWithStream(kCFAllocatorDefault, st, 0, kCFPropertyListImmutable, NULL, NULL);
+				if (pl && CFGetTypeID(pl) == CFDictionaryGetTypeID()) {
+					CFTypeRef val = CFDictionaryGetValue((CFDictionaryRef)pl, CFSTR("yPos"));
+					if (val && CFGetTypeID(val) == CFNumberGetTypeID()) {
+						double y = 0;
+						if (CFNumberGetValue((CFNumberRef)val, kCFNumberDoubleType, &y)) { cached = y; }
+					}
+				}
+				if (pl) { CFRelease(pl); }
+				CFReadStreamClose(st);
+			}
+			if (st) { CFRelease(st); }
+			CFRelease(url);
+		}
+		cached = statusbar_y_shared(cached);
+	}
+	return cached;
+}
+
+static void
+sb_y_shift_hooks(void)
+{
+	SEL layout_sel = sel_registerName("layoutSubviews");
+	SEL get_tf = sel_registerName("transform");
+	SEL set_tf = sel_registerName("setTransform:");
+	const double dy = statusbar_y_shift();
+	if (dy > -0.1 && dy < 0.1) { return; }
+	for (size_t i = 0; i < 2; i++) {
+		if (sb_y_done[i]) { continue; }
+		Class cls = objc_getClass(sb_y_classes[i]);
+		if (cls == Nil) { continue; }
+		Method m = class_getInstanceMethod(cls, layout_sel);
+		if (m == NULL) { continue; }
+		Class parent = class_getSuperclass(cls);
+		if (parent != Nil && m == class_getInstanceMethod(parent, layout_sel)) { continue; }
+		sb_y_done[i] = true;
+		void (*orig)(id, SEL) = (void (*)(id, SEL))method_getImplementation(m);
+		void (^hooked)(id) = ^void (id self) {
+			orig(self, layout_sel);
+			if (((bool (*)(id, SEL, SEL))objc_msgSend)(self, sel_registerName("respondsToSelector:"), get_tf) &&
+			    ((bool (*)(id, SEL, SEL))objc_msgSend)(self, sel_registerName("respondsToSelector:"), set_tf)) {
+				sb_xform_t tf = ((sb_xform_t (*)(id, SEL))objc_msgSend)(self, get_tf);
+				if (tf.ty - dy > 0.2 || dy - tf.ty > 0.2) {
+					tf.ty = dy;
+					((void (*)(id, SEL, sb_xform_t))objc_msgSend)(self, set_tf, tf);
+				}
+			}
+		};
+		method_setImplementation(m, imp_implementationWithBlock((id)(void *)hooked));
+		int fd = open("/dev/console", O_WRONLY | O_NOCTTY);
+		if (fd >= 0) {
+			dprintf(fd, "hakios: statusbar %s[%d]: %s vertical shift %.1f pt\n",
+			    getprogname(), getpid(), sb_y_classes[i], dy);
+			close(fd);
+		}
+	}
+}
 
 static void
 image_added(__unused const struct mach_header *mh, __unused intptr_t slide)
@@ -323,6 +432,9 @@ image_added(__unused const struct mach_header *mh, __unused intptr_t slide)
 	}
 	if (icons_on) {
 		icon_size_hooks();
+	}
+	if (layout_on) {
+		sb_y_shift_hooks();
 	}
 	if (ids_unblock_on && !ids_unblock_done) {
 		ids_unblock_hooks();
@@ -346,6 +458,9 @@ statusbar26_init(void)
 	}
 	if (icons_on) {
 		icon_size_hooks();
+	}
+	if (layout_on) {
+		sb_y_shift_hooks();
 	}
 	if (ids_unblock_on) {
 		ids_unblock_hooks();

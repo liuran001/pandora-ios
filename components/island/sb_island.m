@@ -72,10 +72,10 @@ replace(Class cls, SEL sel, IMP mine, IMP *orig)
 
 /* ---- settings (as the tweak's) ----------------------------------------------------------------------------------- */
 
-static CGFloat island_x = 0, island_y = 0, island_scale = 1.0;
+static CGFloat island_x = 0, island_y = -2.0, island_scale = 1.0; /* 2026-12-26: -2.0 pt (moved down 1.0 pt from -3.0) */
 static CGFloat island_red = 0, island_green = 0, island_blue = 0, island_alpha = 1;
 static BOOL island_line_hidden = YES, island_curtain_hidden = NO;
-static CGFloat pill_width = 125.5, pill_height = 37.5, pill_y = 10.5;
+static CGFloat pill_width = 125.5, pill_height = 37.5, pill_y = 8.5; /* 2026-12-26: 8.5 pt (moved down 1.0 pt from 7.5) */
 static BOOL pill_hidden = NO, pill_fixed = NO;
 static BOOL island_in_captures = NO;
 static UIView *pill_view;
@@ -85,7 +85,14 @@ static void
 load_settings(void)
 {
 	NSDictionary *p = [[NSUserDefaults standardUserDefaults] persistentDomainForName:@"com.ioshyper.island"];
+	char args[2048] = "";
+	size_t size = sizeof(args) - 1;
 
+	/* the 2 points up are popsicle's, whose camera sits higher; a 17 Pro's screen (island=2622) keeps iOS's own place */
+	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "island=2622") != NULL) {
+		island_y = 0;
+		pill_y = 10.5;
+	}
 	if (p == nil) {
 		return;
 	}
@@ -359,7 +366,7 @@ pill_while_busy(UIView *self, CGSize size)
 	}
 	CGRect r = [self convertRect:self.bounds toCoordinateSpace:self.window.screen.coordinateSpace];
 	CGFloat W = self.window.screen.bounds.size.width;
-	BOOL at_top = r.origin.y > -5 && r.origin.y < 40 && fabs(CGRectGetMidX(r) - W / 2) < 40;
+	BOOL at_top = r.origin.y > -18 && r.origin.y < 40 && fabs(CGRectGetMidX(r) - W / 2) < 40;
 
 	if (on_screen(self) && at_top && (size.width > 140 || size.height > 40)) {
 		[busy addObject:self];
@@ -401,7 +408,7 @@ my_container_layout(UIView *self, SEL cmd)
 		CGFloat W = pill_view.superview.bounds.size.width;
 
 		/* only the island at rest, at the top and centred (a lock screen transition passes idle-sized frames lower down) */
-		if (p.origin.y < 0 || p.origin.y > 30 || fabs(CGRectGetMidX(p) - W / 2) > 4) {
+		if (p.origin.y < -15 || p.origin.y > 30 || fabs(CGRectGetMidX(p) - W / 2) > 4) {
 			p = pill_view.frame;
 		}
 		if (!CGRectEqualToRect(pill_view.frame, p)) {
