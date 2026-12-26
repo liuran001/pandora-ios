@@ -272,11 +272,11 @@ scans_of_some_channels(void)
 	CHECK(scans[0].count == 13 && scans[0].flags == 0x31 && scans[0].dwell == 220 && scans[0].names == 0);
 	CHECK(scans[1].count == list_count - 13 && scans[1].flags == 0x31 && scanned(1, 5180) && scanned(1, 5260));
 
-	/* two channels: only they are sent, listened to as long as in any scan but the first; the 5 GHz network stays */
+	/* two channels: only they are sent, listened to as long as in any scan; the 5 GHz network stays */
 	scan_count = scan_answered = 0;
 	clock_us += 1000000;
 	CHECK(peach_wmi_scan(&w, &ask, &done) == 0 && scan_count == 1);
-	CHECK(scans[0].count == 2 && scanned(0, 2412) && scanned(0, 2437) && scans[0].flags == 0x21 && scans[0].dwell == 130);
+	CHECK(scans[0].count == 2 && scanned(0, 2412) && scanned(0, 2437) && scans[0].flags == 0x21 && scans[0].dwell == 220);
 	CHECK(done.asked == 0 && done.listened == 2 && done.kept == 1 && list_active_count == 0);
 	CHECK(w.bss_count == 2 && held(1) && held(2) && w.scan_done && w.scan_finished && !w.scan_active);
 
@@ -284,11 +284,11 @@ scans_of_some_channels(void)
 	air_count = 0;
 	hears(3, 5180, -70, 36);
 	CHECK(peach_wmi_scan(&w, &ask, &done) == 0 && !held(1) && held(2) && w.bss_count == 1);
-	/* the other batch, one of them twice in the list, one with radar: listened to, 180 ms */
+	/* the other batch, one of them twice in the list, one with radar: listened to as long */
 	ask.frequencies = batch2;
 	ask.frequency_count = 3;
 	scan_count = scan_answered = 0;
-	CHECK(peach_wmi_scan(&w, &ask, &done) == 0 && scan_count == 1 && scans[0].count == 2 && scans[0].dwell == 180);
+	CHECK(peach_wmi_scan(&w, &ask, &done) == 0 && scan_count == 1 && scans[0].count == 2 && scans[0].dwell == 220);
 	CHECK(done.listened == 2 && !held(2) && held(3) && done.kept == 0);
 
 	/* channels that are not ours: nothing is sent, and what is held stands, for a minute */
@@ -349,9 +349,9 @@ scans_that_ask(void)
 	air[0].silent = 1;                      /* (its beacons are missed: heard by its answers alone) */
 	CHECK(peach_wmi_scan(&w, &ask, &done) == 0 && done.asked == 3 && done.listened == 3 && scan_count == 4);
 	CHECK(scans[0].count == 1 && scanned(0, 2412) && scans[0].flags == 0x1002c && scans[0].dwell == 50);
-	CHECK(scans[1].count == 1 && scanned(1, 2467) && scans[1].flags == 0x21 && scans[1].dwell == 130 && scans[1].names == 0);
+	CHECK(scans[1].count == 1 && scanned(1, 2467) && scans[1].flags == 0x21 && scans[1].dwell == 220 && scans[1].names == 0);
 	CHECK(scans[2].count == 2 && scanned(2, 5180) && scanned(2, 5745) && scans[2].flags == 0x10028);
-	CHECK(scans[3].count == 2 && scanned(3, 5260) && scanned(3, 5500) && scans[3].flags == 0x21 && scans[3].dwell == 180);
+	CHECK(scans[3].count == 2 && scanned(3, 5260) && scanned(3, 5500) && scans[3].flags == 0x21 && scans[3].dwell == 220);
 	CHECK(scans[2].names == 2 && scans[2].name_bytes == 4 && !memcmp(scans[2].name, "cafe", 5));
 	/* the list the firmware keeps: active on 1 to 11, 36 to 48 and 149 to 165 alone, never from 5250 to 5730 */
 	for (unsigned i = 0; i < list_active_count; i++) {
